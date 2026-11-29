@@ -1,15 +1,11 @@
 """Configured local library ownership and explicitly resumed original imports."""
 
-import hashlib
 import os
 import re
 import stat
 import tomllib
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
-from io import BufferedReader
 from pathlib import Path
 from typing import Any
 
@@ -26,9 +22,16 @@ from .project import (
     _root,
     _sync_directory,
     _validate_imported_source,
+    capture_sha256,
     check_space,
     create_project,
     read_project,
+)
+from .project import (
+    _open_regular_file as _original_file,
+)
+from .project import (
+    _regular_file_details as _file_details,
 )
 
 FOLDERS = ("Inbox", "Photos", "Results Preview", "Comparisons")
@@ -178,41 +181,6 @@ def _development_settings(value: object) -> dict[str, Any]:
     return value
 
 
-@contextmanager
-def _original_file(directory: Path, name: str) -> Iterator[tuple[BufferedReader, int]]:
-    _filename_component(name)
-    with _directory(directory) as parent:
-        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        with open(descriptor, "rb", closefd=True) as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise ProjectError(f"Original must be a regular file: {directory / name}")
-            yield stream, parent
-
-
-def _file_details(directory: Path, name: str) -> dict[str, Any]:
-    with _original_file(directory, name) as (stream, parent):
-        before = os.fstat(stream.fileno())
-        hashed = hashlib.file_digest(stream, "sha256").hexdigest()
-        after = os.fstat(stream.fileno())
-        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        signature = lambda info: (
-            info.st_dev,
-            info.st_ino,
-            info.st_size,
-            info.st_mtime_ns,
-            info.st_ctime_ns,
-        )
-        if signature(before) != signature(after) or signature(current) != signature(after):
-            raise ProjectError(f"Original changed during hashing: {directory / name}")
-        return {
-            "filename": name,
-            "sha256": hashed,
-            "size_bytes": after.st_size,
-            "device": after.st_dev,
-            "inode": after.st_ino,
-        }
-
-
 def _matches(details: dict[str, Any], expected: dict[str, Any]) -> bool:
     return all(details[key] == expected[key] for key in ("filename", "sha256", "size_bytes"))
 
@@ -298,7 +266,7 @@ def _identity(record: dict[str, Any]) -> ImportedPhotoIdentity:
 def _check_source_ownership(source: dict[str, Any], record: dict[str, Any]) -> None:
     expected = _identity(record)
     if (
-        source.get("source_sha256") != record["source_sha256"]
+        capture_sha256(source) != record["source_sha256"]
         or source.get("original_filename") != expected["original_filename"]
         or source.get("library")
         != {key: expected[key] for key in ("photo_id", "folder_basename", "sidecars")}
@@ -342,7 +310,7 @@ def _existing_owner(config: StorageConfig, source_hash: str) -> Path | None:
         identity = source.get("library")
         if not isinstance(identity, dict) or identity["folder_basename"] != bundle.name:
             raise ProjectError(f"Invalid published photo ownership: {bundle}")
-        key = source["source_sha256"]
+        key = capture_sha256(source)
         if key in published:
             raise ProjectError("Multiple published owners for the same source; preserve both")
         if key[:12] == source_hash[:12] and key != source_hash:
@@ -376,18 +344,14 @@ def _existing_owner(config: StorageConfig, source_hash: str) -> Path | None:
     return pending
 
 
-def import_photo(
+def _import_selection(
     config: StorageConfig,
     source: Path,
-    *,
     subject: str,
-    capture_date: str | None = None,
-    development: dict[str, Any],
-    sidecars: tuple[Path, ...] = (),
-) -> Path:
-    """Move declared Inbox originals once, or return their exact existing owner/recovery."""
+    capture_date: str | None,
+    sidecars: tuple[Path, ...],
+) -> tuple[tuple[Path, ...], str]:
     subject = _filename_component(subject)
-    _development_settings(development)
     if subject.strip() != subject:
         raise ProjectError("Subject must not start or end with whitespace")
     if capture_date is not None and (
@@ -413,6 +377,23 @@ def import_photo(
     if proposed_bytes > _component_limit(config.destination / "Photos"):
         raise ProjectError("Photo folder name exceeds the Photos filesystem component limit")
     _check_result_preview_capacity(config, proposed_bytes)
+    return selected, name_suffix
+
+
+def import_photo(
+    config: StorageConfig,
+    source: Path,
+    *,
+    subject: str,
+    capture_date: str | None = None,
+    development: dict[str, Any],
+    sidecars: tuple[Path, ...] = (),
+) -> Path:
+    """Move declared Inbox originals once, or return their exact existing owner/recovery."""
+    _development_settings(development)
+    selected, name_suffix = _import_selection(config, source, subject, capture_date, sidecars)
+    source = selected[0]
+    inbox = source.parent
     # Invalid selected paths must fail before creating even a lock or empty folders.
     for path in selected:
         with _original_file(inbox, path.name):
@@ -421,7 +402,7 @@ def import_photo(
     # Hashing/decoding/ownership decisions are serialized, including retries after process death.
     with _file_lock(config.destination / ".import.lock", "Library import"):
         ensure_library(config)
-        _check_result_preview_capacity(config, proposed_bytes)
+        _check_result_preview_capacity(config, 13 + len(os.fsencode(name_suffix)))
         details = [_file_details(inbox, path.name) for path in selected]
         if len({(item["device"], item["inode"]) for item in details}) != len(details):
             raise ProjectError("Original and sidecars must be distinct regular files")
@@ -471,12 +452,16 @@ def resume_import(config: StorageConfig, pending: Path) -> Path:
 
 
 def _resume_locked(config: StorageConfig, directory: Path) -> Path:
+    from .adoption import validate_staged_adoption
+
     record = _read_import(directory)
     bundle = directory / "bundle"
     final = _check_import_locations(config, directory, record)
     inbox = config.destination / "Inbox"
     if os.path.lexists(final):
         project = _validate_bundle(final, record)
+        if record["phase"] != "published":
+            validate_staged_adoption(directory, project, published=True)
         _sync_directory(final.parent)
         _sync_directory(directory)
         record["phase"] = "published"
@@ -507,6 +492,7 @@ def _resume_locked(config: StorageConfig, directory: Path) -> Path:
         _sync_directory(bundle)
         _sync_directory(directory)
     _validate_prepared_project(project, record)
+    validate_staged_adoption(directory, project)
     with _directory(inbox) as inbox_descriptor, _directory(bundle / "original") as originals:
         devices = {
             os.fstat(inbox_descriptor).st_dev,
@@ -563,6 +549,7 @@ def _resume_locked(config: StorageConfig, directory: Path) -> Path:
             os.fsync(originals)
             _atomic_json(directory / "import.json", record)
     _validate_bundle(bundle, record)
+    validate_staged_adoption(directory, project)
     for directory_name, children, _ in os.walk(bundle, topdown=False, followlinks=False):
         for name in children:
             _inspect_directory(Path(directory_name) / name, missing=False)

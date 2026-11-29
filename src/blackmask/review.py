@@ -50,6 +50,7 @@ from .project import (
     _read_json,
     _root,
     _sync_directory,
+    capture_sha256,
     check_space,
     digest,
     load_developed,
@@ -1552,7 +1553,7 @@ def _comparison_project_locked(
         "developed_id": state["developed_id"],
         "revision": revision,
         "before_revision": before_revision,
-        "source_sha256": json.loads(captured["source.json"])["source_sha256"],
+        "source_sha256": capture_sha256(json.loads(captured["source.json"])),
         "library": {
             key: json.loads(captured["source.json"])["library"][key]
             for key in ("photo_id", "folder_basename")

@@ -30,6 +30,7 @@ from .project import (
     _exclusive_rename,
     _json_bytes,
     _read_json,
+    capture_sha256,
     digest,
     project_lock,
     read_project,
@@ -89,7 +90,7 @@ def _identity(project: Path, state: dict[str, Any]) -> dict[str, Any]:
         "kind": "result-preview",
         "photo_id": source["library"]["photo_id"],
         "folder_basename": source["library"]["folder_basename"],
-        "source_sha256": source["source_sha256"],
+        "source_sha256": capture_sha256(source),
         "developed_id": state["developed_id"],
         "revision": revision,
         "revision_manifest_sha256": digest(

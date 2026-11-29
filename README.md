@@ -270,6 +270,7 @@ The skill applies no photo edits.
 | Validated DNG white-point/calibration fallback and recorded multipliers | `src/blackmask/dng_white_balance.py` |
 | Identity, shared writer lock, publication and approval | `src/blackmask/project.py` |
 | Explicit library configuration, original ownership and import recovery | `src/blackmask/library.py` |
+| Saved-project adoption and base-mask selection | `src/blackmask/adoption.py`, `src/blackmask/base_mask.py` |
 | Latest native Result gallery, footer and derivative recovery | `src/blackmask/previews.py` |
 | Preparation snapshots and selected candidate publication | `src/blackmask/operations.py` |
 | Typed native guides and categorical rasterization | `src/blackmask/guidance.py` |
