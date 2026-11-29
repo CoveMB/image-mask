@@ -593,3 +593,118 @@ def test_browser_controls_restart_and_offline_recovery(tmp_path):
         receipt["completed"] = True
     finally:
         (tmp_path / "browser-receipt.json").write_text(json.dumps(receipt, indent=2))
+
+
+def test_browser_stars_keyboard_pointer_two_ovals_compare_and_reopen(tmp_path):
+    require_browser_lane()
+    from playwright.sync_api import expect, sync_playwright
+
+    config_file, _, project, _ = imported_project(tmp_path)
+    receipt: dict[str, object] = {}
+    with sync_playwright() as playwright:
+        with (
+            running_process(project, config_file, tmp_path) as server,
+            browser_session(playwright, server, tmp_path, "stars", receipt) as page,
+        ):
+            base = submit(page, "#matte", "matte")["revision"]
+            page.locator("#photoReviewed").check()
+            submit(page, "#accept", "accept")
+            page.locator("#panel").select_option("result")
+            ready(page)
+            expect(page.locator("#starsEnabled")).not_to_be_checked()
+            expect(page.locator("#starsCount")).to_have_value("192")
+            page.locator("#starsEnabled").check()
+            page.locator("#starsReliefEnabled").check()
+            expect(page.locator("#starsApply")).to_be_disabled()
+            page.locator("#starsAddOval").press("Enter")
+            page.locator("#starsCenterX").fill("28")
+            page.locator("#starsCenterY").fill("23")
+            page.locator("#starsRadiusX").fill("13")
+            page.locator("#starsRadiusY").fill("10")
+            page.locator("#native").click()
+            canvas = page.locator("#canvas")
+            canvas.scroll_into_view_if_needed()
+            bounds = canvas.bounding_box()
+            assert bounds is not None
+            # At native zoom, the centre of pixel (0,0) is half a pixel inside the image.
+            x = bounds["x"] + bounds["width"] / 2 - 48 + 0.5
+            y = bounds["y"] + bounds["height"] / 2 - 32 + 0.5
+            page.mouse.move(x + 28, y + 23)
+            page.mouse.down()
+            page.mouse.move(x + 34, y + 27, steps=4)
+            page.mouse.up()
+            expect(page.locator("#starsCenterX")).to_have_value("34")
+            expect(page.locator("#starsCenterY")).to_have_value("27")
+            canvas.press("Shift+ArrowRight")
+            canvas.press("]")
+            expect(page.locator("#starsRadiusX")).to_have_value("14")
+            expect(page.locator("#starsRotation")).to_have_value("1")
+            page.locator("#starsRole").select_option("shade")
+            expect(page.locator("#starsOvalStatus")).to_contain_text("Shade oval unconfigured")
+            page.locator("#starsAddOval").press("Enter")
+            page.locator("#starsCenterX").fill("63.25")
+            page.locator("#starsRadiusY").fill("12.5")
+            page.locator("#starsSoftness").fill("0.7")
+            page.locator("#starsLiftEV").fill("0.35")
+            page.locator("#starsShadeEV").fill("0.18")
+            page.locator("#starsDepthAmount").fill("60")
+            page.locator("#starsPlacement").select_option("far")
+            page.locator("#starsSeed").fill("4294967295")
+            page.locator("#starsNextPattern").press("Enter")
+            expect(page.locator("#starsSeed")).to_have_value("0")
+            applied = submit(page, "#starsApply", "effects", keyboard=True)
+            saved = applied["stars"]["settings"]
+            assert saved["depth"] == {"amount": 0.6, "placement": "far"}
+            assert saved["relief"]["lift_oval"]["center_xy"] == [34, 27]
+            assert saved["relief"]["lift_oval"]["rotation_degrees"] == 1
+            assert saved["relief"]["shade_oval"]["center_xy"][0] == 63.25
+            assert saved["relief"]["shade_oval"]["radii_xy"][1] == 12.5
+            assert saved["relief"]["shade_oval"]["softness"] == 0.7
+            assert saved["seed"] == 0
+            revision = applied["revision"]
+            np.testing.assert_array_equal(alpha(project, revision), alpha(project, base))
+            np.testing.assert_array_equal(foreground(project, revision), foreground(project, base))
+            page.locator("#starsAmount").fill("81")
+            comparisons = (
+                ("#starsCompare", "/stars-off"),
+                ("#starsReliefCompare", "/stars-relief-off"),
+                ("#starsDepthCompare", "/stars-depth-off"),
+            )
+            for control, suffix in comparisons:
+                with page.expect_response(
+                    lambda response, end=suffix: (
+                        f"/image/result/{revision}/" in response.url and response.url.endswith(end)
+                    )
+                ) as result:
+                    page.locator(control).check()
+                assert result.value.status == 200
+                for other, _ in comparisons:
+                    if other != control:
+                        expect(page.locator(other)).not_to_be_checked()
+                expect(page.locator("#starsAmount")).to_have_value("81")
+            expect(page.locator("#starsReload")).to_be_enabled()
+            page.once("dialog", lambda dialog: dialog.accept())
+            page.locator("#starsReload").press("Enter")
+            expect(page.locator("#starsAmount")).to_have_value("35")
+            expect(page.locator("#starsDraftStatus")).to_be_empty()
+
+        with (
+            running_process(project, config_file, tmp_path) as server,
+            browser_session(playwright, server, tmp_path, "stars-reopen", receipt) as page,
+        ):
+            expect(page.locator("#starsSavedStatus")).to_contain_text("Saved Stars ON")
+            expect(page.locator("#starsCenterX")).to_have_value("34")
+            expect(page.locator("#starsRadiusX")).to_have_value("14")
+            expect(page.locator("#starsRotation")).to_have_value("1")
+            page.locator("#starsRole").select_option("shade")
+            expect(page.locator("#starsCenterX")).to_have_value("63.25")
+            expect(page.locator("#starsRadiusY")).to_have_value("12.5")
+            expect(page.locator("#starsDepthAmount")).to_have_value("60")
+            expect(page.locator("#starsPlacement")).to_have_value("far")
+            assert submit(page, "#starsDisable", "effects", keyboard=True)["stars"][
+                "settings"
+            ] == dict(saved, enabled=False)
+            page.locator("#viewRevision").select_option(revision)
+            ready(page)
+            expect(page.locator("#starsApply")).to_be_disabled()
+            expect(page.locator("#starsCompare")).to_be_enabled()

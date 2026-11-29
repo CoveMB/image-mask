@@ -567,12 +567,17 @@ def test_replay_rejects_invalid_bound_mapping_parent_and_order(tmp_path, change)
 def test_alias_support_rejected_and_late_ancestor_edit_never_publishes(tmp_path):
     _, project, parent = parent_project(tmp_path)
     prepared = repair_guides(project, [1, 1, 3, 3])
+    assert prepared["parent"] == parent["revision"]
     operation = repair_request(project, prepared, [0, 0, 5, 4], [1, 1, 3, 3])
     alias = project / "support-alias.png"
     alias.symlink_to(prepared["support_file"])
+    state = (project / "state.json").read_bytes()
+    revisions = project / "revisions"
+    published = {p.name for p in revisions.glob("rev-*")}
     with pytest.raises(ProjectError, match="symlink"):
         run_repair(project, dict(operation, support_file="support-alias.png"))
-    state = (project / "state.json").read_bytes()
+    assert (project / "state.json").read_bytes() == state
+    assert {p.name for p in revisions.glob("rev-*")} == published
     ancestor = project / "revisions" / parent["revision"] / "manifest.json"
     prior = saved_raster(ancestor).read_bytes()
 
@@ -584,11 +589,13 @@ def test_alias_support_rejected_and_late_ancestor_edit_never_publishes(tmp_path)
 
     with (
         patch.object(StubSession, "identity", {"fixture": "late-ancestor"}),
-        patch.object(StubSession, "predict", side_effect=late_edit),
-        pytest.raises(ProjectError, match="Stale"),
+        patch.object(StubSession, "predict", side_effect=late_edit) as prediction,
+        pytest.raises(ProjectError, match="^Invalid Stars parent manifest binding$"),
     ):
         run_repair(project, operation)
+    prediction.assert_called()
     assert (project / "state.json").read_bytes() == state
+    assert {p.name for p in revisions.glob("rev-*")} == published
 
 
 def test_actual_killed_repair_writer_retains_accepted_files_and_releases_lock(tmp_path):

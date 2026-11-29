@@ -390,9 +390,13 @@ class MistOperands:
         return MistOperands(self.density16[region], self.clear16[region], self.settings)
 
 
-def separate_result_panel(has_background: bool, mist: MistOperands | None) -> bool:
-    return has_background or (
-        mist is not None and mist_has_pixels(mist.density16, mist.clear16, mist.settings)
+def separate_result_panel(
+    has_background: bool, mist: MistOperands | None, *, has_stars: bool = False
+) -> bool:
+    return (
+        has_stars
+        or has_background
+        or (mist is not None and mist_has_pixels(mist.density16, mist.clear16, mist.settings))
     )
 
 

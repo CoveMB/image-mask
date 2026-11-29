@@ -1,6 +1,7 @@
 """Canonical native-coordinate typed guides, categorical labels and saved-value locks."""
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any
@@ -143,14 +144,20 @@ def edit_guides(guides: dict[str, Any], edits: Any) -> dict[str, Any]:
     return validate_guides(result, guides["developed_id"], guides["width"], guides["height"])
 
 
-def _region_mask(region: dict[str, Any], width: int, height: int) -> NDArray[np.bool_]:
-    mask = np.zeros((height, width), dtype=bool)
+type NativeBox = tuple[int, int, int, int]
+type StrokeSegment = tuple[int, int, int, int, int]
+
+
+def _region_parts(
+    region: dict[str, Any], width: int, height: int
+) -> Iterator[tuple[NativeBox, StrokeSegment | None]]:
+    """Yield native bounding boxes with the exact brush segment, if applicable."""
     if region["shape"] in {"rectangle", "box"}:
         x0, y0, x1, y1 = region["xyxy"]
-        mask[y0:y1, x0:x1] = True
+        yield (x0, y0, x1, y1), None
     elif region["shape"] == "point":
         x, y = region["xy"]
-        mask[y, x] = True
+        yield (x, y, x + 1, y + 1), None
     else:
         radius = region["radius_px"]
         points = region["points"]
@@ -158,6 +165,30 @@ def _region_mask(region: dict[str, Any], width: int, height: int) -> NDArray[np.
         for (ax, ay), (bx, by) in pairs:
             x0, x1 = max(0, min(ax, bx) - radius), min(width, max(ax, bx) + radius + 1)
             y0, y1 = max(0, min(ay, by) - radius), min(height, max(ay, by) + radius + 1)
+            yield (x0, y0, x1, y1), (ax, ay, bx, by, radius)
+
+
+def _region_mask(
+    region: dict[str, Any],
+    width: int,
+    height: int,
+    *,
+    bounds: NativeBox | None = None,
+    out: NDArray[np.bool_] | None = None,
+) -> NDArray[np.bool_]:
+    """Union a guide into an optional tile, keeping brush arithmetic in native coordinates."""
+    left, top, right, bottom = bounds or (0, 0, width, height)
+    shape = (bottom - top, right - left)
+    mask = np.zeros(shape, dtype=bool) if out is None else out
+    for (x0, y0, x1, y1), segment in _region_parts(region, width, height):
+        x0, y0, x1, y1 = max(x0, left), max(y0, top), min(x1, right), min(y1, bottom)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        area = mask[y0 - top : y1 - top, x0 - left : x1 - left]
+        if segment is None:
+            area[:] = True
+        else:
+            ax, ay, bx, by, radius = segment
             yy, xx = np.mgrid[y0:y1, x0:x1]
             length2 = (bx - ax) ** 2 + (by - ay) ** 2
             fraction = (
@@ -168,7 +199,7 @@ def _region_mask(region: dict[str, Any], width: int, height: int) -> NDArray[np.
             distance2 = (xx - (ax + fraction * (bx - ax))) ** 2 + (
                 yy - (ay + fraction * (by - ay))
             ) ** 2
-            mask[y0:y1, x0:x1] |= distance2 <= radius**2
+            area |= distance2 <= radius**2
     return mask
 
 

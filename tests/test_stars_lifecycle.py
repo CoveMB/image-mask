@@ -1,0 +1,599 @@
+"""Stars transactions through normal CLI, viewer, and immutable revision writers."""
+
+import json
+import sys
+import tomllib
+from http.client import HTTPConnection
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import tomli_w
+from test_cloud_project import cloud_request
+from test_effects import fixture_project
+from test_matte_operations import StubSession, run_matte
+from test_operations import edits, request
+from test_repair_operations import repair_guides, repair_request
+from test_stars_project import ALPHA, LOCK, SIZE, settings
+from test_viewer import running
+
+from blackmask import operations
+from blackmask.cli import main
+from blackmask.project import ProjectError, _json_bytes, digest, read_project, read_revision
+from blackmask.stars_store import stars_settings_from_recipe, stars_settings_to_recipe
+from blackmask.viewer import ReviewServer
+
+
+def stars_request(project, config=None, *, disable=False, candidate=True):
+    return request(
+        project,
+        kind="effects",
+        scope_xyxy=[0, 0, *SIZE],
+        candidate_comparison=candidate,
+        stars={"action": "disable"}
+        if disable
+        else {"action": "apply", "settings": config or settings()},
+    )
+
+
+def viewer_action(project, operation):
+    return {
+        **{k: v for k, v in operation.items() if k not in {"kind", "schema_version"}},
+        "action": "effects",
+        "revision_manifest_sha256": digest(
+            (project / "revisions" / operation["base_revision"] / "manifest.json").read_bytes()
+        ),
+        "authoring_digest": operations.guidance_draft_digest(project),
+    }
+
+
+def pending_recipe(project, **changes):
+    path = project / "recipe.toml"
+    pending = (
+        b"# editable draft\n"
+        + tomli_w.dumps(dict(tomllib.loads(path.read_text()), **changes)).encode()
+    )
+    path.write_bytes(pending)
+    return pending
+
+
+def test_apply_disable_repeat_restore_recovery(tmp_path):
+    project, _, base = fixture_project(tmp_path)
+    master = (tmp_path / "source.tif").read_bytes()
+    original = read_revision(project, base["revision"], base["developed_id"])
+    assert operations.apply_operation(project, stars_request(project, disable=True))["reused"]
+    config = settings(lift=True, shade=True)
+    with ReviewServer(project) as server:
+        first = server.execute(
+            viewer_action(project, stars_request(project, config, candidate=False))
+        )
+    identity = first["effects_reuse"]
+    assert identity["request"]["stars"]["settings"] == config
+    assert identity["execution"]["version"] == "validated-effects-v13-stars"
+    assert identity["execution"]["algorithms"]["stars"] == first["stars"]["algorithm"]
+    assert "scipy" in identity["execution"]["packages"]
+    current = read_revision(project, first["revision"], base["developed_id"])
+    for role in (ALPHA, LOCK, "foreground_rgb16.tif"):
+        assert current["assets"][role] == original["assets"][role]
+    with pytest.raises(ProjectError, match="candidate"):
+        operations.apply_operation(project, stars_request(project, config, candidate=False))
+    repeat = operations.apply_operation(project, stars_request(project, config))
+    assert repeat["reused"] and repeat["revision"] == first["revision"]
+    assert repeat["base_manifest_sha256"] == first["revision_manifest_sha256"]
+    off = operations.apply_operation(project, stars_request(project, disable=True))
+    assert off["stars"]["settings"] == dict(config, enabled=False)
+    assert read_revision(project, off["revision"], base["developed_id"])["schema_version"] == 4
+    pending = pending_recipe(project, stars=stars_settings_to_recipe(settings(seed=500)))
+    assert (
+        operations.apply_operation(project, stars_request(project, disable=True))["revision"]
+        == off["revision"]
+    )
+    assert (project / "recipe.toml").read_bytes() == pending
+    restored = operations.restore_revision(project, first["revision"], replace_drafts=True)
+    assert restored["accepted_revision"] == base["revision"]
+    assert (Path(restored["recovery_directory"]) / "recipe.toml").read_bytes() == pending
+    assert (
+        stars_settings_from_recipe(
+            tomllib.loads((project / "recipe.toml").read_text())["stars"], SIZE
+        )
+        == config
+    )
+    assert (tmp_path / "source.tif").read_bytes() == master
+
+
+@pytest.mark.parametrize(
+    "enabled,lift,shade",
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+        (True, True, True),
+        (False, True, True),
+    ],
+)
+def test_stars_toml_apply_matte_restore_publication(tmp_path, enabled, lift, shade):
+    project, _, base = fixture_project(tmp_path)
+    config = settings(enabled=enabled, lift=lift, shade=shade)
+    first = operations.apply_operation(project, stars_request(project, config))
+    pending = pending_recipe(project, stars=stars_settings_to_recipe(settings(seed=634)))
+    lock = {
+        "role": "lock",
+        "id": "partial",
+        "shape": "rectangle",
+        "xyxy": [2, 0, 3, 1],
+        "revision": base["revision"],
+    }
+    prep = operations.apply_operation(
+        project, request(project, guide_edits_file=edits(project, [lock]))
+    )
+    prep2 = operations.apply_operation(project, request(project))
+    for item in (prep, prep2):
+        directory = project / "revisions" / item["revision"]
+        manifest = read_revision(project, item["revision"], base["developed_id"])
+        assert manifest["stars"]["alpha_sha256"] is None
+        assert manifest["stars"]["protection_sha256"] != first["stars"]["protection_sha256"]
+        assert manifest["stars"]["settings"] == config
+        assert (directory / "recipe.toml").read_bytes() == pending
+    completed = run_matte(project)
+    directory = project / "revisions" / completed["revision"]
+    assert (directory / "inputs/recipe.toml").read_bytes() == pending
+    assert (project / "recipe.toml").read_bytes() == pending
+    assert tomllib.loads((directory / "recipe.toml").read_text())[
+        "stars"
+    ] == stars_settings_to_recipe(config)
+    assert completed["stars"]["settings"] == config
+    assert (
+        completed["stars"]["alpha_sha256"]
+        == read_revision(project, completed["revision"], base["developed_id"])["assets"][ALPHA][
+            "sha256"
+        ]
+    )
+    restored = operations.restore_revision(project, prep["revision"], replace_drafts=True)
+    assert restored["accepted_revision"] == base["revision"]
+    assert (project / "recipe.toml").read_bytes() == pending
+
+
+def test_prepare_matte_repair_rebind_saved_stars(tmp_path):
+    project, _, base = fixture_project(tmp_path)
+    applied = operations.apply_operation(project, stars_request(project, settings(lift=True)))
+    pending = pending_recipe(project, stars=stars_settings_to_recipe(settings(seed=58, shade=True)))
+    repair_guides(project, [1, 1, 5, 3])
+    lock = {
+        "id": "new-lock",
+        "role": "lock",
+        "shape": "rectangle",
+        "xyxy": [2, 0, 3, 1],
+        "revision": base["revision"],
+    }
+    prep = operations.apply_operation(
+        project, request(project, guide_edits_file=edits(project, [lock]))
+    )
+    operation = repair_request(project, prep, [0, 0, 6, 4], [1, 1, 5, 3])
+    from blackmask.review import write_revision_overview
+
+    with (
+        patch(
+            "blackmask.review.write_revision_overview", wraps=write_revision_overview
+        ) as overview,
+        patch("blackmask.operations.VitMatteSession", StubSession),
+        patch.object(
+            StubSession,
+            "predict",
+            side_effect=lambda rgb, guide, device: (np.full(guide.shape, 0.625), {}),
+        ),
+    ):
+        repaired = operations.apply_operation(project, operation, model_cache=Path("unused"))
+    assert len(overview.call_args_list) == 2
+    after, before = (call.kwargs["stars"] for call in overview.call_args_list)
+    assert after.alpha16[2, 2] == 40959 and before.alpha16[2, 2] == 16384
+    assert after.protection[0, 2] and not before.protection[0, 2]
+    assert after.settings == before.settings == applied["stars"]["settings"]
+    assert repaired["stars"]["settings"] == applied["stars"]["settings"]
+    assert repaired["stars"]["alpha_sha256"] != applied["stars"]["alpha_sha256"]
+    assert (project / "recipe.toml").read_bytes() == pending
+    assert read_project(project)["accepted_revision"] == base["revision"]
+
+
+def test_unrelated_pending_state_survives(tmp_path):
+    project, _, _ = fixture_project(tmp_path)
+    pending_cleanup = {"enabled": True, "strength": 0.15}
+    pending_recipe(project, color_cleanup=pending_cleanup)
+    first = operations.apply_operation(project, stars_request(project))
+    assert tomllib.loads((project / "recipe.toml").read_text())["color_cleanup"] == pending_cleanup
+    draft = settings(seed=77)
+    pending_recipe(project, stars=stars_settings_to_recipe(draft))
+    cloud = operations.apply_operation(project, cloud_request(project))
+    assert cloud["stars"] == first["stars"]
+    assert cloud["effects_reuse"]["execution"]["version"] == "validated-effects-v13-stars"
+    assert (
+        stars_settings_from_recipe(
+            tomllib.loads((project / "recipe.toml").read_text())["stars"], SIZE
+        )
+        == draft
+    )
+
+
+@pytest.mark.parametrize("route", ["viewer", "effects"])
+@pytest.mark.parametrize("invalid", ["scope", "work"])
+def test_stars_apply_rejects_before_native_load(tmp_path, route, invalid, monkeypatch):
+    project, _, _ = fixture_project(tmp_path)
+    operation = stars_request(project, settings(lift=True))
+    action = viewer_action(project, operation)
+    with ReviewServer(project) as server:
+        if invalid == "scope":
+            operation["scope_xyxy"] = action["scope_xyxy"] = [0, 0, 4, 2]
+            match = "full native"
+        else:
+            path = project / "source.json"
+            source = json.loads(path.read_bytes())
+            source["metadata"].update(width=4200, height=4200)
+            path.write_bytes(_json_bytes(source))
+            operation["scope_xyxy"] = action["scope_xyxy"] = [0, 0, 4200, 4200]
+            operation["stars"]["settings"]["relief"]["lift_oval"].update(
+                center_xy=[2100, 2100], radii_xy=[4200, 4200]
+            )
+            operation["stars"]["settings"]["relief"]["shade_oval"] = operation["stars"]["settings"][
+                "relief"
+            ]["lift_oval"]
+            match = "100 million"
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("Decoded native project before Stars metadata admission")
+
+        for name in [
+            "blackmask.viewer.read_project",
+            "blackmask.operations.read_project",
+            "blackmask.project.load_developed",
+            "blackmask.effects.read_project",
+            "blackmask.export.saved_layers",
+            "blackmask.effects.load_developed",
+        ]:
+            monkeypatch.setattr(name, forbidden)
+        with pytest.raises(ProjectError, match=match):
+            if route == "viewer":
+                server.execute(action)
+            else:
+                operations.apply_operation(
+                    project,
+                    operation,
+                    expected_revision_manifest_sha256=action["revision_manifest_sha256"],
+                )
+
+
+def test_stars_actual_cli_limits_and_changed_reopen(tmp_path, monkeypatch, capsys):
+    project, _, base = fixture_project(tmp_path)
+    operation = stars_request(project)
+    path = tmp_path / "run.json"
+    monkeypatch.setattr(sys, "argv", ["blackmask", "run", str(project), "--request", str(path)])
+    raw = json.dumps(operation).encode()
+    path.write_bytes(raw.replace(b'"stars":', b" " * 65536 + b'"stars":'))
+    assert main() != 0 and "65536" in capsys.readouterr().err
+    path.write_bytes(raw.replace(b'"seed":', b'"seed":5,"seed":'))
+    assert main() != 0 and "Duplicate" in capsys.readouterr().err
+    path.write_bytes(raw)
+
+    def swap(*args, **kwargs):
+        path.write_bytes(raw + b" ")
+        return operations.apply_operation(*args, **kwargs)
+
+    with patch("blackmask.cli.apply_operation", side_effect=swap):
+        assert main() != 0 and "Stale" in capsys.readouterr().err
+    assert read_project(project)["working_revision"] == base["revision"]
+    # A real prepare accepts the existing generic local JSON transport above 2 MB.
+    path.write_bytes(_json_bytes(request(project)) + b" " * 2_000_001)
+    assert main() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert read_revision(project, result["revision"], base["developed_id"])["kind"] == "prepare"
+
+
+def test_stars_http_transport_and_strict_classification(tmp_path):
+    project, _, _ = fixture_project(tmp_path)
+    action = viewer_action(project, stars_request(project))
+    raw = json.dumps(action).encode()
+    with running(project) as server:
+        for body, expected_status, message in (
+            (raw.replace(b'"stars":', b" " * 65536 + b'"stars":'), 400, b"65536"),
+            (raw.replace(b'"seed":', b'"seed":2,"seed":'), 400, b"Duplicate"),
+            (b"", 413, b"large"),
+            (raw, 202, b"started"),
+        ):
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/action",
+                body,
+                {
+                    **({"Content-Length": "2000001"} if expected_status == 413 else {}),
+                    "Origin": server.origin,
+                    "Content-Type": "application/json",
+                    "X-Blackmask-Token": server.token,
+                },
+            )
+            response = conn.getresponse()
+            assert response.status == expected_status and message in response.read()
+            conn.close()
+        assert server.action_lock.acquire(timeout=15)
+        try:
+            assert server.action["error"] is None
+            assert server.action["result"]["stars"]["settings"] == settings()
+        finally:
+            server.action_lock.release()
+
+
+def test_canonical_signed_zero_in_actual_apply_and_matte_recipe(tmp_path):
+    project, _, _ = fixture_project(tmp_path)
+    draft = settings(seed=51)
+    pending_recipe(project, stars=stars_settings_to_recipe(draft))
+    applied_config = settings(seed=51)
+    applied_config["depth"]["amount"] = -0.0
+    first = operations.apply_operation(project, stars_request(project, applied_config))
+    pending = pending_recipe(project, stars=stars_settings_to_recipe(draft))
+    operations.apply_operation(project, request(project))
+    matte = run_matte(project)
+    for item in (first, matte):
+        path = project / "revisions" / item["revision"] / "recipe.toml"
+        decoded = stars_settings_from_recipe(tomllib.loads(path.read_text())["stars"], SIZE)
+        assert _json_bytes(decoded) == _json_bytes(applied_config)
+    assert (project / "recipe.toml").read_bytes() == pending
+
+
+@pytest.mark.parametrize("alteration", ["insert", "remove", "replace"])
+@pytest.mark.parametrize("kind", ["matte", "repair"])
+def test_matte_and_repair_reject_substituted_prepare_donor(tmp_path, alteration, kind):
+    from test_stars_project import SETTINGS, edit_file, save_manifest
+
+    project, _, base = fixture_project(tmp_path)
+    config = settings(seed=92)
+    applied = operations.apply_operation(project, stars_request(project, config))
+    if alteration == "insert":
+        operations.restore_revision(project, base["revision"], replace_drafts=True)
+    pending = pending_recipe(project, stars=stars_settings_to_recipe(settings(seed=94)))
+    first = repair_guides(project, [1, 1, 5, 3])
+    second = operations.apply_operation(project, request(project))
+    operation = (
+        repair_request(project, second, [0, 0, 6, 4], [1, 1, 5, 3])
+        if kind == "repair"
+        else request(project, kind=kind)
+    )
+    previous_hash = None
+    for item in (first, second):
+        directory = project / "revisions" / item["revision"]
+        record = json.loads((directory / "manifest.json").read_bytes())
+        if alteration == "remove":
+            del record["stars"]
+            (directory / SETTINGS).unlink()
+            (directory / "stars").rmdir()
+            record["files"].pop(SETTINGS)
+            record["schema_version"] = 2
+        else:
+            forged = settings(seed=98) if alteration == "replace" else config
+            raw = _json_bytes(forged)
+            (directory / "stars").mkdir(exist_ok=True)
+            record["stars"] = dict(
+                applied["stars"], settings=forged, settings_sha256=digest(raw), alpha_sha256=None
+            )
+            edit_file(directory, record, SETTINGS, raw)
+            record["schema_version"] = 4
+        if previous_hash:
+            record["parent_manifest_sha256"] = previous_hash
+        save_manifest(directory, record)
+        previous_hash = digest((directory / "manifest.json").read_bytes())
+    before = (project / "state.json").read_bytes()
+    with pytest.raises(ProjectError, match="Stars"):
+        operations.apply_operation(project, operation, model_cache=Path("unused"))
+    assert (project / "state.json").read_bytes() == before
+    assert (project / "recipe.toml").read_bytes() == pending
+
+
+def test_interrupted_stars_publication_and_preview_recovery(tmp_path):
+    from test_previews import generate, managed
+
+    from blackmask.previews import refresh_result_preview
+
+    _, config, project = managed(tmp_path)
+    base = generate(project, config)
+    operations.accept_revision(project, base["revision"], storage_config=config)
+    before = (project / "state.json").read_bytes()
+    request = stars_request(project, settings(seed=91, lift=True))
+    with (
+        patch("blackmask.effects.check_space", side_effect=ProjectError("synthetic low disk")),
+        pytest.raises(ProjectError, match="low disk"),
+    ):
+        operations.apply_operation(project, request, storage_config=config)
+    assert (project / "state.json").read_bytes() == before
+    with patch("blackmask.previews._atomic_json", side_effect=OSError("failed preview receipt")):
+        result = operations.apply_operation(project, request, storage_config=config)
+    assert result["preview_pending"]
+    saved = read_revision(project, result["revision"], base["developed_id"])
+    assert saved["stars"] == result["stars"]
+    assert read_project(project)["accepted_revision"] == base["revision"]
+    assert refresh_result_preview(project, config)["status"] == "current"
+    with (
+        patch("blackmask.effects._atomic_json", side_effect=OSError("state unavailable")),
+        pytest.raises(ProjectError, match="Stars publication.*visible revision.*state unavailable"),
+    ):
+        operations.apply_operation(
+            project, stars_request(project, disable=True), storage_config=config
+        )
+    visible = max((project / "revisions").glob("rev-*")).name
+    assert (
+        read_revision(project, visible, base["developed_id"])["stars"]["settings"]["enabled"]
+        is False
+    )
+    recovered = operations.restore_revision(
+        project, visible, replace_drafts=True, storage_config=config
+    )
+    assert recovered["accepted_revision"] == base["revision"]
+
+
+def test_stale_writer_manifest_and_authoring_and_request_rechecks(tmp_path):
+    project, _, base = fixture_project(tmp_path)
+    operation = stars_request(project)
+    action = viewer_action(project, operation)
+    state = (project / "state.json").read_bytes()
+    for key, message in (
+        ("expected_revision_manifest_sha256", "manifest"),
+        ("expected_authoring_digest", "authoring"),
+    ):
+        with pytest.raises(ProjectError, match=message):
+            operations.apply_operation(project, operation, **{key: "0" * 64})
+    path = tmp_path / "request.json"
+    path.write_bytes(_json_bytes(operation))
+    from blackmask import effects
+
+    real_stage = effects.stage_stars
+
+    def race(*args, **kwargs):
+        saved = real_stage(*args, **kwargs)
+        path.write_bytes(b" " * 65537)
+        return saved
+
+    with (
+        patch.object(effects, "stage_stars", side_effect=race),
+        pytest.raises(ProjectError, match="Stale effects"),
+    ):
+        operations.apply_operation(
+            project,
+            operation,
+            request_file=path,
+            expected_revision_manifest_sha256=action["revision_manifest_sha256"],
+            expected_authoring_digest=action["authoring_digest"],
+        )
+    assert (project / "state.json").read_bytes() == state
+    assert read_project(project)["working_revision"] == base["revision"]
+
+
+@pytest.mark.parametrize("hint", ["missing", "contradictory", "unrelated-large"])
+def test_native_review_parent_uses_bound_request_through_bounded_reader(
+    tmp_path, monkeypatch, hint
+):
+    from test_stars_project import apply_fixture, child, edit_file, save_manifest
+
+    from blackmask.review import _native_review_parent
+
+    project, directory, manifest = apply_fixture(tmp_path, settings())
+    if hint == "unrelated-large":
+        directory, manifest = child(project, manifest, "effects")
+        raw = (directory / "request.json").read_bytes()
+        edit_file(directory, manifest, "request.json", raw + b" " * 2_000_005)
+        save_manifest(directory, manifest)
+    elif hint == "contradictory":
+        manifest["effects_reuse"] = {"request": {"background": {}}}
+        save_manifest(directory, manifest)
+    validated = read_revision(project, manifest["revision"], manifest["developed_id"])
+    request_path = directory / "request.json"
+    read_bytes = Path.read_bytes
+
+    def bounded_only(path):
+        assert path != request_path, "unbounded retained request read"
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", bounded_only)
+    parent = _native_review_parent(project, validated)
+    if hint == "unrelated-large":
+        assert parent is None
+    else:
+        assert parent["revision"] == manifest["parent"]
+
+
+@pytest.mark.parametrize(
+    "route,ceiling",
+    [
+        ("effects", 55),
+        ("repair", 55),
+        ("native-review", 55),
+        ("retained-comparison", 109),
+        ("presentation-comparison", 55),
+        ("presentation-retained-comparison", 163),
+    ],
+)
+def test_one_product_admits_all_stars_rows_before_first_render(
+    tmp_path, monkeypatch, route, ceiling
+):
+    from blackmask import export, review, stars
+
+    project, _, original = fixture_project(tmp_path)
+    config = dict(settings(lift=True, shade=True), star_count=0)
+    first = operations.apply_operation(project, stars_request(project, config))
+    config["relief"]["lift_ev"] = 0.45
+    if route == "effects":
+        operation = stars_request(project, config)
+    elif route == "repair":
+        prep = repair_guides(project, [1, 1, 5, 3])
+        operation = repair_request(project, prep, [0, 0, *SIZE], [1, 1, 5, 3])
+    else:
+        first = operations.apply_operation(project, stars_request(project, config))
+    state = (project / "state.json").read_bytes()
+    revisions = sorted(p.name for p in (project / "revisions").glob("rev-*"))
+    monkeypatch.setattr(stars, "STARS_MAX_VISITS", ceiling)
+    monkeypatch.setattr(export, "STARS_MAX_VISITS", ceiling)
+    assert json.loads(state)["accepted_revision"] == original["revision"]
+    presentation = None
+    if route.startswith("presentation-"):
+        presentation = {
+            "mode": "add-margins",
+            "developed_id": first["developed_id"],
+            "revision": first["revision"],
+            "revision_manifest_sha256": first["revision_manifest_sha256"],
+            "margins": {"left_px": 1, "right_px": 0, "top_px": 0, "bottom_px": 0},
+        }
+
+    with (
+        patch.object(
+            review,
+            "review_panels",
+            side_effect=AssertionError("rendered before aggregate admission"),
+        ),
+        pytest.raises(ProjectError, match="100 million"),
+    ):
+        if route == "effects":
+            operations.apply_operation(project, operation)
+        elif route == "repair":
+            with patch.object(operations, "VitMatteSession", StubSession):
+                operations.apply_operation(project, operation, model_cache=Path("unused"))
+        else:
+            review.review_project(
+                project,
+                revision=first["revision"],
+                crops=[[0, 0, *SIZE]],
+                comparison=route.endswith("comparison"),
+                retain_native="retained-comparison" in route,
+                presentation=presentation,
+            )
+    assert (project / "state.json").read_bytes() == state
+    assert sorted(p.name for p in (project / "revisions").glob("rev-*")) == revisions
+    assert not list((project / "reviews").glob("**/manifest.json"))
+
+
+def test_native_review_exact_admission_for_one_and_two_active_rows(tmp_path, monkeypatch):
+    from blackmask import export, review, stars
+
+    project, _, _ = fixture_project(tmp_path)
+    config = dict(settings(lift=True, shade=True), star_count=0)
+    monkeypatch.setattr(stars, "STARS_MAX_VISITS", 54)
+    monkeypatch.setattr(export, "STARS_MAX_VISITS", 54)
+    applied = operations.apply_operation(project, stars_request(project, config))
+    assert applied["stars"]["settings"] == config
+    config["relief"]["lift_ev"] = 0.45
+    monkeypatch.setattr(stars, "STARS_MAX_VISITS", 108)
+    monkeypatch.setattr(export, "STARS_MAX_VISITS", 108)
+    applied = operations.apply_operation(project, stars_request(project, config))
+    result = review.review_project(project, revision=applied["revision"], crops=[[0, 0, *SIZE]])
+    assert json.loads(Path(result["manifest_file"]).read_bytes())["assets"]["before_manifest"]
+    monkeypatch.setattr(stars, "STARS_MAX_VISITS", 162)
+    monkeypatch.setattr(export, "STARS_MAX_VISITS", 162)
+    args = {
+        "revision": applied["revision"],
+        "crops": [[0, 0, *SIZE]],
+        "comparison": True,
+        "retain_native": True,
+    }
+    saved = review.review_project(project, **args)
+    # A verified cached sheet with native evidence performs no new Stars renders.
+    monkeypatch.setattr(stars, "STARS_MAX_VISITS", 0)
+    monkeypatch.setattr(export, "STARS_MAX_VISITS", 0)
+    repeated = review.review_project(project, **args)
+    assert repeated["reused"]
+    assert repeated["comparison_manifest_file"] == saved["comparison_manifest_file"]

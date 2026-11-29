@@ -13,7 +13,7 @@ from typing import Any, Literal
 import numpy as np
 from PIL import Image
 
-from .assets import saved_asset
+from .assets import pillow_mask_decode_bytes, saved_asset
 from .cloud import (
     CloudOperands,
     CloudProjector,
@@ -42,6 +42,22 @@ from .spatial_fade import (
     spatial_fade_amount,
     uses_lit_fade_target,
 )
+from .stars import (
+    STARS_TILE_SIZE,
+    StarLockFootprints,
+    StarsOperands,
+    StarsResourceEstimate,
+    StarsSettings,
+    StarViewport,
+    SubjectFilterBounds,
+    blend_stars_into_result,
+    estimate_stars_resources,
+    particles_active,
+    relief_active,
+    star_lock_footprints,
+    stars_active,
+)
+from .stars_relief import apply_native_relief, apply_projected_relief, project_relief_weights
 
 METADATA_LIMIT = 16384
 
@@ -360,6 +376,7 @@ def estimate_series_resources(
     mist_native_shape: tuple[int, int] | None = None,
     cloud_native_shape: tuple[int, int] | None = None,
     backdrop_selection: bool = False,
+    stars_grouped_relief: bool = False,
 ) -> dict[str, int]:
     if (
         type(retained_native_bytes) is not int
@@ -369,6 +386,7 @@ def estimate_series_resources(
         or type(background_light) is not bool
         or type(background_pattern) is not bool
         or type(backdrop_selection) is not bool
+        or type(stars_grouped_relief) is not bool
         or type(spatial_fade_pixels) is not int
         or spatial_fade_pixels < 0
         or type(native_export_peak_bytes) is not int
@@ -434,6 +452,8 @@ def estimate_series_resources(
             ),
             cloud_projection_bytes=cloud_projection_bytes(width, height),
         )
+    if stars_grouped_relief and not sampling.identity:
+        values.update(_grouped_relief_resources(sampling))
     series_peak = sum(value for key, value in values.items() if key != "output_rgba8_bytes")
     if native_export_peak_bytes:
         values["native_export_peak_bytes"] = native_export_peak_bytes
@@ -441,6 +461,130 @@ def estimate_series_resources(
     if values["estimated_peak_bytes"] > sys.maxsize:
         raise ValueError("Series sampling resource estimate exceeds allocation bounds")
     return values
+
+
+def _grouped_relief_resources(sampling: SeriesSamplingPlan) -> dict[str, int]:
+    first, second = (
+        (sampling.x, sampling.y) if sampling.horizontal_first else (sampling.y, sampling.x)
+    )
+    strip_width = min(64, first.output_length)
+    strip_pixels = strip_width * second.output_length
+    color_pixels = strip_width * min(STARS_TILE_SIZE, second.output_length)
+    # The scalar baseline already owns one first pass and active resize transfer.
+    # All three yielded strips, plus their predecessors during advancement, may
+    # coexist. Clipping, indexing and transfer into RGB are additional to the
+    # kernel's own normalized-colour/gain/weight scratch.
+    return {
+        "stars_extra_first_pass_bytes": 2 * 4 * first.output_length * second.core_length,
+        "stars_yielded_strip_bytes": 6 * 4 * strip_pixels,
+        "stars_color_transfer_bytes": 128 * color_pixels + 32 * 1024,
+    }
+
+
+@dataclass(frozen=True)
+class SeriesStarsProjection:
+    viewport: StarViewport
+    subject_filter_bounds: SubjectFilterBounds | None
+    estimate: StarsResourceEstimate
+
+
+def _series_subject_bounds(sampling: SeriesSamplingPlan) -> SubjectFilterBounds | None:
+    if sampling.identity:
+        return None
+    x0, y0, x1, y1 = sampling.layout.subject_bounds_xyxy
+    width, height = sampling.display_dimensions_wh
+
+    def axis_bounds(
+        axis: SamplingAxis, start: int, stop: int, length: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        low, high = _subject_support_bounds(axis, start, stop)
+        support_low = np.zeros(length, dtype=np.intp)
+        support_high = np.zeros_like(support_low)
+        output = slice(axis.output_start, axis.output_start + axis.output_length)
+        np.clip(low, start, stop, out=support_low[output])
+        np.clip(high, start, stop, out=support_high[output])
+        return support_low, support_high
+
+    x_low, x_high = axis_bounds(sampling.x, x0, x1, width)
+    y_low, y_high = axis_bounds(sampling.y, y0, y1, height)
+    return x_low, y_low, x_high, y_high
+
+
+def preflight_series_stars(
+    sampling: SeriesSamplingPlan,
+    native_wh: tuple[int, int],
+    settings: StarsSettings,
+    *,
+    retained_bytes: int = 0,
+    additional_native_bytes: int = 0,
+    decode_protection: bool = True,
+) -> SeriesStarsProjection:
+    """Admit the actual validated layout before Stars decode, render or publication.
+
+    The caller already has the full alpha for layout. Include separately held
+    Stars allocations in additional_native_bytes; decode_protection charges
+    both transient decode and the resulting native lock during rendering.
+    """
+    width, height = validate_presentation_size(sampling.display_dimensions_wh)
+    full_width, full_height = sampling.layout.output_dimensions_wh
+    scale = sampling.layout.scale
+    tx, ty = sampling.layout.translation_xy
+    x0, y0, x1, y1 = sampling.layout.subject_bounds_xyxy
+
+    def axis(
+        full: int, display: int, start: int, stop: int, translation: float
+    ) -> tuple[float, float]:
+        # The layout scale and full/display are rounded quotients of integer
+        # dimensions. Compare those quotients before multiplying back by the
+        # display extent (e.g. 1.025 * 1600 is just below 1640).
+        if scale == full / display:
+            centered = (full - scale * (stop - start)) / 2 - scale * start
+            if translation == centered:
+                # The planner centers the subject. On a native grid its two
+                # edge coordinates give the exact origin, including half cells.
+                return (start + stop - display) / 2, 1.0
+            return -translation / scale, 1.0
+        return -translation / scale, full / (display * scale)
+
+    ox, sx = axis(full_width, width, x0, x1, tx)
+    oy, sy = axis(full_height, height, y0, y1, ty)
+    viewport = StarViewport((width, height), (ox, oy), (sx, sy))
+    # Presentation dimensions are already <=32768/axis, so the shared 128
+    # bytes/axis element bound is below 16 MiB before building filter columns.
+    support = None
+    baseline = estimate_series_resources(
+        sampling, retained_native_bytes=retained_bytes, transparent=False
+    )
+    extra = additional_native_bytes
+    if stars_active(settings):
+        if decode_protection:
+            pixels = native_wh[0] * native_wh[1]
+            estimate_stars_resources(
+                dict(settings, enabled=False),
+                native_wh,
+                viewport,
+                retained_bytes=retained_bytes,
+                additional_native_bytes=extra + pillow_mask_decode_bytes(native_wh, "L") + 2**20,
+            )
+            extra += pixels
+        support = _series_subject_bounds(sampling)
+        if relief_active(settings):
+            if viewport.aligned:
+                # A display-native preview keeps both the straight relieved crop
+                # and its exact composed patch during ordinary scalar filtering.
+                copies = 1 if sampling.identity else 2
+                extra += copies * 6 * sampling.x.core_length * sampling.y.core_length
+            else:
+                extra += sum(_grouped_relief_resources(sampling).values())
+    estimate = estimate_stars_resources(
+        settings,
+        native_wh,
+        viewport,
+        subject_filter_bounds=support,
+        retained_bytes=baseline["estimated_peak_bytes"],
+        additional_native_bytes=extra,
+    )
+    return SeriesStarsProjection(viewport, support, estimate)
 
 
 def _resize_rows(core: np.ndarray, axis: SamplingAxis) -> np.ndarray:
@@ -519,6 +663,70 @@ def _plane_tiles(
                 yield columns, slice(0, second.output_length), tile.T
     finally:
         del intermediate
+
+
+def _rgb_plane_tiles(
+    foreground: np.ndarray,
+    alpha16: np.ndarray,
+    sampling: SeriesSamplingPlan,
+    weight16: np.ndarray | None,
+    opacity: float,
+    filtered_alpha: np.ndarray,
+    stars: StarsOperands,
+    viewport: StarViewport,
+    footprints: StarLockFootprints,
+) -> Iterator[tuple[slice, slice, np.ndarray]]:
+    planes = [
+        _plane_tiles(foreground, alpha16, sampling, channel, weight16, opacity)
+        for channel in range(3)
+    ]
+    for strips in zip(*planes, strict=True):
+        rows, cols, _ = strips[0]
+        if any((r, c) != (rows, cols) for r, c, _ in strips[1:]):
+            raise ProjectError("Series RGB sampling strip bounds disagree")
+        for top in range(rows.start, rows.stop, STARS_TILE_SIZE):
+            for left in range(cols.start, cols.stop, STARS_TILE_SIZE):
+                bottom, right = (
+                    min(rows.stop, top + STARS_TILE_SIZE),
+                    min(cols.stop, left + STARS_TILE_SIZE),
+                )
+                r, c = slice(top, bottom), slice(left, right)
+                local = (
+                    slice(top - rows.start, bottom - rows.start),
+                    slice(left - cols.start, right - cols.start),
+                )
+                alpha = filtered_alpha[r, c].astype(np.float64)
+                ceiling = alpha * 65535
+                rgb = np.empty((*alpha.shape, 3), dtype=np.float64)
+                for channel, (_, _, raw) in enumerate(strips):
+                    if not np.isfinite(raw[local]).all():
+                        raise ValueError("Nonfinite series colour samples")
+                    np.clip(raw[local], 0, ceiling, out=rgb[..., channel])
+                bounds = (
+                    left + sampling.x.output_start,
+                    top + sampling.y.output_start,
+                    right + sampling.x.output_start,
+                    bottom + sampling.y.output_start,
+                )
+                weights = project_relief_weights(stars, viewport, bounds)
+                relief = stars.settings["relief"]
+                changing = (alpha > 0) & (
+                    relief["lift_ev"] * weights[0] != relief["shade_ev"] * weights[1]
+                )
+                if changing.any():
+                    blocked = footprints.blocked(stars.protection, bounds, candidates=changing)
+                    changing &= ~blocked
+                    if changing.any():
+                        straight = np.zeros_like(rgb)
+                        straight[changing] = rgb[changing] / ceiling[changing, None]
+                        adjusted = apply_projected_relief(
+                            straight, weights, alpha, blocked, stars.settings
+                        )
+                        # Re-premultiply only changed samples: a round-trip division
+                        # on a bypass could move a floating tie by one output code.
+                        changing &= np.any(adjusted != straight, axis=2)
+                        rgb[changing] = adjusted[changing] * ceiling[changing, None]
+                yield r, c, rgb
 
 
 def _subject_support_bounds(
@@ -654,30 +862,15 @@ def _apply_series_atmosphere(
     sampling: SeriesSamplingPlan,
     cloud: CloudOperands | None,
     mist: MistOperands | None,
+    subject_filter_bounds: SubjectFilterBounds | None = None,
 ) -> np.ndarray:
     if cloud is not None:
-        width, height = sampling.display_dimensions_wh
         native_x, native_y, footprint = _cloud_series_axes(sampling)
-        support = None
-        if not sampling.identity:
-            x0, y0, x1, y1 = sampling.layout.subject_bounds_xyxy
-
-            def subject_bounds(
-                axis: SamplingAxis, start: int, stop: int, length: int
-            ) -> tuple[np.ndarray, np.ndarray]:
-                low, high = _subject_support_bounds(axis, start, stop)
-                support_low = np.zeros(length, dtype=np.intp)
-                support_high = np.zeros_like(support_low)
-                output = slice(axis.output_start, axis.output_start + axis.output_length)
-                support_low[output], support_high[output] = (
-                    low.clip(start, stop),
-                    high.clip(start, stop),
-                )
-                return support_low, support_high
-
-            x_low, x_high = subject_bounds(sampling.x, x0, x1, width)
-            y_low, y_high = subject_bounds(sampling.y, y0, y1, height)
-            support = x_low, y_low, x_high, y_high
+        support = (
+            subject_filter_bounds
+            if subject_filter_bounds is not None
+            else _series_subject_bounds(sampling)
+        )
         CloudProjector(cloud).blend(
             result,
             native_x,
@@ -686,6 +879,54 @@ def _apply_series_atmosphere(
             subject_support_xyxy=support,
         )
     return _apply_series_mist(result, sampling, mist)
+
+
+def _subject_tiles(shape: tuple[int, ...]) -> Iterator[tuple[slice, slice]]:
+    for top in range(0, shape[0], 64):
+        for left in range(0, shape[1], STARS_TILE_SIZE):
+            yield slice(top, top + 64), slice(left, left + STARS_TILE_SIZE)
+
+
+def _compose_aligned_subject(
+    destination: np.ndarray,
+    shown: np.ndarray,
+    foreground: np.ndarray,
+    alpha16: np.ndarray,
+    weight16: np.ndarray | None,
+    opacity: float,
+    spatial_amount: np.ndarray | None,
+    target: np.ndarray | None,
+    transparent: bool,
+    backdrop_only: np.ndarray | None,
+) -> None:
+    from .export import _foreground_contribution
+
+    for region in _subject_tiles(alpha16.shape):
+        alpha = alpha16[region].astype(np.float64) / 65535
+        if backdrop_only is not None:
+            backdrop_only[region] = alpha == 0
+        if spatial_amount is not None and target is not None:
+            contribution = (
+                blend_background_float(foreground[region], target[region], spatial_amount[region])
+                * alpha[..., None]
+            )
+        else:
+            contribution = _foreground_contribution(
+                foreground[region],
+                alpha16[region],
+                None if weight16 is None else weight16[region],
+                opacity,
+            )
+        output = destination[region]
+        if transparent:
+            output[..., 3] = np.rint(alpha * 255).astype(np.uint8)
+            np.divide(contribution, alpha[..., None], out=contribution, where=alpha[..., None] > 0)
+            output[..., :3] = np.rint(contribution / 257).astype(np.uint8)
+            output[output[..., 3] == 0, :3] = 0
+        else:
+            output[:] = np.rint(
+                contribution + shown[region].astype(np.float64) * (1 - alpha[..., None])
+            ).astype(np.uint16)
 
 
 def render_series(
@@ -704,7 +945,14 @@ def render_series(
     mist: MistOperands | None = None,
     cloud: CloudOperands | None = None,
     backdrop_only: np.ndarray | None = None,
+    stars: StarsOperands | None = None,
 ) -> np.ndarray:
+    """Render the selected native foreground and alpha into the validated series layout.
+
+    Active Result Stars must share the selected alpha16 array or an identical
+    native view (same data pointer, shape and strides). Detached copies, even
+    equal copies, cannot establish this single authoritative alpha operand.
+    """
     from .background import LEGACY_BACKGROUND, make_background, sample_background
     from .background_light import (
         combine_background_light,
@@ -790,6 +1038,21 @@ def render_series(
         != sampling.layout.subject_bounds_xyxy
     ):
         raise ValueError("Series sampling mask bounds are stale")
+    projection = None
+    if stars is not None and not (transparent or black_background) and stars_active(stars.settings):
+        if stars.size_wh != native_wh or stars.native_size_wh != native_wh:
+            raise ProjectError("Series Stars requires full native operands")
+        stars.validate_alpha_view(alpha16)
+        projection = preflight_series_stars(
+            sampling,
+            native_wh,
+            stars.settings,
+            retained_bytes=foreground.nbytes + alpha16.nbytes,
+            decode_protection=False,
+            additional_native_bytes=stars.protection.nbytes,
+        )
+    else:
+        stars = None
     if cloud is not None:
         validate_series_cloud_work(sampling, native_wh, cloud.settings)
     _foreground_contribution(
@@ -822,6 +1085,10 @@ def render_series(
         mist_native_shape=(alpha16.shape[0], alpha16.shape[1]) if mist is not None else None,
         cloud_native_shape=(alpha16.shape[0], alpha16.shape[1]) if cloud is not None else None,
         backdrop_selection=backdrop_only is not None,
+        stars_grouped_relief=stars is not None
+        and projection is not None
+        and not projection.viewport.aligned
+        and relief_active(stars.settings),
     )
     if backdrop_only is not None:
         backdrop_only.fill(True)
@@ -883,42 +1150,62 @@ def render_series(
                 result[rows] = combine_background_pattern(result[rows], pattern_weight, pattern)
     x, y = sampling.x, sampling.y
     x0, y0, x1, y1 = sampling.layout.subject_bounds_xyxy
-    if sampling.identity:
-        tx, ty = (int(value) for value in sampling.layout.translation_xy)
-        for start in range(y0, y1, 64):
-            stop = min(start + 64, y1)
-            rows, columns = slice(start + ty, stop + ty), slice(x0 + tx, x1 + tx)
-            alpha = alpha16[start:stop, x0:x1].astype(np.float64) / 65535
-            if backdrop_only is not None:
-                backdrop_only[rows, columns] = alpha == 0
-            contribution = _foreground_contribution(
-                foreground[start:stop, x0:x1],
-                alpha16[start:stop, x0:x1],
-                None if weight16 is None else weight16[start:stop, x0:x1],
-                opacity,
+
+    def finish_result() -> np.ndarray:
+        _apply_series_atmosphere(
+            result,
+            sampling,
+            cloud,
+            mist,
+            None if projection is None else projection.subject_filter_bounds,
+        )
+        if stars is not None and projection is not None and particles_active(stars.settings):
+            blend_stars_into_result(
+                result,
+                stars,
+                projection.viewport,
+                subject_filter_bounds=projection.subject_filter_bounds,
             )
-            if native_amount is not None and target is not None:
-                contribution = (
-                    blend_background_float(
-                        foreground[start:stop, x0:x1],
-                        target[rows, columns],
-                        native_amount[start:stop, x0:x1],
-                    )
-                    * alpha[..., None]
-                )
-            if transparent:
-                result[rows, columns, 3] = np.rint(alpha * 255).astype(np.uint8)
-                np.divide(
-                    contribution, alpha[..., None], out=contribution, where=alpha[..., None] > 0
-                )
-                result[rows, columns, :3] = np.rint(contribution / 257).astype(np.uint8)
-                region = result[rows, columns]
-                region[region[..., 3] == 0, :3] = 0
-            else:
-                result[rows, columns] = np.rint(
-                    contribution + result[rows, columns].astype(np.float64) * (1 - alpha[..., None])
-                ).astype(np.uint16)
-        return _apply_series_atmosphere(result, sampling, cloud, mist)
+        return result
+
+    aligned_relief = (
+        stars is not None
+        and projection is not None
+        and projection.viewport.aligned
+        and relief_active(stars.settings)
+    )
+    native_patch = None
+    native_core = foreground[y0:y1, x0:x1]
+    selected_core = native_core
+    if sampling.identity or aligned_relief:
+        shift_x, shift_y = (int(v) for v in sampling.layout.translation_xy)
+        if aligned_relief and stars is not None and projection is not None:
+            shift_x, shift_y = (-int(v) for v in projection.viewport.native_origin_xy)
+            selected_core = apply_native_relief(native_core, stars.crop(x0, y0, x1, y1))
+        if sampling.identity or selected_core is not native_core:
+            output_region = slice(y0 + shift_y, y1 + shift_y), slice(x0 + shift_x, x1 + shift_x)
+            shown_core = result[output_region]
+            # An enlarged series preview may land exactly on the native grid.
+            # Keep the ordinary scalar renderer's bypass bytes in that case and
+            # substitute only genuinely changed native relief samples before atmosphere.
+            if not sampling.identity:
+                native_patch = np.empty_like(selected_core)
+            _compose_aligned_subject(
+                shown_core if native_patch is None else native_patch,
+                shown_core,
+                selected_core,
+                alpha16[y0:y1, x0:x1],
+                None if weight16 is None else weight16[y0:y1, x0:x1],
+                opacity,
+                None if native_amount is None else native_amount[y0:y1, x0:x1],
+                None if target is None else target[output_region],
+                transparent,
+                None
+                if backdrop_only is None or not sampling.identity
+                else backdrop_only[output_region],
+            )
+        if sampling.identity:
+            return finish_result()
     alpha = np.empty((y.output_length, x.output_length), np.float32)
     for rows, columns, tile in _plane_tiles(foreground, alpha16, sampling, -1, weight16, opacity):
         if not np.isfinite(tile).all():
@@ -946,55 +1233,88 @@ def render_series(
                 x.output_start : x.output_start + x.output_length,
                 3,
             ] = np.rint(alpha[start:stop].astype(np.float64) * 255).astype(np.uint8)
-    for channel in range(3):
-        for rows, columns, tile in _plane_tiles(
-            foreground, alpha16, sampling, channel, weight16, opacity
+
+    def contributions() -> Iterator[tuple[int, slice, slice, np.ndarray, np.ndarray]]:
+        if (
+            stars is not None
+            and projection is not None
+            and not aligned_relief
+            and relief_active(stars.settings)
         ):
-            if not np.isfinite(tile).all():
-                raise ValueError("Nonfinite series colour samples")
-            bounded_alpha = alpha[rows, columns].astype(np.float64)
-            contribution = np.clip(tile.astype(np.float64), 0, 65535 * bounded_alpha)
-            target_rows = slice(rows.start + y.output_start, rows.stop + y.output_start)
-            target_columns = slice(columns.start + x.output_start, columns.stop + x.output_start)
-            if filtered_amount is not None and target is not None:
-                ratio = np.divide(
-                    filtered_amount[rows, columns].astype(np.float64),
-                    bounded_alpha,
-                    out=np.zeros_like(bounded_alpha),
-                    where=bounded_alpha > 0,
-                )
-                straight = np.divide(
-                    contribution,
-                    bounded_alpha,
-                    out=np.zeros_like(contribution),
-                    where=bounded_alpha > 0,
-                )
-                faded = _blend_background_channel(
-                    straight, target[target_rows, target_columns, channel], ratio
-                )
-                if transparent:
-                    result[target_rows, target_columns, channel] = np.rint(faded / 257).astype(
-                        np.uint8
-                    )
-                    continue
-                else:
-                    changed = ratio != 0
-                    contribution[changed] = faded[changed] * bounded_alpha[changed]
+            footprints = star_lock_footprints(
+                native_wh,
+                projection.viewport,
+                subject_filter_bounds=projection.subject_filter_bounds,
+            )
+            for rows, columns, rgb in _rgb_plane_tiles(
+                foreground,
+                alpha16,
+                sampling,
+                weight16,
+                opacity,
+                alpha,
+                stars,
+                projection.viewport,
+                footprints,
+            ):
+                bounded_alpha = alpha[rows, columns].astype(np.float64)
+                for channel in range(3):
+                    yield channel, rows, columns, rgb[..., channel], bounded_alpha
+        else:
+            for channel in range(3):
+                for rows, columns, tile in _plane_tiles(
+                    foreground, alpha16, sampling, channel, weight16, opacity
+                ):
+                    if not np.isfinite(tile).all():
+                        raise ValueError("Nonfinite series colour samples")
+                    bounded_alpha = alpha[rows, columns].astype(np.float64)
+                    clipped = np.clip(tile.astype(np.float64), 0, 65535 * bounded_alpha)
+                    yield channel, rows, columns, clipped, bounded_alpha
+
+    for channel, rows, columns, contribution, bounded_alpha in contributions():
+        target_rows = slice(rows.start + y.output_start, rows.stop + y.output_start)
+        target_columns = slice(columns.start + x.output_start, columns.stop + x.output_start)
+        if filtered_amount is not None and target is not None:
+            ratio = np.divide(
+                filtered_amount[rows, columns].astype(np.float64),
+                bounded_alpha,
+                out=np.zeros_like(bounded_alpha),
+                where=bounded_alpha > 0,
+            )
+            straight = np.divide(
+                contribution,
+                bounded_alpha,
+                out=np.zeros_like(contribution),
+                where=bounded_alpha > 0,
+            )
+            faded = _blend_background_channel(
+                straight, target[target_rows, target_columns, channel], ratio
+            )
             if transparent:
-                np.divide(contribution, bounded_alpha, out=contribution, where=bounded_alpha > 0)
-                result[target_rows, target_columns, channel] = np.rint(contribution / 257).astype(
-                    np.uint8
-                )
+                result[target_rows, target_columns, channel] = np.rint(faded / 257).astype(np.uint8)
+                continue
             else:
-                backdrop = result[target_rows, target_columns, channel].astype(np.float64)
-                result[target_rows, target_columns, channel] = np.rint(
-                    contribution + backdrop * (1 - bounded_alpha)
-                ).astype(np.uint16)
+                changed = ratio != 0
+                contribution[changed] = faded[changed] * bounded_alpha[changed]
+        if transparent:
+            np.divide(contribution, bounded_alpha, out=contribution, where=bounded_alpha > 0)
+            result[target_rows, target_columns, channel] = np.rint(contribution / 257).astype(
+                np.uint8
+            )
+        else:
+            backdrop = result[target_rows, target_columns, channel].astype(np.float64)
+            result[target_rows, target_columns, channel] = np.rint(
+                contribution + backdrop * (1 - bounded_alpha)
+            ).astype(np.uint16)
     if transparent:
         for start in range(0, height, 64):
             rgba_rows = result[start : start + 64]
             rgba_rows[rgba_rows[..., 3] == 0, :3] = 0
-    return _apply_series_atmosphere(result, sampling, cloud, mist)
+    if native_patch is not None:
+        for region in _subject_tiles(native_core.shape):
+            changed = np.any(selected_core[region] != native_core[region], axis=2)
+            np.copyto(shown_core[region], native_patch[region], where=changed[..., None])
+    return finish_result()
 
 
 def read_series_settings(

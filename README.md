@@ -25,7 +25,9 @@ same-size PNG8 viewing copies. Run matting directly after preparation to review
 the actual masked photograph.
 
 New projects use developed-image identities and schema-2 state and recipes.
-Cloud-bearing revisions use schema 3. Immutable masks, RGB16 layers and effect
+Stars-bearing revisions use schema 4, including Stars OFF. Without Stars,
+Cloud-bearing revisions use schema 3 and other revisions retain schema 2.
+Immutable masks, RGB16 layers and effect
 operands are shared within the project. Revisions retain text and a small
 overview. Old schema-1 projects are preserved and rejected without migration.
 Effective revision recipes and consumed draft snapshots are separate.
@@ -47,7 +49,7 @@ Black and transparent alternatives are independent opt-ins. Complete editable
 layers are optional: native exports include them in the same folder; presentation
 exports add a native editable companion and retain
 their selected geometry. An intact matching delivery is validated and reused
-before rendering. See the [delivery contract](docs/file-contract.md#requested-result-deliveries).
+without recomposing the final output. See the [delivery contract](docs/file-contract.md#requested-result-deliveries).
 
 Scoped repairs save quantized operands for replay without models. Restore selects
 saved working inputs without changing final acceptance. `status` and `resume`
@@ -123,6 +125,15 @@ in Result. Its **Vapor** style draws uneven wisps through a charcoal bank around
 a point you keep clear. Feathered Clear mist shapes and saved locks protect other
 detail. Apply or compare the saved layer offline. Native editable exports keep the Mist maps and
 settings, and both framing modes support editable delivery. [Mist workflow](docs/workflow.md#mist)
+
+**Stars** adds a continuous, seeded field ranging from sparse points to fine
+stardust. Optional near and far accents provide pictorial depth; far accents
+follow the saved matte's occlusion. Independent Lift and Shade ovals provide
+mild surface relief on the Result without changing Local exposure or saved
+foreground pixels. Apply the draft explicitly and compare saved Stars, relief
+or depth OFF. Hard locks protect both stages. Native editable deliveries retain
+the exact alpha, protection, settings and pre-relief foreground needed for replay.
+[Stars workflow](docs/workflow.md#stars) · [Saved contract](docs/file-contract.md#saved-stars)
 
 Background appearance saves a tone and broad variation behind the matte. New
 projects start warm near-black (`#120708`, variation 55%); schema-2 recipes without background settings stay
@@ -282,6 +293,9 @@ The skill applies no photo edits.
 | Editable backdrop patterns, saved weight field and seeded layouts | `src/blackmask/background_pattern.py`, `src/blackmask/background_pattern_generation.py` |
 | Spatial-light Cloud, framed projection and immutable operands | `src/blackmask/cloud.py`, `src/blackmask/cloud_store.py` |
 | Deterministic post-composite Mist, Clear mist and saved operands | `src/blackmask/mist.py` |
+| Continuous particles, footprint integration and Stars resource bounds | `src/blackmask/stars.py` |
+| Native and projected Result-only Lift/Shade relief | `src/blackmask/stars_relief.py` |
+| Canonical Stars settings, recipe adapters and saved ancestry witnesses | `src/blackmask/stars_store.py` |
 | Shared immutable raster references and role validation | `src/blackmask/assets.py` |
 | Typed editable recipe/groups | `src/blackmask/recipe.py` |
 | Portable appearance recipes and subject-relative scalar/layout conversion | `src/blackmask/appearance_recipes.py` |

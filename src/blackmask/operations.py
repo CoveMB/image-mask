@@ -56,8 +56,16 @@ from .project import (
     read_project,
     read_revision,
     record_generated_result,
+    revision_schema_for_effects,
 )
 from .recipe import Recipe
+from .stars_store import (
+    ALPHA_ROLE,
+    PROTECTION_ROLE,
+    stage_stars,
+    stars_settings_from_recipe,
+    stars_settings_to_recipe,
+)
 
 
 @dataclass(frozen=True)
@@ -105,6 +113,19 @@ def draft_digest(project: Path) -> str:
         saved_asset(project, "recipe.toml").read_bytes()
         + b"\0"
         + saved_asset(project, "guides.json").read_bytes()
+    )
+
+
+def _same_effective_recipe(
+    first: dict[str, Any], second: dict[str, Any], size: tuple[int, int]
+) -> bool:
+    """Raw TOML can be reused only if it preserves canonical Stars settings, including signed zero."""
+    if first != second:
+        return False
+    if "stars" not in first:
+        return True
+    return _json_bytes(stars_settings_from_recipe(first["stars"], size)) == _json_bytes(
+        stars_settings_from_recipe(second["stars"], size)
     )
 
 
@@ -308,6 +329,7 @@ def apply_operation(
     request_file: Path | None = None,
     expected_revision_manifest_sha256: str | None = None,
     expected_authoring_digest: str | None = None,
+    classified_stars_bytes: bytes | None = None,
     storage_config: StorageConfig | None = None,
 ) -> dict[str, Any]:
     """Validate a prepare request, process snapshots, return actual identities and review paths."""
@@ -326,10 +348,10 @@ def apply_operation(
                     or re.fullmatch(r"[a-f0-9]{64}", expected_revision_manifest_sha256) is None
                 ):
                     raise ProjectError("Invalid expected raw revision manifest identity")
-                # Mist and Cloud validate bounded requests before opening native rasters.
+                # Bounded effect requests must be admitted before opening native rasters.
                 state = (
                     _read_json(project, "state.json")
-                    if "mist" in operation or "cloud" in operation
+                    if any(name in operation for name in ("mist", "cloud", "stars"))
                     else read_project(project)
                 )
                 parent = state["working_revision"]
@@ -359,6 +381,7 @@ def apply_operation(
                         request_file,
                         expected_revision_manifest_sha256=expected_revision_manifest_sha256,
                         expected_authoring_digest=expected_authoring_digest,
+                        classified_stars_bytes=classified_stars_bytes,
                     ),
                     storage_config,
                     generated=True,
@@ -692,6 +715,16 @@ def _prepare(
                 raise ProjectError("Prepared asset round trip failed")
     mist_record = stage_mist(project, parent, stage, assets, parent_manifest or {})
     cloud_record = stage_cloud(project, parent, stage, assets, parent_manifest or {})
+    stars_record = stage_stars(
+        project,
+        parent,
+        stage,
+        assets,
+        parent_manifest or {},
+        target_kind="prepare",
+        current_alpha_role=None,
+        current_lock_role=PROTECTION_ROLE,
+    )
     (stage / "result.json").write_bytes(
         _json_bytes(
             {
@@ -721,7 +754,6 @@ def _prepare(
     new_guides = _json_bytes(guides) if external else snapshots["guides.json"]
     new_digest = digest(snapshots["recipe.toml"] + b"\0" + new_guides)
     manifest = {
-        "schema_version": 3 if cloud_record is not None else 2,
         "revision": revision,
         "parent": parent,
         "developed_id": state["developed_id"],
@@ -756,7 +788,9 @@ def _prepare(
         **({"background_pattern": background_pattern} if background_pattern is not None else {}),
         **({"mist": mist_record} if mist_record is not None else {}),
         **({"cloud": cloud_record} if cloud_record is not None else {}),
+        **({"stars": stars_record} if stars_record is not None else {}),
     }
+    manifest["schema_version"] = revision_schema_for_effects(manifest)
     (stage / "manifest.json").write_bytes(_json_bytes(manifest))
     for path in stage.rglob("*"):
         if path.is_file():
@@ -765,7 +799,7 @@ def _prepare(
     for path in sorted((p for p in stage.rglob("*") if p.is_dir()), reverse=True):
         _sync_directory(path)
     _sync_directory(stage)
-    if cloud_record is not None:
+    if cloud_record is not None or stars_record is not None:
         _validate_revision_directory(
             project, revision, state["developed_id"], str(stage.relative_to(project))
         )
@@ -1457,9 +1491,11 @@ def _matte(
         validate_merge(
             parent_alpha, support, raster.protection, raster.lock_values16, trimap, policy
         )
-        prepared_parent_layers(project, parent, state["developed_id"])
+        before_manifest = prepared_parent_layers(project, parent, state["developed_id"])
         ancestor = parent
         while ancestor:
+            if ancestor in ancestor_hashes:
+                raise ProjectError("Cyclic prepared repair ancestry")
             ancestor_manifest = read_revision(project, ancestor, state["developed_id"])
             ancestor_hashes[ancestor] = digest(
                 saved_asset(project, f"revisions/{ancestor}/manifest.json").read_bytes()
@@ -1468,8 +1504,8 @@ def _matte(
                 break
             ancestor = ancestor_manifest["parent"]
     from .cloud import cloud_resource_bytes
-    from .cloud_store import saved_cloud, stage_cloud
-    from .mist import mist_resource_bytes, saved_mist, stage_mist
+    from .cloud_store import stage_cloud
+    from .mist import mist_resource_bytes, stage_mist
 
     if preview_identity is None:
         check_space(
@@ -1835,6 +1871,7 @@ def _matte(
         inherit_shading,
         inherit_shadow_fade,
         inherit_spatial_fade,
+        saved_overview_effects,
         saved_spatial_fade,
         select_post_exposure_foreground,
     )
@@ -1895,9 +1932,20 @@ def _matte(
     )
     mist_record = stage_mist(project, parent, stage, assets, manifest)
     cloud_record = stage_cloud(project, parent, stage, assets, manifest)
+    stars_record = stage_stars(
+        project,
+        parent,
+        stage,
+        assets,
+        manifest,
+        target_kind="repair" if repairing else "matte",
+        current_alpha_role=ALPHA_ROLE,
+        current_lock_role=PROTECTION_ROLE,
+    )
     # Preparation snapshots requested drafts. A completed matte applies those
     # guides/matting settings but only inherits the previously generated effects.
-    effective_recipe = tomllib.loads(snapshots["recipe.toml"].decode())
+    pending_recipe = tomllib.loads(snapshots["recipe.toml"].decode())
+    effective_recipe = dict(pending_recipe)
     defaults = Recipe(state["developed_id"]).to_dict()
     for name, inherited in (
         ("color_cleanup", cleanup),
@@ -1913,11 +1961,14 @@ def _matte(
         ("background_pattern", background_pattern),
         ("mist", mist_record),
         ("cloud", cloud_record),
+        ("stars", stars_record),
     ):
         if inherited is not None:
             effective_recipe[name] = (
                 {"enabled": inherited["enabled"], "strength": inherited["strength"]}
                 if name == "color_cleanup"
+                else stars_settings_to_recipe(inherited["settings"])
+                if name == "stars"
                 else dict(inherited["settings"])
             )
         elif name in effective_recipe:
@@ -1927,7 +1978,7 @@ def _matte(
                 effective_recipe.pop(name)
     effective_recipe_bytes = (
         snapshots["recipe.toml"]
-        if effective_recipe == tomllib.loads(snapshots["recipe.toml"].decode())
+        if _same_effective_recipe(effective_recipe, pending_recipe, (width, height))
         else tomli_w.dumps(effective_recipe).encode()
     )
     (stage / "recipe.toml").write_bytes(effective_recipe_bytes)
@@ -1997,7 +2048,7 @@ def _matte(
         },
         effects_off=stale_effects,
     )
-    from .export import read_rgb16
+    from .export import preflight_stars_review_product, read_rgb16
 
     background_pixels = (
         read_rgb16(stage_asset(project, stage, assets, "background/background_rgb16.tif"))
@@ -2056,6 +2107,8 @@ def _matte(
             background_pattern["settings"] if background_pattern is not None else None
         )
     )
+    if repairing and not stale_effects:
+        preflight_stars_review_product([context], stars_record, before_manifest.get("stars"))
     write_revision_overview(
         stage / "review",
         pixels,
@@ -2071,16 +2124,22 @@ def _matte(
         crops=[context] if repairing else None,
         weight16=review_weight,
         opacity=review_opacity,
-        mist=saved_mist(
-            project, stage, {"assets": assets, "mist": mist_record}, effects_off=stale_effects
-        )
-        if mist_record is not None
-        else None,
-        cloud=saved_cloud(
-            project, stage, {"assets": assets, "cloud": cloud_record}, effects_off=stale_effects
-        )
-        if cloud_record is not None
-        else None,
+        **saved_overview_effects(
+            project,
+            stage,
+            {
+                "assets": assets,
+                **({"mist": mist_record} if mist_record is not None else {}),
+                **({"cloud": cloud_record} if cloud_record is not None else {}),
+                **({"stars": stars_record} if stars_record is not None else {}),
+            },
+            alpha,
+            protection=raster.protection,
+            crops=[context] if repairing else None,
+            effects_off=stale_effects,
+            has_backdrop=background_pixels is not None or shown is not None,
+            retained_bytes=pixels.nbytes + review_foreground.nbytes,
+        ),
     )
     if repairing:
         if parent_alpha is None:
@@ -2119,19 +2178,20 @@ def _matte(
             crops=[context],
             weight16=review_weight,
             opacity=review_opacity,
-            mist=saved_mist(
+            **saved_overview_effects(
                 project,
                 saved_asset(project, f"revisions/{parent}"),
                 manifest,
+                parent_alpha,
+                crops=[context],
                 effects_off=stale_effects,
+                has_backdrop=background_pixels is not None or shown is not None,
+                retained_bytes=pixels.nbytes + before_foreground.nbytes,
+                complete_ancestor=before_manifest,
             ),
-            cloud=saved_cloud(
-                project,
-                saved_asset(project, f"revisions/{parent}"),
-                manifest,
-                effects_off=stale_effects,
-            ),
-            align_result=mist_record is not None or cloud_record is not None,
+            align_result=mist_record is not None
+            or cloud_record is not None
+            or stars_record is not None,
         )
     if cleanup:
         for review_name in ("review", "review-before") if repairing else ("review",):
@@ -2257,6 +2317,7 @@ def _matte(
         **({"background_pattern": background_pattern} if background_pattern is not None else {}),
         **({"mist": mist_record} if mist_record is not None else {}),
         **({"cloud": cloud_record} if cloud_record is not None else {}),
+        **({"stars": stars_record} if stars_record is not None else {}),
     }
     (stage / "result.json").write_bytes(_json_bytes(result))
     collect_stage_assets(project, stage, assets)
@@ -2264,7 +2325,6 @@ def _matte(
         str(p.relative_to(stage)): digest(p.read_bytes()) for p in stage.rglob("*") if p.is_file()
     }
     new_manifest = {
-        "schema_version": 3 if cloud_record is not None else 2,
         **result,
         "complete": True,
         "draft_digest": revision_inputs_digest,
@@ -2278,6 +2338,7 @@ def _matte(
         "model_view_precision_bits": 8,
         "compositing": "encoded-sRGB float64 ties-to-even; alpha once",
     }
+    new_manifest["schema_version"] = revision_schema_for_effects(new_manifest)
     (stage / "manifest.json").write_bytes(_json_bytes(new_manifest))
     for path in stage.rglob("*"):
         if path.is_file():
@@ -2286,7 +2347,7 @@ def _matte(
     for path in sorted((p for p in stage.rglob("*") if p.is_dir()), reverse=True):
         _sync_directory(path)
     _sync_directory(stage)
-    if cloud_record is not None:
+    if cloud_record is not None or stars_record is not None:
         _validate_revision_directory(
             project, revision, state["developed_id"], str(stage.relative_to(project))
         )
@@ -3038,19 +3099,9 @@ def _validate_cache_context(project: Path) -> None:
                 != digest((project / "revisions" / revision / "manifest.json").read_bytes())
             ):
                 raise ProjectError("Invalid permanent delivery native asset references")
-            from .export import _delivery_members, _validate_delivery
+            from .export import validate_permanent_delivery
 
-            request_record = {
-                key: value
-                for key, value in record.items()
-                if key not in {"files", "editable_companion"}
-            }
-            _validate_delivery(
-                directory,
-                request_record,
-                _delivery_members(request_record, manifest),
-                companion_binding=record.get("editable_companion"),
-            )
+            validate_permanent_delivery(project, directory, state, manifest, record)
 
 
 def _cache_prediction(descriptor: int, name: str) -> dict[str, Any]:

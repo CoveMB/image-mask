@@ -899,14 +899,36 @@ def _validate_cloud_semantics(
     validate_cloud_revision(project, directory, json.loads(manifest_bytes), size)
 
 
+def revision_schema_for_effects(records: dict[str, Any]) -> int:
+    """Optional immutable effects determine the minimum readable revision schema."""
+    if "stars" in records:
+        return 4
+    return 3 if "cloud" in records else 2
+
+
 def _validate_revision_directory(
     project: Path, revision: str, developed_id: str, directory: str
+) -> dict[str, Any]:
+    """Share signature-keyed object verification across this entire validation walk."""
+    validation = _read_validation.get()
+    if validation is not None:
+        return _validate_revision_files(project, revision, developed_id, directory, validation)
+    with _validation_scope():
+        return _validate_revision_files(project, revision, developed_id, directory, None)
+
+
+def _validate_revision_files(
+    project: Path,
+    revision: str,
+    developed_id: str,
+    directory: str,
+    validation: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Same immutable contract for a retained completed stage and a published revision."""
     manifest = _read_json(project, f"{directory}/manifest.json")
     if (
         type(manifest.get("schema_version")) is not int
-        or manifest["schema_version"] != (3 if "cloud" in manifest else 2)
+        or manifest["schema_version"] != revision_schema_for_effects(manifest)
         or manifest.get("revision") != revision
         or manifest.get("developed_id") != developed_id
         or manifest.get("complete") is not True
@@ -943,6 +965,7 @@ def _validate_revision_directory(
     from .mist import parse_mist_json, validate_mist_bindings, validate_mist_revision
     from .shadow_fade import validate_shadow_fade_bindings
     from .spatial_fade import validate_spatial_bindings
+    from .stars_store import validate_stars_revision
     from .texture import TEXTURE_PREFIX, TEXTURE_RASTERS, TEXTURE_TEXT
     from .tone_curve import TONE_CURVE_PREFIX, TONE_CURVE_RASTERS
 
@@ -993,6 +1016,7 @@ def _validate_revision_directory(
     pattern_directory = _asset(project, directory)
     validate_background_pattern_bindings(pattern_directory, manifest)
     validate_mist_bindings(_asset(project, directory), manifest)
+    validate_stars_revision(project, pattern_directory, manifest)
     validate_cloud_bindings(pattern_directory, manifest)
     if "cloud" in manifest and _json_bytes(
         parse_cloud_json(_asset(project, f"{directory}/manifest.json").read_bytes(), bounded=False)
@@ -1025,7 +1049,6 @@ def _validate_revision_directory(
             record.get(name) != metadata[name] for name in ("width", "height")
         ):
             raise ProjectError("Saved Background pattern dimensions differ from master")
-    validation = _read_validation.get()
     key = (str(project), directory)
     signature = (
         _revision_signature(project, directory, manifest) if validation is not None else None
@@ -1034,7 +1057,7 @@ def _validate_revision_directory(
         cached = validation["revisions"].get(key)
         if cached is not None and cached[0] == signature:
             return copy.deepcopy(cached[1])
-    from .assets import revision_asset, revision_hashes
+    from .assets import _checksum, revision_asset, revision_hashes
 
     for name, expected_hash in revision_hashes(manifest).items():
         relative = Path(name)
@@ -1045,7 +1068,7 @@ def _validate_revision_directory(
             # The canonical resolver already hashes every shared object before cache reuse.
             continue
         try:
-            if digest(path.read_bytes()) != expected_hash:
+            if _checksum(path) != expected_hash:
                 raise ProjectError(f"Saved revision hash mismatch: {revision}/{name}")
         except OSError as error:
             raise ProjectError(f"Missing saved revision asset: {name}") from error

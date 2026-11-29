@@ -303,11 +303,20 @@ def test_preparing_partial_lock_carries_alpha_exact_and_explicit_removal(tmp_pat
     assert not np.any(np.array(Image.open(saved_raster(removed["protection_file"]))))
 
 
-def test_midrun_saved_lock_manifest_and_values_change_rejected(tmp_path):
-
+@pytest.mark.parametrize("relationship", ["ancestor", "sibling"])
+def test_midrun_saved_lock_manifest_and_values_change_rejected(tmp_path, relationship):
     _, project = opened(tmp_path)
     values = np.array([[0, 12345, 65535], [17, 33333, 60000]], dtype=np.uint16)
-    first = saved_alpha_fixture(project, values)
+    common = operations.apply_operation(project, request(project))
+    donor = saved_alpha_fixture(project, values)
+    assert donor["parent"] == common["revision"]
+    if relationship == "sibling":
+        operations.restore_revision(project, common["revision"], replace_drafts=True)
+    working = operations.apply_operation(project, request(project))
+    assert working["parent"] == (
+        donor["revision"] if relationship == "ancestor" else common["revision"]
+    )
+    assert working["revision"] != donor["revision"]
     filename = edits(
         project,
         [
@@ -316,14 +325,14 @@ def test_midrun_saved_lock_manifest_and_values_change_rejected(tmp_path):
                 "role": "lock",
                 "shape": "rectangle",
                 "xyxy": [1, 0, 2, 2],
-                "revision": first["revision"],
+                "revision": donor["revision"],
             }
         ],
     )
-    directory = Path(first["manifest_file"]).parent
-    # Make first a non-parent lock dependency so parent recheck alone cannot protect it.
-    operations.apply_operation(project, request(project))
+    directory = Path(donor["manifest_file"]).parent
     before = (project / "state.json").read_bytes()
+    revisions = project / "revisions"
+    published = {p.name for p in revisions.glob("rev-*")}
 
     def interfere(*args):
         Image.fromarray(np.zeros_like(values)).save(directory / "base_alpha16.png")
@@ -333,11 +342,18 @@ def test_midrun_saved_lock_manifest_and_values_change_rejected(tmp_path):
         return []
 
     with (
-        patch("blackmask.operations.select_candidates", side_effect=interfere),
-        pytest.raises(ProjectError, match="Stale|stale"),
+        patch("blackmask.operations.select_candidates", side_effect=interfere) as selection,
+        pytest.raises(ProjectError) as failure,
     ):
         operations.apply_operation(project, request(project, guide_edits_file=filename))
+    selection.assert_called()
+    assert str(failure.value) == (
+        "Invalid Stars parent manifest binding"
+        if relationship == "ancestor"
+        else "Stale saved lock dependency changed during prepare"
+    )
     assert (project / "state.json").read_bytes() == before
+    assert {p.name for p in revisions.glob("rev-*")} == published
 
 
 def test_request_file_mutation_rejected_and_original_bytes_snapshotted(tmp_path):

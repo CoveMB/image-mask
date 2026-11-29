@@ -463,18 +463,19 @@ def test_external_request_unavailable_then_clear_and_native_recompute(tmp_path, 
 def test_noncurrent_asset_reference_blocks_cold_and_warm_clear(tmp_path):
     from test_cli import run
 
-    _, project, old = prepared(tmp_path)
-    current = operations.apply_operation(project, request(project))
-    assert old["revision"] == "rev-001" and current["revision"] == "rev-002"
+    _, project, initial = prepared(tmp_path)
+    descendant = operations.apply_operation(project, request(project))
+    assert initial["revision"] == "rev-001" and descendant["revision"] == "rev-002"
+    operations.restore_revision(project, initial["revision"], replace_drafts=True)
     assert not (project / "requests").exists()
     entries = predictions(project)
     assert operations.inspect_processing_cache(project)["blockers"] == []
-    old_manifest = project / "revisions" / old["revision"] / "manifest.json"
-    manifest = json.loads(old_manifest.read_bytes())
+    noncurrent_manifest = project / "revisions" / descendant["revision"] / "manifest.json"
+    manifest = json.loads(noncurrent_manifest.read_bytes())
     assert manifest["assets"]
     next(iter(manifest["assets"].values()))["path"] = str(entries[0].relative_to(project))
-    old_manifest.write_text(json.dumps(manifest))
-    assert read_project(project)["working_revision"] == current["revision"]
+    noncurrent_manifest.write_text(json.dumps(manifest))
+    assert read_project(project)["working_revision"] == initial["revision"]
     before = inventory(project)
     cold = run("cache", "inspect", project)
     assert cold.returncode == 0, cold.stderr
@@ -484,6 +485,24 @@ def test_noncurrent_asset_reference_blocks_cold_and_warm_clear(tmp_path):
     with pytest.raises(ProjectError):
         operations.clear_processing_cache(project, warm["candidate_digest"])
     assert inventory(project) == before
+
+
+def test_no_stars_prepare_hop_rejects_changed_bound_parent_manifest(tmp_path):
+    _, project, initial = prepared(tmp_path)
+    child = operations.apply_operation(project, request(project))
+    revisions = project / "revisions"
+    parent_path = revisions / initial["revision"] / "manifest.json"
+    parent_raw = parent_path.read_bytes()
+    parent = json.loads(parent_raw)
+    current = json.loads((revisions / child["revision"] / "manifest.json").read_bytes())
+    assert parent["kind"] == current["kind"] == "prepare"
+    assert current["parent"] == initial["revision"]
+    assert "stars" not in parent and "stars" not in current
+    assert read_project(project)["working_revision"] == child["revision"]
+    # Every prepare hop binds its parent's original bytes, including when Stars is absent.
+    parent_path.write_bytes(parent_raw + b"\n")
+    with pytest.raises(ProjectError, match="Stars parent manifest binding"):
+        read_project(project)
 
 
 @pytest.mark.parametrize(
