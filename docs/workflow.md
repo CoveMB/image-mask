@@ -426,8 +426,10 @@ or restore captured sharpness. Final photographic acceptance remains your decisi
 1. Complete the matte/repair and load the current working revision. Choose
    **Canvas authoring mode → Local exposure area**. This authoring is separate
    from the matting guides and needs no trimap approval or model pass.
-2. Select **Apply area** or **Protect area** and draw a brush or rectangle.
-   Brush radius and inward feather are native pixels; protection has hard edges.
+2. Select **Apply area** or **Protect area** and draw a brush or rectangle on the
+   working revision. If you are viewing an older revision, return to the working
+   revision before adding either kind of shape with the pointer or keyboard.
+   Brush radius and inward feather are native pixels. Protection has hard edges.
    For keyboard authoring, enter a native half-open rectangle and activate
    **Add exposure rectangle**. Review the draft shape list; remove individual
    shapes or clear the draft when needed. Existing saved guide locks always apply.
@@ -443,14 +445,14 @@ or restore captured sharpness. Final photographic acceptance remains your decisi
    application/reset or an explicit reload clears the settings draft; area edits
    remain separate. Repeated application starts from unexposed RGB, so it never
    stacks exposure on previous exposure.
-5. **Compare exposure OFF** previews the same alpha with saved cleanup/shading
-   retained, with Local tone curve, Local texture and Shadow fade recalculated from
-   the exposure-OFF input. Source/alpha views are unaffected; the BASE checkbox turns all
-   optional effects off. Comparison is read-only. [Hide authoring marks](#compare-accept-and-export)
-   before judging native black/gray/white
-   views, feather edges, noise and highlights. The clipping count is affected
-   pixels with at least one channel above linear white before clamping, over
-   eligible selected pixels; it is not a photographic quality score.
+5. **Compare exposure OFF** previews the same alpha with saved cleanup, Local
+   sharpening and shading retained. It recalculates Local tone curve, Local
+   texture and Shadow fade from the exposure-OFF input. Source and alpha views
+   are unaffected. The BASE checkbox turns all optional effects off. Comparison
+   is read-only. [Hide authoring marks](#compare-accept-and-export) before judging
+   native black/gray/white views, feather edges, noise and highlights. The clipping
+   count is affected pixels with at least one channel above linear white before
+   clamping, over eligible selected pixels; it is not a photographic quality score.
 6. **Reset exposure** saves OFF / 0 EV while retaining the recoverable saved area.
    Reload reopens saved authored geometry; scalar-input areas remain available
    for amount changes. If alpha changed, rebuild the area or reset exposure
@@ -711,11 +713,11 @@ adjustment; fade has its own area, settings, protection, comparison and reset.
    successful application/reset or explicit reload clears the settings draft.
    These controls are frozen during writers; area/protection drafts remain separate.
    Settings apply afresh without compounding.
-4. **Compare Shadow fade OFF** retains cleanup, sharpening, exposure, the curve
-   and shading. **Compare exposure OFF** recalculates the curve and fade from exposure-OFF RGB. BASE disables
-   every optional effect; selecting a comparison clears the others. [Hide authoring
-   marks](#compare-accept-and-export), then inspect the
-   same native crop on black/gray/white and alpha. Source and alpha stay unchanged.
+4. **Compare Shadow fade OFF** retains cleanup, sharpening, exposure, the curve,
+   texture and shading. **Compare exposure OFF** recalculates the curve, texture
+   and fade from exposure-OFF RGB. BASE disables every optional effect.
+   Selecting a comparison clears the others. [Hide authoring marks](#compare-accept-and-export),
+   then inspect the same native crop on black/gray/white and alpha. Source and alpha stay unchanged.
 5. **Reset Shadow fade** saves OFF / 0% and retains the saved area, other effects
    and pending area edits. Reload discards unsaved area edits and loads saved geometry.
    Scalar-input areas remain usable for amount changes even without authored shapes.
@@ -840,10 +842,11 @@ restoring never grants photographic acceptance.
 ### Gentle local exposure on the subject
 
 When captured subject detail itself needs brightening, **Local exposure** is a
-separate, optional adjustment. Complete the matte, choose **Local exposure area**,
-and draw a feathered Apply area over the dark detail with Protect areas over
-highlights or details to retain. An optional +0.1 EV comparison can be a starting
-point; try +0.2 or +0.3 only if useful, within the existing -3 to +3 range.
+separate, optional adjustment. Complete the matte, load the working revision,
+choose **Local exposure area**, and draw a feathered Apply area over the dark
+detail with Protect areas over highlights or details to retain. An optional
++0.1 EV comparison can be a starting point. Try +0.2 or +0.3 only if useful,
+within the existing -3 to +3 range.
 Use **Apply / replace exposure area** once, then **Apply amount to saved area**.
 
 Compare exposure OFF with authoring marks hidden. Inspect noise, clipping and

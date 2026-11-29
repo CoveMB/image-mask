@@ -2861,6 +2861,8 @@
     }
     function addEffectRegion(prefix, geometry, shape) {
       if (authoringBusy() || imageLoading || !image || !transform) throw Error("Wait for the matching native view before area authoring");
+      if (prefix === "exposure" && $("viewRevision").value !== state.working_revision)
+        throw Error("Choose the working revision before authoring an exposure area");
       if (prefix === "toneCurve" && $("viewRevision").value !== state.working_revision)
         throw Error("Choose the working revision before authoring a tone curve area");
       if (prefix === "texture" && $("viewRevision").value !== state.working_revision)

@@ -225,6 +225,12 @@ acceptance requires the user's own crop comparison.
 [Filter](../tests/test_texture.py) · [Project](../tests/test_texture_project.py) ·
 [Viewer](../tests/test_texture_viewer.py) · [Delivery](../tests/test_texture_delivery.py)
 
+All 402 tests in the scoped Local exposure and Local texture supplemental run
+passed using a Linux adapter confined to pytest temporary directories. The
+engineering checks and photographic calibration on supported macOS remain pending.
+The execution record is available in the source checkout at
+`docs/superpowers/reviews/2026-11-29-local-detail-execution.md`.
+
 ## Local tone curve
 
 The synthetic kernel and saved-project tests cover the RGB16 reference values,
