@@ -11,17 +11,19 @@ import shutil
 import stat
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import tifffile
 from PIL import Image
 
-from .assets import revision_hashes, saved_asset
+from .assets import pillow_mask_decode_bytes, revision_hashes, saved_asset
 from .background import uses_backdrop_dither
 from .background_pattern import PATTERN_FILES, pattern_resource_bytes, pattern_visible
 from .cloud import (
+    CloudOperands,
     blend_cloud_into_result,
     cloud_projection_bytes,
     cloud_resource_bytes,
@@ -29,6 +31,7 @@ from .cloud import (
 )
 from .cloud_store import CLOUD_MEMBERS, saved_cloud
 from .ingest import srgb_profile, write_developed
+from .mist import MistOperands, blend_mist_into_result
 from .pixel_math import BACKDROP_DITHER_PNG_SUFFIX, result_rgb8
 from .project import (
     ProjectError,
@@ -51,6 +54,20 @@ from .spatial_fade import (
     spatial_fade_files,
     uses_lit_fade_target,
 )
+from .stars import (
+    STARS_MAX_VISITS,
+    STARS_TILE_SIZE,
+    StarsOperands,
+    StarsResourceEstimate,
+    StarsSettings,
+    StarViewport,
+    blend_stars_into_result,
+    estimate_stars_resources,
+    particles_active,
+    relief_active,
+    stars_active,
+)
+from .stars_relief import apply_native_relief
 from .texture import TEXTURE_PREFIX, TEXTURE_RASTERS, TEXTURE_TEXT
 from .tone_curve import TONE_CURVE_PREFIX, TONE_CURVE_RASTERS
 
@@ -89,6 +106,7 @@ def _spatial_appearance(
     alpha16: np.ndarray,
     spatial_fade: SpatialFadeOperands,
     fade_background16: np.ndarray | None,
+    fade_source16: np.ndarray | None = None,
 ) -> np.ndarray:
     if fade_background16 is None:
         raise ValueError("Active spatial fade requires its aligned selected background target")
@@ -103,7 +121,9 @@ def _spatial_appearance(
             spatial_fade.record,
             None if spatial_fade.reduction16 is None else spatial_fade.reduction16[rows],
         )
-        amount = spatial_fade_amount(foreground[rows], alpha16[rows], operands)
+        # Highlight preservation belongs to the selected pre-relief foreground.
+        source = foreground if fade_source16 is None else fade_source16
+        amount = spatial_fade_amount(source[rows], alpha16[rows], operands)
         result[rows] = blend_background_float(foreground[rows], fade_background16[rows], amount)
     return result
 
@@ -116,6 +136,7 @@ def _foreground_contribution(
     *,
     spatial_fade: SpatialFadeOperands | None = None,
     fade_background16: np.ndarray | None = None,
+    fade_source16: np.ndarray | None = None,
 ) -> np.ndarray:
     _validate_render_inputs(foreground, alpha16)
     factor = shading_factor(alpha16.shape, weight16, opacity)
@@ -126,7 +147,9 @@ def _foreground_contribution(
     ):
         if opacity != 0:
             raise ValueError("Spatial fade and inward shading are mutually exclusive")
-        appearance = _spatial_appearance(foreground, alpha16, spatial_fade, fade_background16)
+        appearance = _spatial_appearance(
+            foreground, alpha16, spatial_fade, fade_background16, fade_source16
+        )
         appearance *= (alpha16.astype(np.float64) / 65535)[..., None]
         return appearance
     return (
@@ -144,6 +167,7 @@ def render_black(
     *,
     spatial_fade: SpatialFadeOperands | None = None,
     fade_background16: np.ndarray | None = None,
+    fade_source16: np.ndarray | None = None,
 ) -> np.ndarray:
     return np.rint(
         _foreground_contribution(
@@ -153,6 +177,7 @@ def render_black(
             opacity,
             spatial_fade=spatial_fade,
             fade_background16=fade_background16,
+            fade_source16=fade_source16,
         )
     ).astype(np.uint16)
 
@@ -166,6 +191,7 @@ def render_background(
     *,
     spatial_fade: SpatialFadeOperands | None = None,
     fade_background16: np.ndarray | None = None,
+    fade_source16: np.ndarray | None = None,
     display_background16: np.ndarray | None = None,
 ) -> np.ndarray:
     """Render Result with the chosen fade target and the displayed backdrop."""
@@ -178,6 +204,7 @@ def render_background(
         opacity,
         spatial_fade=spatial_fade,
         fade_background16=fade_background16,
+        fade_source16=fade_source16,
     )
     shown = background16 if display_background16 is None else display_background16
     if shown is None or shown.dtype != np.uint16 or shown.shape != foreground.shape:
@@ -327,19 +354,325 @@ def saved_layers(
     return foreground, alpha, manifest
 
 
+def _comparison_settings(
+    settings: StarsSettings, stars_compare: str, include_particles: bool
+) -> StarsSettings:
+    """Return the transient enabled stages, keeping authored settings untouched."""
+    if stars_compare not in ("none", "all", "relief", "depth"):
+        raise ProjectError("Unknown Stars comparison")
+    if stars_compare == "all":
+        return dict(settings, enabled=False)
+    if stars_compare == "relief":
+        settings = dict(settings, relief=dict(settings["relief"], enabled=False))
+    elif stars_compare == "depth":
+        settings = dict(settings, depth=dict(settings["depth"], amount=0))
+    return settings if include_particles else dict(settings, star_count=0)
+
+
+def _native_stars_render_estimate(
+    settings: StarsSettings,
+    size: tuple[int, int],
+    viewport: StarViewport,
+    *,
+    retained_bytes: int = 0,
+    additional_native_bytes: int = 0,
+) -> StarsResourceEstimate:
+    width, height = viewport.output_size_wh
+    # An owned Result and, with relief, a temporary straight RGB16 copy.
+    rgb_bytes = width * height * 6
+    return estimate_stars_resources(
+        settings,
+        size,
+        viewport,
+        retained_bytes=retained_bytes,
+        additional_native_bytes=additional_native_bytes
+        + rgb_bytes * (1 + int(relief_active(settings))),
+    )
+
+
+def _native_stars_lock_decode_bytes(size: tuple[int, int]) -> int:
+    return pillow_mask_decode_bytes(size, "L") + 2**20
+
+
+def native_stars_preview_bytes(
+    settings: StarsSettings, size: tuple[int, int], viewport: StarViewport
+) -> int:
+    """Extra peak for a native preview with selected alpha and a newly decoded full lock."""
+    if not stars_active(settings):
+        return 0
+    estimate = _native_stars_render_estimate(
+        settings, size, viewport, additional_native_bytes=size[0] * size[1]
+    )
+    return max(_native_stars_lock_decode_bytes(size), estimate.peak_extra_bytes)
+
+
+def preflight_native_stars(
+    settings: StarsSettings,
+    size: tuple[int, int],
+    viewport: StarViewport,
+    *,
+    retained_bytes: int = 0,
+    additional_native_bytes: int = 0,
+) -> int:
+    """Admit the native Result, relieved foreground and sparse passes before allocation."""
+    if not stars_active(settings):
+        return 0
+    estimate = _native_stars_render_estimate(
+        settings,
+        size,
+        viewport,
+        retained_bytes=retained_bytes,
+        additional_native_bytes=additional_native_bytes,
+    )
+    return estimate.total_visits
+
+
+type ReviewResultPanel = Literal["contact", "overview"]
+
+
+def preflight_native_views(
+    settings: StarsSettings,
+    size: tuple[int, int],
+    crops: list[list[int]],
+    *,
+    retained_bytes: int = 0,
+    additional_native_bytes: int = 0,
+    extra_result_panel: ReviewResultPanel | None = None,
+) -> int:
+    """Check peak memory per crop and return the total admitted native work."""
+    if not stars_active(settings):
+        return 0
+    if not crops:
+        raise ProjectError("Native Stars requires a nonempty crop list")
+    row_bytes = total_height = max_width = max_area = total_visits = 0
+    for x0, y0, x1, y1 in crops:
+        if not (0 <= x0 < x1 <= size[0] and 0 <= y0 < y1 <= size[1]):
+            raise ProjectError("Native Stars render crop is outside the saved dimensions")
+        width, height = x1 - x0, y1 - y0
+        viewport = StarViewport((width, height), (x0, y0), (1, 1))
+        total_visits += preflight_native_stars(
+            settings,
+            size,
+            viewport,
+            retained_bytes=retained_bytes,
+            additional_native_bytes=additional_native_bytes + row_bytes,
+        )
+        if total_visits > STARS_MAX_VISITS:
+            raise ProjectError("Native Stars review exceeds 100 million work visits")
+        if extra_result_panel == "contact":
+            row_bytes += 3 * width * height
+        elif extra_result_panel == "overview":
+            # Pillow stores RGB in four-byte pixels. Overview rows are reduced.
+            row_bytes = min(4 * 1600 * 1600, row_bytes + 4 * width * height)
+        total_height += height
+        max_width = max(max_width, width)
+        max_area = max(max_area, width * height)
+    if extra_result_panel is not None:
+        # Render scratch is released before writing the montage. The packed RGB
+        # rows, final padded ndarray and PIL encoding copy can coexist.
+        montage_bytes = (
+            7 * max_width * total_height
+            if extra_result_panel == "contact"
+            else 4 * max_area + 8 * min(max_width, 1600) * min(total_height, 1600)
+        )
+        estimate_stars_resources(
+            dict(settings, enabled=False),
+            size,
+            viewport,
+            retained_bytes=retained_bytes,
+            additional_native_bytes=additional_native_bytes + 2**20 + row_bytes + montage_bytes,
+        )
+    return total_visits
+
+
+def preflight_stars_review_product(
+    crops: list[list[int]], *records: dict[str, Any] | None, presentation_visits: int = 0
+) -> int:
+    """Sum work across selected rows and presentation while rendering each buffer separately."""
+    total = presentation_visits
+    for record in records:
+        if record is not None and record["alpha_sha256"] is not None:
+            total += preflight_native_views(
+                record["settings"], (record["width"], record["height"]), crops
+            )
+            if total > STARS_MAX_VISITS:
+                raise ProjectError("Combined Stars review exceeds 100 million work visits")
+    return total
+
+
+def load_native_stars(
+    project: Path,
+    directory: Path,
+    manifest: dict[str, Any],
+    *,
+    alpha16: np.ndarray,
+    protection: np.ndarray | None = None,
+    crops: list[list[int]] | None = None,
+    effects_off: bool = False,
+    stars_compare: str = "none",
+    include_particles: bool = True,
+    retained_bytes: int = 0,
+    additional_native_bytes: int = 0,
+    extra_result_panel: ReviewResultPanel | None = None,
+) -> StarsOperands | None:
+    """Admit the actual native views before loading additional Stars operands."""
+    from .stars_store import saved_stars
+
+    record = manifest.get("stars")
+    if effects_off or record is None or record["alpha_sha256"] is None:
+        return None
+    settings = _comparison_settings(record["settings"], stars_compare, include_particles)
+    if not stars_active(settings):
+        return None
+    width, height = record["width"], record["height"]
+    size = (width, height)
+    retained = retained_bytes + alpha16.nbytes + (0 if protection is None else protection.nbytes)
+    # Pillow's image, exported bytes and owned ndarray briefly coexist.
+    if protection is None:
+        estimate_stars_resources(
+            dict(settings, enabled=False),
+            size,
+            StarViewport((1, 1), (0, 0), (1, 1)),
+            retained_bytes=retained,
+            additional_native_bytes=additional_native_bytes + _native_stars_lock_decode_bytes(size),
+        )
+    preflight_native_views(
+        settings,
+        size,
+        [[0, 0, width, height]] if crops is None else crops,
+        retained_bytes=retained,
+        additional_native_bytes=additional_native_bytes
+        + (width * height if protection is None else 0),
+        extra_result_panel=extra_result_panel,
+    )
+    return saved_stars(project, directory, manifest, alpha16=alpha16, protection=protection)
+
+
+def compose_native_result(
+    foreground: np.ndarray,
+    alpha16: np.ndarray,
+    weight16: np.ndarray | None = None,
+    opacity: float = 0,
+    *,
+    background16: np.ndarray | None = None,
+    display_background16: np.ndarray | None = None,
+    spatial_fade: SpatialFadeOperands | None = None,
+    fade_background16: np.ndarray | None = None,
+    cloud: CloudOperands | None = None,
+    mist: MistOperands | None = None,
+    stars: StarsOperands | None = None,
+    stars_compare: str = "none",
+    include_particles: bool = True,
+    black16: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compose the selected native Result. Black and all other diagnostics remain independent."""
+    selected = foreground
+    if stars is not None:
+        settings = _comparison_settings(stars.settings, stars_compare, include_particles)
+        if not stars_active(settings):
+            stars = None
+        else:
+            if foreground.shape != (*stars.size_wh[::-1], 3):
+                raise ProjectError("Native Stars operands must match the selected view")
+            stars.validate_alpha_view(alpha16)
+            preflight_native_stars(
+                settings,
+                stars.native_size_wh,
+                stars.native_viewport(),
+                retained_bytes=foreground.nbytes + stars.alpha16.nbytes + stars.protection.nbytes,
+            )
+            if settings is not stars.settings:
+                x, y = stars.origin_xy
+                w, h = stars.size_wh
+                stars = StarsOperands(
+                    settings, stars.catalog, stars.native_size_wh, stars.alpha16, stars.protection
+                ).crop(x, y, x + w, y + h)
+            selected = apply_native_relief(foreground, stars)
+
+    def backdrop(region: tuple[slice, slice]) -> np.ndarray:
+        def view(array: np.ndarray | None) -> np.ndarray | None:
+            return None if array is None else array[region]
+
+        spatial = (
+            None
+            if spatial_fade is None
+            else SpatialFadeOperands(
+                spatial_fade.weight16[region],
+                spatial_fade.protection[region],
+                spatial_fade.record,
+                view(spatial_fade.reduction16),
+            )
+        )
+        fade_source = None if selected is foreground else foreground[region]
+        if background16 is None and display_background16 is None:
+            return render_black(
+                selected[region],
+                alpha16[region],
+                view(weight16),
+                opacity,
+                spatial_fade=spatial,
+                fade_background16=view(fade_background16),
+                fade_source16=fade_source,
+            )
+        return render_background(
+            selected[region],
+            alpha16[region],
+            view(background16),
+            view(weight16),
+            opacity,
+            spatial_fade=spatial,
+            fade_background16=view(fade_background16),
+            fade_source16=fade_source,
+            display_background16=view(display_background16),
+        )
+
+    if (
+        selected is foreground
+        and black16 is not None
+        and background16 is None
+        and display_background16 is None
+    ):
+        # Atmosphere and particles blend in place. Never give them the diagnostic.
+        result = (
+            black16.copy()
+            if stars is not None or cloud is not None or mist is not None
+            else black16
+        )
+    elif stars is None:
+        result = backdrop((slice(None), slice(None)))
+    else:
+        result = np.empty_like(foreground)
+        for y in range(0, alpha16.shape[0], STARS_TILE_SIZE):
+            for x in range(0, alpha16.shape[1], STARS_TILE_SIZE):
+                region = (slice(y, y + STARS_TILE_SIZE), slice(x, x + STARS_TILE_SIZE))
+                result[region] = backdrop(region)
+    if cloud is not None:
+        blend_cloud_into_result(result, cloud)
+    if mist is not None:
+        blend_mist_into_result(result, mist.density16, mist.clear16, mist.settings)
+    if stars is not None and particles_active(stars.settings):
+        blend_stars_into_result(result, stars, stars.native_viewport())
+    return result
+
+
 def render_saved_result(project: Path, revision: str, developed_id: str) -> np.ndarray:
     """Compose one explicitly selected saved Result without publishing a preview."""
     return render_saved_result_with_alpha(project, revision, developed_id)[0]
 
 
 def render_saved_result_with_alpha(
-    project: Path, revision: str, developed_id: str
+    project: Path,
+    revision: str,
+    developed_id: str,
+    *,
+    stars_compare: str = "none",
+    include_particles: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return the composed native Result and the exact alpha used for it."""
     from .background_light import saved_backgrounds
     from .background_pattern import display_background, pattern_resource_bytes, saved_pattern
     from .effects import effects_stale, saved_shading, saved_spatial_fade
-    from .mist import blend_mist_into_result, mist_resource_bytes, saved_mist
+    from .mist import mist_resource_bytes, saved_mist
 
     foreground, alpha, manifest = saved_layers(project, revision, developed_id)
     weight, opacity = saved_shading(project, revision, alpha, manifest)
@@ -361,28 +694,31 @@ def render_saved_result_with_alpha(
     target = (
         base if base is not None else np.zeros_like(foreground) if spatial is not None else None
     )
-    result = (
-        render_black(
-            foreground, alpha, weight, opacity, spatial_fade=spatial, fade_background16=target
-        )
-        if background is None and shown is None
-        else render_background(
-            foreground,
-            alpha,
-            background,
-            weight,
-            opacity,
-            spatial_fade=spatial,
-            fade_background16=target,
-            display_background16=shown,
-        )
+    stale = effects_stale(manifest)
+    result = compose_native_result(
+        foreground,
+        alpha,
+        weight,
+        opacity,
+        background16=background,
+        display_background16=shown,
+        spatial_fade=spatial,
+        fade_background16=target,
+        cloud=saved_cloud(project, directory, manifest, effects_off=stale),
+        mist=saved_mist(project, directory, manifest, effects_off=stale),
+        stars_compare=stars_compare,
+        include_particles=include_particles,
+        stars=load_native_stars(
+            project,
+            directory,
+            manifest,
+            alpha16=alpha,
+            effects_off=stale,
+            stars_compare=stars_compare,
+            include_particles=include_particles,
+            retained_bytes=foreground.nbytes,
+        ),
     )
-    cloud = saved_cloud(project, directory, manifest, effects_off=effects_stale(manifest))
-    if cloud is not None:
-        blend_cloud_into_result(result, cloud)
-    mist = saved_mist(project, directory, manifest, effects_off=effects_stale(manifest))
-    if mist is not None:
-        blend_mist_into_result(result, mist.density16, mist.clear16, mist.settings)
     return result, alpha
 
 
@@ -420,6 +756,127 @@ def _pixel_digest(pixels: np.ndarray) -> str:
     for row in pixels:
         value.update(row.tobytes())
     return value.hexdigest()
+
+
+_TIFF_HASH_BLOCK = 65536
+_REVERSED_BITS = bytes(int(f"{n:08b}"[::-1], 2) for n in range(256))
+
+
+def _tiff_sample_blocks(
+    tiff: tifffile.TiffFile,
+    offset: int,
+    count: int,
+    samples: int,
+    *,
+    predictor: int = 1,
+    fillorder: int = 1,
+) -> Iterator[np.ndarray]:
+    """Read a run of complete pixels in native sample byte order."""
+    dtype = np.dtype(tiff.byteorder + "u2")
+    tiff.filehandle.seek(offset)
+    per_block = _TIFF_HASH_BLOCK // (2 * samples)
+    carry = None
+    while count:
+        pixels = min(count, per_block)
+        length = 2 * samples * pixels
+        block = tiff.filehandle.read(length)
+        if len(block) != length:
+            raise ProjectError("Truncated selected RGB16 samples")
+        if fillorder == 2:
+            block = block.translate(_REVERSED_BITS)
+        values = np.frombuffer(block, dtype=dtype).astype(np.uint16, copy=False)
+        if predictor == 2:
+            # Horizontal differences restart at each encoded strip/tile row.
+            values = np.cumsum(values.reshape(pixels, samples), dtype=np.uint16, axis=0)
+            if carry is not None:
+                values += carry
+            carry = values[-1].copy()
+        yield values
+        count -= pixels
+
+
+def _tiff_raster_blocks(page: tifffile.TiffPage) -> Iterator[np.ndarray]:
+    """Traverse decoded C-order sample runs across strips/tiles, excluding physical padding."""
+    file_bytes = page.parent.filehandle.size
+    planes, depth, height, width, samples = page.shaped
+    tile_w = page.tilewidth if page.is_tiled else width
+    tile_h = page.tilelength if page.is_tiled else page.rowsperstrip
+    tile_d = page.tiledepth if page.is_tiled else 1
+    across = (width + tile_w - 1) // tile_w
+    down = (height + tile_h - 1) // tile_h
+    deep = (depth + tile_d - 1) // tile_d
+    if len(page.dataoffsets) != planes * deep * down * across:
+        raise ProjectError("Invalid selected RGB16 segment table")
+    if page.bitspersample != 16 or page.predictor not in (1, 2):
+        raise ProjectError("Invalid selected RGB16 sample encoding")
+    for line in range(planes * depth * height):
+        plane_z, y = divmod(line, height)
+        plane, z = divmod(plane_z, depth)
+        segment = ((plane * deep + z // tile_d) * down + y // tile_h) * across
+        for column in range(across):
+            i = segment + column
+            n = min(tile_w, width - column * tile_w)
+            offset, extent = page.dataoffsets[i], page.databytecounts[i]
+            if not offset or not extent:
+                # TIFF sparse strips/tiles have no stored sample data.
+                remaining = n * samples
+                while remaining:
+                    length = min(remaining, _TIFF_HASH_BLOCK // 2)
+                    yield np.full(length, page.nodata, dtype=np.uint16)
+                    remaining -= length
+                continue
+            stored_w, stored_h = tile_w, tile_h
+            if page.is_tiled:
+                # tifffile unpacks whole uint16 samples and trims excess after
+                # a full tile. A short tile must fit one of its two edge shapes.
+                available = min(extent, max(0, file_bytes - offset)) // 2
+                if available < tile_d * tile_h * tile_w * samples:
+                    stored_h = min(tile_h, height - (y // tile_h) * tile_h)
+                    stored_d = min(tile_d, depth - (z // tile_d) * tile_d)
+                    edge = stored_d * stored_h * samples
+                    if available == edge * n:
+                        stored_w = n
+                    elif available != edge * tile_w:
+                        raise ProjectError("Invalid selected RGB16 tile extent")
+            row = (z % tile_d) * stored_h + y % tile_h
+            start = row * stored_w * samples * 2
+            if start + n * samples * 2 > extent:
+                raise ProjectError("Invalid selected RGB16 segment extent")
+            yield from _tiff_sample_blocks(
+                page.parent,
+                offset + start,
+                n,
+                samples,
+                predictor=page.predictor,
+                fillorder=page.fillorder,
+            )
+
+
+def _tiff_pixel_digest(path: Path, size: tuple[int, int]) -> str:
+    """Hash the same decoded RGB16 sample order as read_rgb16, with bounded scratch."""
+    checksum = hashlib.sha256()
+    with tifffile.TiffFile(path) as tiff:
+        page = tiff.pages[0]
+        if (
+            not isinstance(page, tifffile.TiffPage)
+            or len(tiff.pages) != 1
+            or int(page.compression) != 1
+            or page.dtype != np.dtype("uint16")
+            or page.shape != (*size[::-1], 3)
+            or page.tags.get(34675) is None
+            or page.tags[34675].value != srgb_profile()
+        ):
+            raise ProjectError("Invalid uncompressed selected RGB16 TIFF")
+        if not page.dataoffsets or len(page.dataoffsets) != len(page.databytecounts):
+            raise ProjectError("Invalid selected RGB16 segment table")
+        pixels = size[0] * size[1]
+        if page.is_final and page.dataoffsets[0] and sum(page.databytecounts) >= 6 * pixels:
+            blocks = _tiff_sample_blocks(tiff, page.dataoffsets[0], pixels, 3)
+        else:
+            blocks = _tiff_raster_blocks(page)
+        for block in blocks:
+            checksum.update(block)
+    return checksum.hexdigest()
 
 
 def _file_digest(path: Path) -> str:
@@ -479,6 +936,22 @@ LIT_FADE_EXPORT_VERSION = "requested-result-v7"
 VAPOR_EXPORT_VERSION = "requested-result-v8"
 WISPY_VAPOR_EXPORT_VERSION = "requested-result-v9"
 CLOUD_EXPORT_VERSION = "requested-result-v10"
+STARS_EXPORT_VERSION = "requested-result-v11"
+_STARS_DELIVERY_ROLES = {
+    "stars_settings.json": ("stars/settings.json", "settings_sha256"),
+    "stars_hard_protection.png": ("supports/protection.png", "protection_sha256"),
+    "alpha16.png": ("base_alpha16.png", "alpha_sha256"),
+}
+_STARS_CHAIN = (
+    "selected-foreground",
+    "freeze-spatial-fade",
+    "stars-relief",
+    "shading-or-spatial-fade",
+    "alpha-and-displayed-backdrop",
+    "cloud",
+    "mist-or-vapor",
+    "stars-base-near-far",
+)
 _CLOUD_DELIVERY_ROLES = {
     **{f"cloud_{name}": (f"cloud/{name}", kind) for name, kind in CLOUD_MEMBERS.items()},
     "cloud_hard_protection.png": ("supports/protection.png", "protection_sha256"),
@@ -528,6 +1001,111 @@ def _export_execution_identity() -> dict[str, Any]:
         "rounding": "NumPy float64 ties-to-even",
         "icc_profile_sha256": digest(srgb_profile()),
     }
+
+
+_STARS_NOTES = """Stars uses linear-srgb-continuous-stars-depth-relief-v1. Use the saved numerical runtime.
+Freeze the spatial-fade amount q from selected pre-relief foreground_rgb16.tif. For Result only,
+use integer native (x,y) for each oval. Rotate its offset into principal axes and divide by the
+two radii. For elliptical radius r, z=clip((1-r)/softness,0,1), weight=z*z*(3-2*z).
+A missing oval has weight zero. t=lift_ev*lift_weight-shade_ev*shade_weight. Decode straight F
+to linear sRGB. Gain is 2**t for shade or 1+(2**t-1)*(1-max(F)) for lift. Apply the common gain
+and encode to RGB16 with ties to even. Preserve F exactly at zero alpha, lock, zero t or relief OFF.
+Compose this relieved F with the frozen q or inward shading, then alpha and the displayed backdrop.
+Blend Cloud, then Mist/Vapor, then particles. Source, Alpha, Black, Gray, White and straight
+transparent bypass both Stars stages. Master OFF preserves both incoming operands. Count or
+Amount zero bypasses particles only. Depth zero bypasses only accents.
+
+The particle field uses native pixel edges, so oval sample (i,j) occupies [i,i+1] x [j,j+1].
+For point index i and channel c=0..3 hash uint32 coordinates by coordinate_hash32(i,c,seed XOR
+domain), u=(hash+0.5)/2**32. Domains are base 0x53544152, near 0x4E454152 and far 0x46415221.
+Centres are (W*u0,H*u1). Count selects the base prefix before occlusion and locks. Base sigma
+and intrinsic intensity are (.40+.50*u2,.40+.60*u3) for i<192 and (.15+.20*u2,.08+.17*u3)
+thereafter. Near contributes four accents (2+3*u2,.04+.06*u3) and far twelve
+(.75+1.25*u2,.08+.12*u3) when selected. Scale every sigma by min(W,H)/1024.
+g(d,s)=max(exp(-d*d/(2*s*s))-exp(-4.5),0)/(1-exp(-4.5)) on |d|<3*s, zero outside.
+Use the separable product and integrate each axis between the clipped pixel/support edges
+with erf, dividing by the full footprint area. Base indices 0,64,128 use 0.8 core plus 0.1 each
+at sigmas (3s,0.16s) and (0.16s,3s). Far integrates each native cell multiplied by
+(1-alpha16/65535); near and base ignore alpha. Multiply each point mean by intrinsic intensity,
+Amount and, for near/far, Depth. In ascending base, near, far order compute e=1-product(1-e_i).
+Screen once in linear sRGB: F+(1-F)*e. Encode and round once to RGB16. Zero emission and locks
+preserve incoming RGB16 exactly. RGB8 retains the underlying backdrop-dither policy.
+
+Final Add margins copies the decorated native rectangle without resampling; its exterior has no
+Stars. Match series preserves its output-coordinate backdrop. At actual resize, sample and clip
+premultiplied RGB with sampled alpha, recover straight colour for relief, use area-averaged
+native oval weights, then re-premultiply without intermediate RGB16 rounding. Keep the original
+sampled spatial-fade weight and existing inward shading. This approximates native relief followed
+by resizing. Integrate particles over actual inverse-transformed output pixel edges, including
+sub-native footprints. A categorical lock anywhere in the optical or contributing subject-filter
+support blocks both changes. Integer native placement uses the exact aligned lock.
+"""
+
+_STARS_NATIVE_REPLAY = """To replay an editable native folder with the matching Blackmask/runtime, run this Python
+from that folder. The result variable receives a new RGB16 array using only native operands.
+
+BEGIN PYTHON REPLAY
+import json
+from pathlib import Path
+import numpy as np
+from PIL import Image
+from blackmask.background_light import combine_background_light
+from blackmask.background_pattern import PatternOperands, display_background
+from blackmask.cloud import CloudOperands
+from blackmask.export import compose_native_result, read_rgb16
+from blackmask.mist import MistOperands
+from blackmask.spatial_fade import SpatialFadeOperands
+from blackmask.stars import StarsOperands, make_star_catalog, stars_active
+
+def settings(name):
+    return json.loads(Path(name).read_bytes())
+
+def plane(name):
+    with Image.open(name) as image:
+        return np.array(image)
+
+record = settings("manifest.json")
+foreground = read_rgb16(Path("foreground_rgb16.tif"))
+alpha = plane("alpha16.png")
+size = (alpha.shape[1], alpha.shape[0])
+base = read_rgb16(Path("background_rgb16.tif")) if "background" in record else np.zeros_like(foreground)
+lit = base
+if "background_light" in record:
+    lit = combine_background_light(base, read_rgb16(Path("background_light_rgb16.tif")),
+                                   enabled=record["background_light"]["settings"]["enabled"])
+shown = None
+if "background_pattern" in record:
+    shown = display_background(lit, PatternOperands(settings("background_pattern_settings.json"),
+                                                    plane("background_pattern_weight16.png")))
+spatial = None
+if "spatial_fade" in record:
+    reduction = Path("spatial_fade_reduction16.png")
+    spatial = SpatialFadeOperands(plane("spatial_fade_weight16.png"),
+                                  plane("spatial_fade_protection16.png") != 0,
+                                  settings("spatial_fade_settings.json"),
+                                  plane(reduction) if reduction.exists() else None)
+shading = record.get("shading", {})
+weight = plane("shadow_weight16.png") if shading else None
+opacity = shading["opacity"] if shading.get("enabled") else 0
+cloud = None
+if "cloud" in record:
+    cloud = CloudOperands(plane("cloud_density16.png"), plane("cloud_light16.png"),
+                          plane("cloud_clear16.png"), settings("cloud_settings.json"),
+                          settings("cloud_area.json"), size)
+mist = None
+if "mist" in record:
+    mist = MistOperands(plane("mist_density16.png"), plane("mist_clear16.png"),
+                        settings("mist_settings.json"))
+value = settings("stars_settings.json")
+stars = None
+if stars_active(value):
+    stars = StarsOperands(value, make_star_catalog(value["seed"], size), size, alpha,
+                          plane("stars_hard_protection.png"))
+result = compose_native_result(foreground, alpha, weight, opacity, background16=lit,
+                               display_background16=shown, spatial_fade=spatial,
+                               fade_background16=base, cloud=cloud, mist=mist, stars=stars)
+END PYTHON REPLAY
+"""
 
 
 def _delivery_notes(record: dict[str, Any]) -> bytes:
@@ -694,11 +1272,18 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
             text += "Copy the native Result exactly. Sample the versioned Mist field on margin pixels at translated native sample centres over the extended backdrop, with clearance clamped to the native boundary.\n"
         elif mode == "match-series":
             text += "Use the frozen series layout and companion Mist maps and settings. Project native clearance through the saved sampling geometry, including fully clear samples within the Lanczos support. Sample and taper the versioned Mist field at output pixel centres.\n"
+    if "stars" in record:
+        text += _STARS_NOTES
+        if mode == "native" and "editable" in record["requested_variants"]:
+            text += _STARS_NATIVE_REPLAY
     return text.encode()
 
 
 def _delivery_members(
-    request_record: dict[str, Any], manifest: dict[str, Any]
+    request_record: dict[str, Any],
+    manifest: dict[str, Any],
+    *,
+    project: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     variants = request_record["requested_variants"]
     width, height = request_record["output_dimensions_wh"]
@@ -786,6 +1371,25 @@ def _delivery_members(
                 "mode": "L",
                 "icc_profile_sha256": None,
             }
+        if "stars" in manifest:
+            if project is None:
+                raise ProjectError("Stars editable inventory requires the saved project")
+            # The categorical role was validated in decoded L (0/255). Preserve
+            # its physical grayscale precision when copying the exact PNG.
+            lock = saved_asset(project, f"revisions/{manifest['revision']}/supports/protection.png")
+            with lock.open("rb") as stream:
+                header = stream.read(26)
+            if len(header) != 26 or header[24] not in (2, 4, 8) or header[25] != 0:
+                raise ProjectError("Invalid stored categorical protection precision")
+            if "cloud_hard_protection.png" in members:
+                members["cloud_hard_protection.png"]["precision_bits"] = header[24]
+            names.add("stars_settings.json")
+            members["stars_hard_protection.png"] = {
+                "dimensions_wh": [width, height],
+                "precision_bits": header[24],
+                "mode": "L",
+                "icc_profile_sha256": None,
+            }
         for name in names:
             members[name] = (
                 dict(rgb)
@@ -801,7 +1405,50 @@ def _delivery_members(
                     else {}
                 )
             )
+        if "stars" in manifest:
+            # These pre-particle inputs are copied verbatim. Bind them even
+            # when spatial fade targets the unlit backdrop or shading is OFF.
+            upstream = {
+                "shadow_weight16.png": "shadow_weight16.png",
+                "background_rgb16.tif": "background/background_rgb16.tif",
+                "background_settings.json": "background/settings.json",
+                "background_light_rgb16.tif": "background_light/light_rgb16.tif",
+                "background_light_settings.json": "background_light/settings.json",
+            }
+            if "spatial_fade" in manifest:
+                upstream.update(
+                    {
+                        "spatial_fade_" + name: "effects/spatial-fade/" + name
+                        for name in spatial_fade_files(manifest["spatial_fade"])
+                    }
+                )
+            for name, role in upstream.items():
+                if name in members:
+                    members[name]["sha256"] = saved[role]
     return members
+
+
+def _validate_bound_stars_png(path: Path, size: list[int]) -> None:
+    """The authoritative hash already verifies pixels (including categorical locks).
+    Check dimensions and scalar metadata without opening unbounded PNG text chunks.
+    """
+    with path.open("rb") as stream:
+        header = stream.read(33)
+        if (
+            len(header) != 33
+            or [int.from_bytes(header[16:20], "big"), int.from_bytes(header[20:24], "big")] != size
+        ):
+            raise ValueError("Invalid Stars operand dimensions")
+        while True:
+            chunk = stream.read(8)
+            if len(chunk) != 8:
+                raise ValueError("Invalid Stars scalar PNG chunk header")
+            length, kind = int.from_bytes(chunk[:4], "big"), chunk[4:]
+            if kind in (b"iCCP", b"gAMA"):
+                raise ValueError("Scalar PNG must not carry ICC/gamma")
+            if kind == b"IEND":
+                return
+            stream.seek(length + 4, os.SEEK_CUR)
 
 
 def _member_signature(path: Path) -> tuple[int, ...]:
@@ -847,7 +1494,7 @@ def _validate_delivery(
 
     _check_flat_delivery(directory, {*members, "manifest.json"})
     signatures = {name: _member_signature(directory / name) for name in (*members, "manifest.json")}
-    # Bound the file table before reading. Only Texture's derived input needs pixel verification here.
+    # Bound the file table before reading it.
     if signatures["manifest.json"][2] > len(_json_bytes(request_record)) + len(
         members
     ) * 1024 + 1024 + (
@@ -899,6 +1546,17 @@ def _validate_delivery(
             for name, checksum in cloud_hashes.items()
         ):
             raise ValueError("Cloud operand binding differs from native editable companion")
+        stars_record = request_record.get("stars")
+        stars_hashes = (
+            {name: stars_record[key] for name, (_, key) in _STARS_DELIVERY_ROLES.items()}
+            if stars_record is not None
+            else {}
+        )
+        if companion_binding is not None and any(
+            companion_binding["files_sha256"].get(name) != checksum
+            for name, checksum in stars_hashes.items()
+        ):
+            raise ValueError("Stars operand binding differs from native editable companion")
         lit_fade_hashes = _lit_fade_operand_hashes(request_record)
         if companion_binding is not None and any(
             companion_binding["files_sha256"].get(name) != checksum
@@ -958,6 +1616,8 @@ def _validate_delivery(
                 raise ValueError("Recipe binding mismatch")
             if name == "README.txt" and path.read_bytes() != _delivery_notes(request_record):
                 raise ValueError("Notes binding mismatch")
+            if name in stars_hashes and metadata["sha256"] != stars_hashes[name]:
+                raise ValueError("Stars operand binding mismatch")
             if name in curve_hashes and metadata["sha256"] != curve_hashes[name]:
                 raise ValueError("Local tone curve operand binding mismatch")
             if name in texture_hashes and metadata["sha256"] != texture_hashes[name]:
@@ -1001,8 +1661,18 @@ def _validate_delivery(
                         or page.tags[34675].value != srgb_profile()
                     ):
                         raise ValueError("Invalid delivery TIFF header/profile")
+                    if (
+                        name == "foreground_rgb16.tif"
+                        and stars_record is not None
+                        and (
+                            _tiff_pixel_digest(path, tuple(expected["dimensions_wh"]))
+                            != request_record["pre_relief_pixel_sha256"]
+                        )
+                    ):
+                        raise ValueError("Stars pre-relief pixels differ from the saved revision")
                     if name == "untextured_foreground_rgb16.tif" and (
-                        _pixel_digest(page.asarray()) != request_record["untextured_pixel_sha256"]
+                        _tiff_pixel_digest(path, tuple(expected["dimensions_wh"]))
+                        != request_record["untextured_pixel_sha256"]
                     ):
                         raise ValueError(
                             "Local texture input pixels differ from the saved revision"
@@ -1019,6 +1689,13 @@ def _validate_delivery(
                     or header[25] != {"RGB": 2, "RGBA": 6, "I;16": 0, "L": 0}[expected["mode"]]
                 ):
                     raise ValueError("Invalid delivery PNG file precision/channel header")
+                if stars_record is not None and name in {
+                    "alpha16.png",
+                    "stars_hard_protection.png",
+                    "cloud_hard_protection.png",
+                }:
+                    _validate_bound_stars_png(path, expected["dimensions_wh"])
+                    continue
                 with Image.open(path, formats=["PNG"]) as image:
                     if list(image.size) != expected["dimensions_wh"] or (
                         image.mode != expected["mode"]
@@ -1026,8 +1703,10 @@ def _validate_delivery(
                         else image.mode not in {"I;16", "I;16L", "I;16B"}
                     ):
                         raise ValueError("Invalid delivery PNG precision/dimensions")
-                    if name == "cloud_hard_protection.png" and any(image.histogram()[1:255]):
-                        raise ValueError("Cloud hard protection must be categorical")
+                    if name in {"cloud_hard_protection.png", "stars_hard_protection.png"} and any(
+                        image.histogram()[1:255]
+                    ):
+                        raise ValueError("Hard protection must be categorical")
                     if expected["icc_profile_sha256"] is None:
                         if "icc_profile" in image.info or "gamma" in image.info:
                             raise ValueError("Scalar PNG must not carry ICC/gamma")
@@ -1137,6 +1816,23 @@ def export_project(
         )
 
 
+def _delivery_version(manifest: dict[str, Any]) -> str:
+    from .mist import VAPOR_ALGORITHM, WISPY_VAPOR_ALGORITHM
+
+    if "stars" in manifest:
+        return STARS_EXPORT_VERSION
+    if "cloud" in manifest:
+        return CLOUD_EXPORT_VERSION
+    algorithm = manifest.get("mist", {}).get("algorithm")
+    if algorithm == WISPY_VAPOR_ALGORITHM:
+        return WISPY_VAPOR_EXPORT_VERSION
+    if algorithm == VAPOR_ALGORITHM:
+        return VAPOR_EXPORT_VERSION
+    if uses_lit_fade_target(manifest.get("spatial_fade")):
+        return LIT_FADE_EXPORT_VERSION
+    return MIST_EXPORT_VERSION if "mist" in manifest else EXPORT_VERSION
+
+
 def _delivery_request_record(
     state: dict[str, Any],
     source: dict[str, Any],
@@ -1152,6 +1848,7 @@ def _delivery_request_record(
     settings: dict[str, Any] | None = None,
     companion_request: dict[str, Any] | None = None,
     untextured_digest: str | None = None,
+    pre_relief_digest: str | None = None,
 ) -> dict[str, Any]:
     """Build lookup identity entirely from validated request facts, never delivery bytes."""
     from .framing import framed_geometry
@@ -1383,15 +2080,7 @@ def _delivery_request_record(
                     " and Shadow fade", ", Local texture and Shadow fade"
                 )
     if "mist" in manifest:
-        from .mist import VAPOR_ALGORITHM, WISPY_VAPOR_ALGORITHM
-
         mist = manifest["mist"]
-        version = {
-            VAPOR_ALGORITHM: VAPOR_EXPORT_VERSION,
-            WISPY_VAPOR_ALGORITHM: WISPY_VAPOR_EXPORT_VERSION,
-        }.get(mist["algorithm"], MIST_EXPORT_VERSION)
-        record["export_version"] = version
-        record["encoding"]["version"] = version
         record["mist"] = mist
         record["effects"]["mist"] = {
             "enabled": mist["settings"]["enabled"],
@@ -1401,15 +2090,8 @@ def _delivery_request_record(
             record["result_compositing"] += (
                 ". Apply the saved linear-sRGB Mist layer to this pre-Mist Result."
             )
-    if lit_fade_target and record["export_version"] not in (
-        VAPOR_EXPORT_VERSION,
-        WISPY_VAPOR_EXPORT_VERSION,
-    ):
-        record["export_version"] = LIT_FADE_EXPORT_VERSION
-        record["encoding"]["version"] = LIT_FADE_EXPORT_VERSION
     cloud = manifest.get("cloud")
     if cloud is not None:
-        record["export_version"] = record["encoding"]["version"] = CLOUD_EXPORT_VERSION
         record["cloud"] = cloud
         record["effects"]["cloud"] = {
             "enabled": cloud["settings"]["enabled"],
@@ -1418,6 +2100,24 @@ def _delivery_request_record(
         if mode == "native":
             record["result_compositing"] += (
                 " Apply the saved linear-sRGB Cloud to the composed Result before any Mist or Vapor."
+            )
+    record["export_version"] = record["encoding"]["version"] = _delivery_version(manifest)
+    if "stars" in manifest:
+        if pre_relief_digest is None:
+            raise ProjectError("Missing verified Stars foreground selection")
+        stars = manifest["stars"]
+        record["stars"] = stars
+        record["effects"]["stars"] = {
+            "enabled": stars["settings"]["enabled"],
+            "record_sha256": digest(_json_bytes(stars)),
+        }
+        record["pre_relief_pixel_sha256"] = pre_relief_digest
+        record["stars_compositing_chain"] = list(_STARS_CHAIN)
+        record["encoding"]["packages"]["scipy"] = importlib.metadata.version("scipy")
+        if mode == "native":
+            record["result_compositing"] += (
+                " Freeze spatial q from selected pre-relief F, then substitute Stars-relieved "
+                "subject RGB for F in composition. Apply base/near/far Stars after Cloud and Mist."
             )
     if (
         uses_backdrop_dither(manifest.get("background", {}).get("settings"))
@@ -1429,12 +2129,126 @@ def _delivery_request_record(
     return record
 
 
+def _delivery_selection(
+    project: Path,
+    manifest: dict[str, Any],
+    base: np.ndarray,
+    alpha: np.ndarray,
+    variants: tuple[str, ...],
+) -> tuple[np.ndarray | None, str | None]:
+    from .effects import selected_foreground
+
+    revision = manifest["revision"]
+    untextured = (
+        _pixel_digest(
+            selected_foreground(
+                project, revision, base, alpha, manifest, texture_off=True, shadow_fade_off=True
+            )
+        )
+        if "local_texture" in manifest and "editable" in variants
+        else None
+    )
+    foreground = (
+        selected_foreground(project, revision, base, alpha, manifest)
+        if "stars" in manifest
+        else None
+    )
+    return foreground, untextured
+
+
+def _delivery_requests(
+    project: Path,
+    state: dict[str, Any],
+    source: dict[str, Any],
+    manifest: dict[str, Any],
+    captured: dict[str, bytes],
+    recipe: bytes,
+    *,
+    draft: bool,
+    variants: tuple[str, ...],
+    size: tuple[int, int],
+    sampling: SeriesSamplingPlan | None,
+    margins: Margins | None,
+    settings: dict[str, Any],
+    pre_relief: str | None,
+    untextured_digest: str | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    native = None
+    companion = None
+    if (sampling is not None or margins is not None) and "editable" in variants:
+        native = _delivery_request_record(
+            state,
+            source,
+            manifest,
+            captured,
+            recipe,
+            draft=draft,
+            variants=("editable",),
+            native_dimensions_wh=size,
+            untextured_digest=untextured_digest,
+            pre_relief_digest=pre_relief,
+        )
+        companion = {
+            "directory_name": _delivery_destination(project, native).name,
+            "identity_sha256": native["identity_sha256"],
+        }
+    primary = _delivery_request_record(
+        state,
+        source,
+        manifest,
+        captured,
+        recipe,
+        draft=draft,
+        variants=variants,
+        native_dimensions_wh=size,
+        sampling=sampling,
+        margins_settings=margins,
+        settings=settings,
+        companion_request=companion,
+        untextured_digest=untextured_digest,
+        pre_relief_digest=pre_relief,
+    )
+    return primary, native
+
+
 def _delivery_destination(project: Path, record: dict[str, Any]) -> Path:
     label = record["revision"] + ("-DRAFT" if record["draft"] else "")
     suffix = {"native": "native", "add-margins": "framed", "match-series": "series-framed"}[
         record["mode"]
     ]
     return saved_asset(project, f"exports/{label}-{suffix}-{record['identity_sha256']}")
+
+
+def _preflight_delivery_stars(
+    settings: StarsSettings,
+    size: tuple[int, int],
+    sampling: SeriesSamplingPlan | None,
+    *,
+    retained_bytes: int,
+    needs_native_companion: bool,
+) -> None:
+    """Admit missing renders together, with a separate peak-memory bound per phase."""
+    if not stars_active(settings):
+        return
+    projected_visits = None
+    if sampling is not None:
+        from .series_framing import preflight_series_stars
+
+        projected_visits = preflight_series_stars(
+            sampling, size, settings, retained_bytes=retained_bytes
+        ).estimate.total_visits
+    if needs_native_companion:
+        native_visits = preflight_native_stars(
+            settings,
+            size,
+            StarViewport(size, (0, 0), (1, 1)),
+            retained_bytes=retained_bytes,
+            additional_native_bytes=size[0] * size[1],
+        )
+        # Add margins decorates a native rectangle in each of its two writers.
+        primary_visits = native_visits if projected_visits is None else projected_visits
+        if native_visits + primary_visits > STARS_MAX_VISITS:
+            raise ProjectError("Combined Stars delivery exceeds 100 million work visits")
 
 
 def _export_delivery(
@@ -1509,36 +2323,13 @@ def _export_delivery(
         settings = margins_settings.to_dict()
         mode = "add-margins"
     recipe = saved_asset(project, f"revisions/{revision}/recipe.toml").read_bytes()
-    untextured_digest = (
-        _pixel_digest(
-            selected_foreground(
-                project, revision, base, alpha, manifest, texture_off=True, shadow_fade_off=True
-            )
-        )
-        if "local_texture" in manifest and "editable" in variants
-        else None
-    )
-    native_record = None
-    native_directory = None
-    companion_request = None
-    if mode != "native" and "editable" in variants:
-        native_record = _delivery_request_record(
-            state,
-            source,
-            manifest,
-            captured,
-            recipe,
-            draft=draft,
-            variants=("editable",),
-            native_dimensions_wh=size,
-            untextured_digest=untextured_digest,
-        )
-        native_directory = _delivery_destination(project, native_record)
-        companion_request = {
-            "identity_sha256": native_record["identity_sha256"],
-            "directory_name": native_directory.name,
-        }
-    record = _delivery_request_record(
+    foreground, untextured_digest = _delivery_selection(project, manifest, base, alpha, variants)
+    if foreground is not None:
+        # After deriving the authoritative selection, reuse its RGB storage
+        # as the retained native layer for the remaining validation/writer.
+        base = foreground
+    record, native_record = _delivery_requests(
+        project,
         state,
         source,
         manifest,
@@ -1546,15 +2337,18 @@ def _export_delivery(
         recipe,
         draft=draft,
         variants=variants,
-        native_dimensions_wh=size,
+        size=size,
         sampling=sampling,
-        margins_settings=margins_settings,
+        margins=margins_settings,
         settings=settings,
-        companion_request=companion_request,
+        pre_relief=_pixel_digest(foreground) if foreground is not None else None,
         untextured_digest=untextured_digest,
     )
+    native_directory = (
+        _delivery_destination(project, native_record) if native_record is not None else None
+    )
     destination = _delivery_destination(project, record)
-    members = _delivery_members(record, manifest)
+    members = _delivery_members(record, manifest, project=project)
     _recheck_export_inputs(project, captured, state, revision, manifest)
     present = destination.exists() or destination.is_symlink()
     binding = None
@@ -1608,6 +2402,14 @@ def _export_delivery(
                 "manifest_sha256": binding["manifest_sha256"],
             }
         return {**response, "reused": True}
+    if "stars" in manifest:
+        _preflight_delivery_stars(
+            manifest["stars"]["settings"],
+            size,
+            sampling,
+            retained_bytes=base.nbytes + alpha.nbytes,
+            needs_native_companion=native_record is not None and binding is None,
+        )
     # Conservative bound covers retained native operands, both pending deliveries and scratch.
     pending = base.nbytes * (22 if "background" in manifest else 18)
     reduction_bytes = alpha.nbytes * sum(
@@ -1646,6 +2448,11 @@ def _export_delivery(
         pending += tone_editable_bytes
         if untextured_digest is not None:
             pending += base.nbytes + 3 * alpha.nbytes + 1024**2
+    if "stars" in manifest and "editable" in variants and (mode == "native" or binding is None):
+        pending += sum(
+            saved_asset(project, f"revisions/{revision}/{role}").stat().st_size
+            for role, _ in _STARS_DELIVERY_ROLES.values()
+        )
     check_space(project, pending)
     if sampling is not None:
         from .series_framing import estimate_series_resources, validate_series_cloud_work
@@ -1669,10 +2476,13 @@ def _export_delivery(
                 manifest.get("background_light", {}).get("settings", {}).get("enabled")
             ),
             background_pattern=pattern_record is not None,
-            **({"mist_native_shape": alpha.shape} if "mist" in manifest else {}),
-            **({"cloud_native_shape": alpha.shape} if "cloud" in manifest else {}),
+            mist_native_shape=(alpha.shape[0], alpha.shape[1]) if "mist" in manifest else None,
+            cloud_native_shape=(alpha.shape[0], alpha.shape[1]) if "cloud" in manifest else None,
+            stars_grouped_relief="stars" in manifest
+            and relief_active(manifest["stars"]["settings"]),
         )
-    foreground = selected_foreground(project, revision, base, alpha, manifest)
+    if foreground is None:
+        foreground = selected_foreground(project, revision, base, alpha, manifest)
     del base
     if native_record is not None and native_directory is not None and binding is None:
         if destination.exists() or destination.is_symlink():
@@ -1728,16 +2538,195 @@ def _editable_companion_binding(
     """Verify the exact requested native inventory before binding its observed bytes."""
     if directory.name != _delivery_destination(directory.parent.parent, native_request).name:
         raise ProjectError("Invalid native editable companion directory identity")
-    _validate_delivery(directory, native_request, _delivery_members(native_request, manifest))
+    members = _delivery_members(native_request, manifest, project=directory.parent.parent)
+    _validate_delivery(directory, native_request, members)
     raw = (directory / "manifest.json").read_bytes()
     return {
         "directory_name": directory.name,
         "manifest_sha256": digest(raw),
-        "files_sha256": {
-            name: _file_digest(directory / name)
-            for name in (*_delivery_members(native_request, manifest),)
-        },
+        "files_sha256": {name: _file_digest(directory / name) for name in members},
     }
+
+
+_CACHE_STARS_REPLAY_BUDGET = 512 * 2**20
+
+
+def _cache_stars_selection(
+    project: Path, manifest: dict[str, Any], variants: tuple[str, ...], *, series: bool
+) -> tuple[str, str | None, np.ndarray | None]:
+    """The cache has no retained render inputs. Stream stored selections and admit analytic replay."""
+    from PIL.PngImagePlugin import MAX_TEXT_MEMORY
+
+    from .assets import open_mask_pixels
+
+    revision = manifest["revision"]
+    size = (manifest["stars"]["width"], manifest["stars"]["height"])
+    active = any(
+        manifest.get(effect, {}).get("enabled") and not manifest[effect]["stale"]
+        for effect in (
+            "local_sharpening",
+            "local_exposure",
+            "local_tone_curve",
+            "local_texture",
+            "shadow_fade",
+        )
+    )
+    alpha = None
+    if active or series:
+        pixels = size[0] * size[1]
+        peak = pillow_mask_decode_bytes(size, "I;16") + 2 * pixels
+        if active:
+            # Legacy selection can retain six RGB16 operands and scalar masks,
+            # evaluate full-frame float64 RGB (exposure/fade), and revalidate
+            # feathered geometry. Reserve their worst simultaneous scratch,
+            # including EDT's padded border, compressed reads and Pillow text.
+            largest_operand = max(
+                (
+                    saved_asset(project, f"revisions/{revision}/{role}").stat().st_size
+                    for role in revision_hashes(manifest)
+                    if role.startswith("effects/")
+                    or role in {"corrected_rgb16.tif", "supports/protection.png"}
+                ),
+                default=0,
+            )
+            colour_temporaries = 8 * 3 * 8 * pixels
+            native_operands = (6 * 6 + 16) * pixels
+            geometry_temporaries = 16 * 8 * (size[0] + 2) * (size[1] + 2)
+            peak += (
+                colour_temporaries
+                + native_operands
+                + geometry_temporaries
+                + 2 * largest_operand
+                + MAX_TEXT_MEMORY
+            )
+        if peak > _CACHE_STARS_REPLAY_BUDGET:
+            raise ProjectError("Stars cache selection replay exceeds its 512 MiB memory budget")
+        with open_mask_pixels(
+            saved_asset(project, f"revisions/{revision}/base_alpha16.png")
+        ) as image:
+            alpha = np.array(image, dtype=np.uint16)
+        if alpha.shape != size[::-1]:
+            raise ProjectError("Invalid Stars cache selection dimensions")
+
+    if active:
+        assert alpha is not None
+        base = read_rgb16(saved_asset(project, f"revisions/{revision}/foreground_rgb16.tif"))
+        foreground, untextured = _delivery_selection(project, manifest, base, alpha, variants)
+        assert foreground is not None
+        return _pixel_digest(foreground), untextured, alpha if series else None
+    cleanup = manifest.get("color_cleanup", {})
+    role = (
+        "corrected_rgb16.tif"
+        if cleanup.get("enabled") and not cleanup.get("stale")
+        else "foreground_rgb16.tif"
+    )
+    selected = _tiff_pixel_digest(saved_asset(project, f"revisions/{revision}/{role}"), size)
+    untextured = selected if "local_texture" in manifest and "editable" in variants else None
+    return selected, untextured, alpha
+
+
+def validate_permanent_delivery(
+    project: Path,
+    directory: Path,
+    state: dict[str, Any],
+    manifest: dict[str, Any],
+    claimed: dict[str, Any],
+) -> None:
+    """Check permanent delivery dependencies under the cache inspection/writer policy."""
+    version = _delivery_version(manifest)
+    if (
+        claimed.get("export_version") != version
+        or not isinstance(claimed.get("encoding"), dict)
+        or claimed["encoding"].get("version") != version
+    ):
+        raise ProjectError("Permanent delivery version differs from the saved revision")
+    if "stars" not in manifest:
+        if {
+            "stars",
+            "stars_compositing_chain",
+            "pre_relief_pixel_sha256",
+        } & claimed.keys() or "stars" in claimed["effects"]:
+            raise ProjectError("Unexpected Stars in permanent delivery")
+        legacy = {k: v for k, v in claimed.items() if k not in {"files", "editable_companion"}}
+        _validate_delivery(
+            directory,
+            legacy,
+            _delivery_members(legacy, manifest, project=project),
+            companion_binding=claimed.get("editable_companion"),
+        )
+        return
+
+    # The presentation and variant selection are the request. Derive all operand,
+    # geometry and child identities from the saved revision, including for OFF.
+    from .framing import validate_margins
+    from .series_framing import (
+        compute_series_layout,
+        series_sampling_plan,
+        validate_series_settings,
+    )
+
+    revision = manifest["revision"]
+    draft, variants = claimed["draft"], claimed["requested_variants"]
+    if (
+        type(draft) is not bool
+        or not isinstance(variants, list)
+        or variants != [name for name in ("black", "transparent", "editable") if name in variants]
+    ):
+        raise ProjectError("Invalid permanent delivery selection")
+    size = (manifest["stars"]["width"], manifest["stars"]["height"])
+    pre_relief, untextured, alpha = _cache_stars_selection(
+        project,
+        manifest,
+        tuple(variants),
+        series=claimed["mode"] == "match-series",
+    )
+    sampling = None
+    margins = None
+    settings = {}
+    if claimed["mode"] == "match-series":
+        assert alpha is not None
+        series = validate_series_settings(claimed["settings"])
+        sampling = series_sampling_plan(compute_series_layout(alpha, series))
+        settings = series.to_dict()
+    elif claimed["mode"] == "add-margins":
+        margins = validate_margins(claimed["margins"], size)
+    elif claimed["mode"] != "native":
+        raise ProjectError("Invalid permanent delivery mode")
+    captured = {
+        name: saved_asset(project, name).read_bytes()
+        for name in ("source.json", f"revisions/{revision}/manifest.json")
+    }
+    recipe = saved_asset(project, f"revisions/{revision}/recipe.toml").read_bytes()
+    del alpha
+    expected, native = _delivery_requests(
+        project,
+        state,
+        json.loads(captured["source.json"]),
+        manifest,
+        captured,
+        recipe,
+        draft=draft,
+        variants=tuple(variants),
+        size=size,
+        sampling=sampling,
+        margins=margins,
+        settings=settings,
+        pre_relief=pre_relief,
+        untextured_digest=untextured,
+    )
+    if directory != _delivery_destination(project, expected):
+        raise ProjectError("Permanent delivery destination differs from the validated request")
+    binding = None
+    if native is not None:
+        binding = _editable_companion_binding(
+            _delivery_destination(project, native), native, manifest
+        )
+    _validate_delivery(
+        directory,
+        expected,
+        _delivery_members(expected, manifest, project=project),
+        companion_binding=binding,
+    )
 
 
 def _export_native_locked(
@@ -1786,13 +2775,13 @@ def _write_delivery(
     from .background_pattern import display_background, saved_pattern
     from .effects import saved_shading, saved_spatial_fade
     from .framing import frame_result, frame_transparent
-    from .mist import blend_mist_into_result, saved_mist
+    from .mist import saved_mist
 
     revision = record["revision"]
     variants = record["requested_variants"]
     width, height = record["output_dimensions_wh"]
     destination = _delivery_destination(project, record)
-    members = _delivery_members(record, manifest)
+    members = _delivery_members(record, manifest, project=project)
 
     def recheck() -> None:
         _recheck_export_inputs(project, captured, state, revision, manifest)
@@ -1827,6 +2816,16 @@ def _write_delivery(
         if spatial is not None and sampling is None
         else None
     )
+    stars = None
+    if "stars" in manifest and stars_active(manifest["stars"]["settings"]):
+        if sampling is None:
+            stars = load_native_stars(
+                project, directory, manifest, alpha16=alpha, retained_bytes=foreground.nbytes
+            )
+        else:
+            from .stars_store import saved_stars
+
+            stars = saved_stars(project, directory, manifest, alpha16=alpha)
     exports = saved_asset(project, "exports")
     exports.mkdir(exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".export-", dir=exports))
@@ -1853,21 +2852,27 @@ def _write_delivery(
                 black_background=stem == "black",
                 mist=mist if stem == "result" else None,
                 cloud=cloud if stem == "result" else None,
+                stars=stars if stem == "result" else None,
                 backdrop_only=backdrop_only,
             )
         else:
+            result_cloud = cloud if stem == "result" else None
+            result_mist = mist if stem == "result" else None
             native = (
-                render_background(
+                compose_native_result(
                     foreground,
                     alpha,
-                    background,
                     weight,
                     opacity,
+                    background16=background,
+                    display_background16=shown,
                     spatial_fade=spatial,
                     fade_background16=target,
-                    display_background16=shown,
+                    cloud=result_cloud,
+                    mist=result_mist,
+                    stars=stars,
                 )
-                if stem == "result" and (background is not None or shown is not None)
+                if stem == "result"
                 else render_black(
                     foreground,
                     alpha,
@@ -1877,14 +2882,6 @@ def _write_delivery(
                     fade_background16=target,
                 )
             )
-            result_cloud = cloud if stem == "result" else None
-            if result_cloud is not None:
-                blend_cloud_into_result(native, result_cloud)
-            result_mist = mist if stem == "result" else None
-            if result_mist is not None:
-                blend_mist_into_result(
-                    native, result_mist.density16, result_mist.clear16, result_mist.settings
-                )
             pixels = (
                 frame_result(
                     native,
@@ -2030,7 +3027,11 @@ def _write_editable(
     """Native independent layers retain the existing precision and replay contracts."""
     from .mist import MIST_MEMBERS
 
-    Image.fromarray(alpha).save(stage / "alpha16.png")
+    if "stars" in manifest:
+        for name, (role, _) in _STARS_DELIVERY_ROLES.items():
+            shutil.copyfile(saved_asset(project, f"revisions/{revision}/{role}"), stage / name)
+    else:
+        Image.fromarray(alpha).save(stage / "alpha16.png")
     if "background" in manifest:
         for saved, delivered in (
             ("background/background_rgb16.tif", "background_rgb16.tif"),

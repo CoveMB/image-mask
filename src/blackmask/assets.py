@@ -1,22 +1,207 @@
 """Project-owned immutable raster objects and their logical revision bindings."""
 
 import hashlib
+import io
 import os
 import re
 import shutil
 import stat
+import struct
 import tempfile
+import zlib
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, BinaryIO, Literal, TypedDict
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFile
 
 
 class AssetReference(TypedDict):
     path: str
     sha256: str
+
+
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_PNG_BLOCK = 32 * 1024
+
+
+def pillow_mask_decode_bytes(
+    size: tuple[int, int], mode: Literal["L", "I;16"], *, numpy_copy: bool = True
+) -> int:
+    """Upper bound one decoded scalar PNG and its optional owned NumPy conversion.
+
+    Pillow's Imaging memory arena aligns scanlines, keeps a pointer for each
+    row, and groups rows in blocks. A very tall one-pixel image therefore costs
+    substantially more than its packed pixel payload.
+    """
+    width, height = size
+    if any(type(n) is not int or n <= 0 for n in size) or mode not in ("L", "I;16"):
+        raise ValueError("Expected positive native dimensions and an L or I;16 mask")
+    pointer = struct.calcsize("P")
+    row = width * (1 if mode == "L" else 2)
+    alignment = Image.core.get_alignment()
+    stride = (row + alignment - 1) // alignment * alignment
+    # ImagingNewInternal retries the arena allocation with 4 KiB blocks on failure.
+    block_size = min(Image.core.get_block_size(), 4096)
+    rows_per_block = max(1, (block_size - alignment + 1) // stride)
+    blocks = (height + rows_per_block - 1) // rows_per_block
+    backing = height * (stride + pointer) + (blocks + 1) * (2 * pointer + alignment + 64)
+    # PNG decompression and filtering use row-sized buffers in addition to zlib
+    # state, the bounded compressed chunk and Python/Pillow bookkeeping.
+    # The pixel-only stream keeps at most two source blocks on replacement,
+    # one bounded forward-seek scratch, and the BufferedReader's own buffer.
+    view_bytes = 3 * _PNG_BLOCK + io.DEFAULT_BUFFER_SIZE
+    codec = 8 * row + 4 * ImageFile.MAXBLOCK + 2**20 + view_bytes
+    if not numpy_copy:
+        return backing + codec
+    # In Image.tobytes, the raw encoder retains chunk bytes while joining the
+    # packed export. NumPy then copies that export into its owning array.
+    encoder_buffer = max(ImageFile.MAXBLOCK, 4 * width)
+    rows_per_export = max(1, encoder_buffer // row)
+    exports = (height + rows_per_export - 1) // rows_per_export
+    conversion = 2 * row * height + 2 * encoder_buffer + 128 * (exports + 1)
+    # A cold protection role is first checked in categorical tiles. Its image
+    # and scan scratch are released before the owning NumPy conversion.
+    categorical = 16 * min(512, width) * min(512, height) if mode == "L" else 0
+    return backing + max(codec + categorical, conversion + view_bytes)
+
+
+def _mask_png_error(message: str) -> ValueError:
+    # Keep importing the project stack outside the successful decoder's phase.
+    from .project import ProjectError
+
+    return ProjectError(message)
+
+
+def _pixel_png_blocks(stream: BinaryIO) -> Iterator[bytes]:
+    """Expose the default image's original IHDR and IDAT compressed stream.
+
+    A scalar mask uses raw samples. Text, ICC, transparency and animation
+    metadata do not change those samples. The IDAT image is the APNG default
+    image, including when it serves as the first animation frame.
+    """
+    if stream.read(8) != _PNG_MAGIC:
+        raise _mask_png_error("Shared mask must be PNG")
+    yield _PNG_MAGIC
+    header_seen = data_seen = data_ended = False
+    while True:
+        header = stream.read(8)
+        if len(header) != 8:
+            raise _mask_png_error("Truncated mask PNG chunk header")
+        length, kind = struct.unpack(">I4s", header)
+        if not kind.isalpha() or (not header_seen and kind != b"IHDR") or length > 0x7FFFFFFF:
+            raise _mask_png_error("Invalid mask PNG chunk header")
+        if kind == b"IHDR":
+            if header_seen or length != 13:
+                raise _mask_png_error("Invalid mask PNG IHDR")
+            header_seen = True
+        elif kind == b"IDAT":
+            if data_ended:
+                raise _mask_png_error("Nonconsecutive mask PNG IDAT chunks")
+            data_seen = True
+        elif data_seen:
+            data_ended = True
+        if kind == b"IEND" and (length or not data_seen):
+            raise _mask_png_error("Invalid mask PNG end")
+        if kind not in (b"IHDR", b"PLTE", b"IDAT", b"IEND") and not kind[0] & 32:
+            raise _mask_png_error("Unknown critical mask PNG chunk")
+
+        crc = zlib.crc32(kind)
+        remaining = length
+        while remaining:
+            block = stream.read(min(remaining, _PNG_BLOCK))
+            if not block:
+                raise _mask_png_error("Truncated mask PNG chunk")
+            remaining -= len(block)
+            crc = zlib.crc32(block, crc)
+            if kind == b"IHDR":
+                yield header + block
+            elif kind == b"IDAT":
+                # Pillow may read a complete residual IDAT in load_end. Splitting
+                # is lossless and bounds that read even for a single huge IDAT.
+                yield struct.pack(">I4s", len(block), kind)
+                yield block
+                yield struct.pack(">I", zlib.crc32(block, zlib.crc32(kind)))
+        stored = stream.read(4)
+        if stored != struct.pack(">I", crc):
+            raise _mask_png_error("Invalid mask PNG chunk CRC")
+        if kind == b"IHDR":
+            yield stored
+        if kind == b"IEND":
+            yield header + stored
+            return
+
+
+class _PixelPNGStream(io.RawIOBase):
+    """Seekable view for Pillow with one source block and no per-chunk index."""
+
+    def __init__(self, stream: BinaryIO) -> None:
+        self.source = stream
+        self.blocks = _pixel_png_blocks(stream)
+        self.pending = memoryview(b"")
+        self.position = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self.position
+
+    def readinto(self, buffer: Any) -> int:
+        if not self.pending:
+            self.pending = memoryview(next(self.blocks, b""))
+        count = min(len(buffer), len(self.pending))
+        memoryview(buffer)[:count] = self.pending[:count]
+        self.pending = self.pending[count:]
+        self.position += count
+        return count
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_CUR:
+            offset += self.position
+        elif whence != os.SEEK_SET:
+            raise io.UnsupportedOperation("mask PNG seeks from the start or current position")
+        if offset < 0:
+            raise ValueError("Negative mask PNG offset")
+        if offset < self.position:
+            self.source.seek(0)
+            self.blocks = _pixel_png_blocks(self.source)
+            self.pending = memoryview(b"")
+            self.position = 0
+        if offset > self.position:
+            scratch = memoryview(bytearray(_PNG_BLOCK))
+            while offset > self.position:
+                if not self.readinto(scratch[: offset - self.position]):
+                    raise OSError("Seek past end of mask PNG")
+        return offset
+
+
+@contextmanager
+def open_mask_pixels(path: Path) -> Iterator[Image.Image]:
+    """Open scalar samples without exposing ancillary payloads to Pillow."""
+    with (
+        path.open("rb") as source,
+        io.BufferedReader(_PixelPNGStream(source)) as view,
+        closing(Image.open(view, formats=["PNG"])) as raster,
+    ):
+        yield raster
+
+
+def logical_revision_path(name: str) -> Path:
+    from .project import ProjectError
+
+    if not isinstance(name, str):
+        raise ProjectError("Invalid logical revision asset path")
+    relative = Path(name)
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        raise ProjectError("Invalid logical revision asset path")
+    return relative
 
 
 def _checksum(path: Path) -> str:
@@ -158,7 +343,13 @@ def _validate_role(
                 "Shared RGB16 role dimensions/registration differ from developed image"
             )
         return
-    with Image.open(path, formats=["PNG"]) as image:
+    # Stars can reopen these particular masks in a cold history walk or loader.
+    opener = (
+        open_mask_pixels(path)
+        if name in {"base_alpha16.png", "supports/protection.png"}
+        else Image.open(path, formats=["PNG"])
+    )
+    with opener as image:
         if image.size != (shape[1], shape[0]):
             raise ProjectError("Shared mask dimensions/registration differ from developed image")
         if name == "source_proxy8.png":
@@ -180,7 +371,6 @@ def _validate_role(
                 "trimap_proposal.png",
             }
         ):
-            values = np.asarray(image)
             expected = (
                 [0, 128, 255]
                 if name in {"trimap.png", "trimap_proposal.png"}
@@ -188,8 +378,11 @@ def _validate_role(
                 if name.endswith("16.png")
                 else [0, 255]
             )
-            if not np.isin(values, expected).all():
-                raise ProjectError("Invalid shared categorical raster role")
+            for top in range(0, image.height, 512):
+                for left in range(0, image.width, 512):
+                    box = (left, top, min(left + 512, image.width), min(top + 512, image.height))
+                    if not np.isin(np.asarray(image.crop(box)), expected).all():
+                        raise ProjectError("Invalid shared categorical raster role")
 
 
 def revision_asset(
@@ -197,14 +390,7 @@ def revision_asset(
 ) -> Path:
     from .project import ProjectError, _asset, _file_signature, _read_json
 
-    relative = Path(logical_name)
-    if (
-        not isinstance(logical_name, str)
-        or relative.is_absolute()
-        or ".." in relative.parts
-        or not relative.parts
-    ):
-        raise ProjectError("Invalid logical revision asset path")
+    relative = logical_revision_path(logical_name)
     directory = Path(directory)
     if not directory.is_absolute():
         directory = _asset(project, str(directory))

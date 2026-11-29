@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from blackmask.stars import default_stars_settings
+
 PRELUDE = r"""
 const assert = require('node:assert/strict');
 const nodes = new Map();
@@ -251,6 +253,9 @@ async function ready(){
     result = subprocess.run(
         ["node", "-"],
         input=PRELUDE
+        + "servedState.stars_defaults = "
+        + json.dumps(default_stars_settings())
+        + ";\n"
         + Path("src/blackmask/ui/coordinates.js").read_text()
         + script
         + setup

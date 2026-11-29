@@ -1,5 +1,148 @@
 # Verification
 
+## Continuous Stars
+
+The implemented scope is continuous base stars/stardust, independent Lift/Shade
+surface relief and optional near/far accents. It does not add selective rim
+light or change Local exposure/Local texture. The [Stars file contract](file-contract.md#saved-stars)
+defines the analytical equations, stable catalog, coordinate conventions,
+closed saved formats, exact replay with the recorded runtime and transformed
+approximations. The [manual workflow](workflow.md#stars) defines controls and
+recovery.
+
+### Deterministic coverage
+
+- [Particle tests](../tests/test_stars.py) check stable prefixes/salts, compact
+  analytic integrals, tiny footprints, correlated far-alpha occlusion,
+  categorical lock unions and metadata-only memory/work admission.
+  [Relief tests](../tests/test_stars_relief.py) check independent linear-RGB
+  gain references, exact cancellation, equivalent oval geometry, alpha/lock
+  bypass and projected native-cell averages.
+- [Saved-project tests](../tests/test_stars_project.py) cover canonical settings
+  and TOML null adapters, OFF bindings, prepared null alpha, cycle-safe parent
+  witnesses, changed-guide protection pixels, stale/replaced retained requests,
+  namespace aliases, cold/warm validation, bounded large generic classification
+  and geometry-aware decoder admission. Pointer tables in very tall Pillow
+  images are counted separately from pixel bytes; large-pair admission tests
+  use metadata rather than allocating the rejected images. Categorical PNG
+  reads use a bounded pixel-only view that checks original chunk CRCs without
+  passing ancillary metadata to Pillow. Coverage includes interlaced and
+  non-interlaced scalar bit depths and fragmented image data.
+- [Lifecycle tests](../tests/test_stars_lifecycle.py) exercise actual operation
+  routing, saved A/pending B through prepare/matte/repair/restore, receipt races,
+  strict CLI/HTTP ingress, rejection before native decoding, recoverable
+  publication failures and aggregate comparison work. Matting in these fixtures
+  is stubbed; this is application-state evidence, not inference quality.
+- [Native rendering tests](../tests/test_stars_rendering.py) cover Result-only
+  composition, frozen pre-relief fade, unchanged saved foreground/alpha/locks,
+  diagnostic bypass, gallery/review/export and owned relief-only panels.
+  [Transform tests](../tests/test_stars_transforms.py) cover magnification,
+  fractional borders, full optical/filter lock support, grouped RGB sampling,
+  extra live iterator memory, reduced margins and native alignment.
+- [Viewer checks](../tests/test_stars_viewer.py) and
+  [delivery checks](../tests/test_stars_delivery.py) extend these contracts
+  through saved-state controls, detached editable replay, normal export reuse
+  and cache inspect/clear.
+  A valid result hash by itself is not an independent expected Result: replay
+  starts from the delivered pre-relief foreground and authoritative operands.
+
+### Recorded automated run
+
+The complete repository run on production implementation `6e70bf1` collected
+3,339 tests and reported **3,315 passed, 10 skipped and 14 failed** in about
+59 minutes. It used the explicitly enabled Linux adapter described below;
+no tests were excluded. All dedicated `test_stars_*` groups passed. The skips
+were four real-browser journeys and six live-model/photo checks with unavailable
+prerequisites. These skips leave the applicable native evidence gates open.
+
+Six failures came from three legacy test functions whose fixtures no longer
+matched the implemented contracts. The CLI routing double lacked the new
+optional classified-request argument. Two mutation tests expected a later stale
+error although the required prepare-parent binding rejected the change first.
+The corrections in `725f1b8` preserve the narrow CLI double, explicitly distinguish
+ancestor and sibling lock donors, require exact rejection reasons and verify
+unchanged state and published revision names. All **16 focused cases passed**,
+including every corrected variant and the real Stars CLI byte-binding check.
+These corrections change only local test functions; production and shared
+fixtures are unchanged.
+
+Seven failures reproduced on the unchanged baseline under the same adapter:
+
+- One CLI diagnostic requires a native ARM64 Python 3.12 environment, which
+  this Linux x86-64 interpreter does not provide.
+- Three lock-observation cases inject or intercept Darwin `fcntl` calls. The
+  Linux adapter observes `/proc/locks`, so it does not reach those injections.
+- Three browser-runner contract cases require macOS's `/private/tmp` layout,
+  which is absent here. They fail before the mocked browser launch.
+
+The remaining failure was a three-second client socket timeout while the
+existing HTTP manual journey polled its second Prepare. Fresh runs passed on
+both feature and baseline. An independent replay of the two preceding
+lock-observation cases, all five intervening tests and the journey also passed
+the journey on both branches; only the known Darwin-interception cases failed.
+The original timeout remains unexplained. These reruns establish neither its
+cause nor a baseline reproduction, and no timeout or assertion was relaxed.
+If it recurs, capture server thread stacks and stage timings before changing
+the implementation. This remains a verification risk for native validation.
+
+After the test corrections, repository-wide Ruff and formatting checks passed
+for 112 Python files, and mypy passed for all 41 source files. Independent task,
+whole-branch and scoped fix reviews closed all actionable implementation
+findings. The complete suite was not repeated after the isolated test and
+documentation corrections; its production source is unchanged. These results
+do not establish a green supported-native suite or photographic acceptance.
+
+### Execution environment and limits of the evidence
+
+Development verification used Python 3.12 on Linux with the repository's pinned
+numerical/image dependencies. Pure math tests ran directly. Tests involving
+the existing macOS filesystem boundaries used a temporary, explicitly enabled
+adapter: Linux `renameat2(RENAME_NOREPLACE)` for exclusive publication and
+read-only `/proc/locks` observation for writer status. A separate isolated test
+interpreter retained the same adapter in child processes that replace
+`PYTHONPATH`. Production guards, supported platforms, dependencies and native
+browser isolation were not changed. These runs exercise synthetic application
+logic and kernel-backed Linux substitutes; they do not establish Darwin
+publication/durability or lock-observation behavior.
+
+Allocation figures must retain their provenance. Python-tracked scratch probes
+exclude native codec storage; small process RSS probes are not camera-resolution
+peak measurements. Resource tests use conservative geometry-aware estimates and
+instrument actual bounded tiles/iterators. Rejection of an estimated giant
+mask pair is a preflight result, not an allocation benchmark of that pair.
+
+The supported `tests/run_browser.py` lane requires macOS `sandbox-exec` and the
+documented installed browser packages. Linux checks do not satisfy that native
+gate. A supplemental Linux Playwright attempt stopped before loading the page:
+the available Chromium launcher pointed to a missing browser executable, and
+the configured Playwright browser cache had no executable. This is an unrun
+browser journey, not a product-level pass or failure. The new Stars journey in
+`tests/test_lifecycle_browser.py` retains the supported lane's existing guards.
+No original flower/insect projects were used for Stars photographic
+acceptance, and no human appearance approval is implied by automated passes.
+
+### Native photographic calibration still required
+
+On an authorized native project, preserve source and acceptance. Keep **Stars
+ON** for the paired comparisons on identical native crops. For F-only, use a
+positive **Number of stars** and **Amount (%)**, with **Surface relief** OFF
+and **Particle depth (%)** at zero.
+For relief-only, enable **Surface relief** with a configured oval and positive
+EV, and set **Number of stars** or **Amount (%)** to zero. Compare both with
+the combined base particles and relief. Separately compare Near, Far and Both
+at a fixed seed, Count and positive depth amount, then sparse, intermediate and
+fine counts at the intended output scale. Inspect focal insect detail, glints,
+grain, flattened folds, oval transitions, weak chance occlusion and disappearing
+dust. Keep hard locks explicit. A neutral or adverse result can stay OFF. Use
+the native photo to assess anatomy and native preservation.
+
+Use the existing [Local exposure](workflow.md#local-exposure) and
+[Local texture](#local-texture) checks for their separate tonal/detail questions.
+A future selective rim effect belongs before Stars relief in the foreground
+order; this verification does not implement or approve it. Computational
+correctness, actual browser usability and human photographic acceptance remain
+separate decisions.
+
 ## Refine edge
 
 ### Stronger preview

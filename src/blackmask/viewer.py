@@ -16,6 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 import numpy as np
+import tifffile
 from PIL import Image
 
 from . import operations
@@ -33,7 +34,7 @@ from .background_pattern import (
 )
 from .cloud import cloud_resource_bytes, cloud_visible
 from .cloud_store import parse_cloud_json, read_cloud_area, saved_cloud, validate_cloud_request
-from .export import export_project, saved_layers
+from .export import export_project, load_native_stars, native_stars_preview_bytes, saved_layers
 from .framing import (
     FramingSaveUncertain,
     read_framing_preset,
@@ -70,6 +71,7 @@ from .series_framing import (
     read_series_settings,
     save_series_settings,
 )
+from .stars import StarsOperands, StarViewport, default_stars_settings, validate_stars_settings
 from .texture import TEXTURE_DEFAULTS, TEXTURE_PREFIX, parse_texture_json
 
 _PATTERN_PREVIEW_MAX_BYTES = 2 * 1024**3
@@ -273,6 +275,10 @@ class ReviewServer(ThreadingHTTPServer):
                         "background": manifest.get("background"),
                         "background_light": manifest.get("background_light"),
                         "background_pattern": manifest.get("background_pattern"),
+                        "stars": manifest.get("stars"),
+                        "alpha_sha256": revision_hashes(manifest).get("base_alpha16.png")
+                        if manifest["final_acceptable"]
+                        else None,
                         "cloud": manifest.get("cloud"),
                         "cloud_area": read_cloud_area(self.project, path, manifest)
                         if "cloud" in manifest
@@ -289,6 +295,7 @@ class ReviewServer(ThreadingHTTPServer):
                     }
                 )
         state["revisions"] = revisions
+        state["stars_defaults"] = default_stars_settings()
         state["texture_defaults"] = TEXTURE_DEFAULTS
         if any(
             saved_asset(self.project, name).read_bytes() != raw for name, raw in captured.items()
@@ -504,7 +511,7 @@ class ReviewServer(ThreadingHTTPServer):
     def generate_background_pattern(self, data: Any) -> dict[str, Any]:
         from .background_pattern_generation import default_pattern_seed, generate_background_pattern
 
-        binding, native_wh, _ = self._pattern_target(data, {"style", "seed"})
+        binding, native_wh, captured = self._pattern_target(data, {"style", "seed"})
         style = data["style"]
         seed = data["seed"]
         try:
@@ -513,7 +520,7 @@ class ReviewServer(ThreadingHTTPServer):
             shapes = generate_background_pattern(style, seed, *native_wh)
         except ProjectError as error:
             raise ValueError(str(error)) from error
-        self._pattern_target(data, {"style", "seed"})
+        self._pattern_target(data, {"style", "seed"}, admitted=captured)
         return {**binding, "version": 1, "style": style, "seed": seed, "shapes": shapes}
 
     @_validation_scope()
@@ -522,7 +529,7 @@ class ReviewServer(ThreadingHTTPServer):
             raise ProjectError("Background pattern preview busy; retry after the current preview")
         try:
             fields = {"crop_xyxy", "background_pattern"}
-            binding, native_wh, manifest = self._pattern_target(data, fields)
+            binding, native_wh, captured = self._pattern_target(data, fields)
             crop = coordinates(data["crop_xyxy"], *native_wh, box=True)
             try:
                 settings = normalize_background_pattern(data["background_pattern"], *native_wh)
@@ -530,30 +537,15 @@ class ReviewServer(ThreadingHTTPServer):
                 raise ValueError(str(error)) from error
             x0, y0, x1, y1 = crop
             width, height = x1 - x0, y1 - y0
-            # Account for decoded source, matte, backdrop and effect layers at
-            # native size, then float64 review planes at crop size and RGB8 encoding.
-            native_width, native_height = native_wh
-            estimated_peak_bytes = (
-                40 * native_width * native_height
-                + 160 * width * height
-                + pattern_resource_bytes(width, height)
-                + 16 * 1024**2
-            )
-            if cloud_visible(manifest.get("cloud", {}).get("settings")):
-                estimated_peak_bytes += cloud_resource_bytes(*native_wh)
-            if estimated_peak_bytes > _PATTERN_PREVIEW_MAX_BYTES:
-                raise ValueError(
-                    "Background pattern preview exceeds the 2 GiB render budget. "
-                    "Select a smaller crop and try again."
-                )
             limit = min(1024, max(width, height))
             size = (
                 max(1, width * limit // max(width, height)),
                 max(1, height * limit // max(width, height)),
             )
             path = f"/image/result/{binding['revision']}/" + ",".join(map(str, crop))
+            self._check_pattern_inputs(captured, binding["inputs_digest"])
             png = self._image_png(path, draft_pattern=settings, result_size_wh=size)
-            self._pattern_target(data, fields)
+            self._pattern_target(data, fields, admitted=captured)
             return {
                 **binding,
                 "crop_xyxy": crop,
@@ -566,9 +558,60 @@ class ReviewServer(ThreadingHTTPServer):
         finally:
             self.framing_preview_lock.release()
 
+    def _admit_pattern_preview(
+        self, data: dict[str, Any], source: dict[str, Any], manifest: dict[str, Any]
+    ) -> None:
+        """Check bound metadata before project validation decodes the native master."""
+        try:
+            metadata = source["metadata"]
+            native_wh = (metadata["width"], metadata["height"])
+            if any(type(axis) is not int or axis < 1 for axis in native_wh):
+                raise ProjectError("Invalid Background pattern source dimensions")
+            x0, y0, x1, y1 = coordinates(data["crop_xyxy"], *native_wh, box=True)
+            width, height = x1 - x0, y1 - y0
+            # Account for decoded source, matte, backdrop and effect layers at
+            # native size, then float64 review planes at crop size and RGB8 encoding.
+            native_width, native_height = native_wh
+            estimated_peak_bytes = (
+                40 * native_width * native_height
+                + 160 * width * height
+                + pattern_resource_bytes(width, height)
+                + 16 * 1024**2
+            )
+            if cloud_visible(manifest.get("cloud", {}).get("settings")):
+                estimated_peak_bytes += cloud_resource_bytes(*native_wh)
+            stars = manifest.get("stars")
+            if stars is not None and estimated_peak_bytes <= _PATTERN_PREVIEW_MAX_BYTES:
+                estimated_peak_bytes += native_stars_preview_bytes(
+                    validate_stars_settings(stars["settings"], native_wh),
+                    native_wh,
+                    StarViewport((width, height), (x0, y0), (1, 1)),
+                )
+            if estimated_peak_bytes > _PATTERN_PREVIEW_MAX_BYTES:
+                raise ValueError(
+                    "Background pattern preview exceeds the 2 GiB render budget. "
+                    "Select a smaller crop and try again."
+                )
+            master = saved_asset(self.project, f"assets/developed/{data['developed_id']}.tif")
+            with tifffile.TiffFile(master) as image:
+                if image.pages[0].shape != (native_wh[1], native_wh[0], 3):
+                    raise ProjectError("Background pattern source dimensions differ from master")
+        except (KeyError, IndexError, TypeError, AttributeError) as error:
+            raise ProjectError("Invalid saved Background pattern preview metadata") from error
+
+    def _check_pattern_inputs(self, captured: dict[str, bytes], inputs_digest: str) -> None:
+        if operations.draft_digest(self.project) != inputs_digest or any(
+            saved_asset(self.project, name).read_bytes() != raw for name, raw in captured.items()
+        ):
+            raise ProjectError("Stale Background pattern working inputs; reload saved pattern")
+
     def _pattern_target(
-        self, data: Any, fields: set[str]
-    ) -> tuple[dict[str, str], tuple[int, int], dict[str, Any]]:
+        self,
+        data: Any,
+        fields: set[str],
+        *,
+        admitted: dict[str, bytes] | None = None,
+    ) -> tuple[dict[str, str], tuple[int, int], dict[str, bytes]]:
         from .effects import effects_stale
 
         keys = ("developed_id", "revision", "revision_manifest_sha256", "inputs_digest")
@@ -583,28 +626,47 @@ class ReviewServer(ThreadingHTTPServer):
             or re.fullmatch("rev-[0-9]{3,}", data["revision"]) is None
         ):
             raise ValueError("Invalid Background pattern request fields")
-        state_file = saved_asset(self.project, "state.json")
-        state_bytes = state_file.read_bytes()
-        source_file = saved_asset(self.project, "source.json")
-        source_bytes = source_file.read_bytes()
-        state = read_project(self.project, validate_drafts=False)
+        revision = data["revision"]
+        captured = {
+            name: saved_asset(self.project, name).read_bytes()
+            for name in ("state.json", "source.json")
+        }
+        state_metadata = json.loads(captured["state.json"])
+        source = json.loads(captured["source.json"])
         if (
-            data["developed_id"] != state["developed_id"]
-            or data["revision"] != state["working_revision"]
+            not isinstance(state_metadata, dict)
+            or not isinstance(source, dict)
+            or data["developed_id"] != source.get("developed_id")
+            or data["developed_id"] != state_metadata.get("developed_id")
+            or revision != state_metadata.get("working_revision")
             or data["inputs_digest"] != operations.draft_digest(self.project)
         ):
             raise ProjectError("Stale Background pattern working inputs; reload saved pattern")
-        manifest, raw = self._validated_revision(data["revision"], state["developed_id"])
+        manifest_name = f"revisions/{revision}/manifest.json"
+        raw = saved_asset(self.project, manifest_name).read_bytes()
+        captured[manifest_name] = raw
         if digest(raw) != data["revision_manifest_sha256"]:
+            raise ProjectError("Stale Background pattern revision manifest; reload saved pattern")
+
+        if admitted is not None:
+            if captured != admitted:
+                raise ProjectError("Stale Background pattern working inputs; reload saved pattern")
+        elif "crop_xyxy" in fields:
+            self._admit_pattern_preview(data, source, json.loads(raw))
+        self._check_pattern_inputs(captured, data["inputs_digest"])
+        state = read_project(self.project, validate_drafts=False)
+        if data["developed_id"] != state["developed_id"] or revision != state["working_revision"]:
+            raise ProjectError("Stale Background pattern working inputs; reload saved pattern")
+        manifest, validated_raw = self._validated_revision(revision, state["developed_id"])
+        if validated_raw != raw:
             raise ProjectError("Stale Background pattern revision manifest; reload saved pattern")
         if not manifest["final_acceptable"] or effects_stale(manifest):
             raise ProjectError(
                 "Background pattern requires a complete working Result with current effects"
             )
         master, _ = _validate_assets(self.project, state, validate_drafts=False)
-        if state_file.read_bytes() != state_bytes or source_file.read_bytes() != source_bytes:
-            raise ProjectError("Stale Background pattern working inputs; reload saved pattern")
-        return {key: data[key] for key in keys}, (master.shape[1], master.shape[0]), manifest
+        self._check_pattern_inputs(captured, data["inputs_digest"])
+        return {key: data[key] for key in keys}, (master.shape[1], master.shape[0]), captured
 
     @_validation_scope()
     def preview_framing(self, data: Any, *, series_mode: bool = False) -> dict[str, Any]:
@@ -789,6 +851,14 @@ class ReviewServer(ThreadingHTTPServer):
                     if data.get("panel", "result") == "result"
                     else None
                 )
+                stars = self._stars_crop(
+                    directory,
+                    manifest,
+                    alpha,
+                    crop,
+                    effects_off=stale or data.get("panel", "result") != "result",
+                    retained_bytes=foreground.nbytes,
+                )
                 pixels = review_panels(
                     foreground[y0:y1, x0:x1],
                     foreground[y0:y1, x0:x1],
@@ -802,6 +872,7 @@ class ReviewServer(ThreadingHTTPServer):
                     ),
                     spatial_fade=comparison_spatial,
                     fade_background16=target if comparison_spatial is not None else None,
+                    stars=stars,
                     cloud=cloud.crop(x0, y0, x1, y1) if cloud is not None else None,
                     mist=mist.crop(x0, y0, x1, y1) if mist is not None else None,
                     dither_background=data.get("panel", "result") == "result"
@@ -997,7 +1068,7 @@ class ReviewServer(ThreadingHTTPServer):
                 "background_light",
                 "background_pattern",
             }
-            exclusive = next((field for field in ("mist", "cloud") if field in data), None)
+            exclusive = next((field for field in ("mist", "cloud", "stars") if field in data), None)
             fields["effects"] |= {exclusive} if exclusive else set(data) & optional
             if any(
                 field in data
@@ -1010,6 +1081,7 @@ class ReviewServer(ThreadingHTTPServer):
                     "local_texture",
                     "mist",
                     "cloud",
+                    "stars",
                 )
             ):
                 fields["effects"].add("revision_manifest_sha256")
@@ -1041,6 +1113,17 @@ class ReviewServer(ThreadingHTTPServer):
     def execute(self, data: dict[str, Any]) -> dict[str, Any]:
         action = data["action"]
         if action == "effects":
+            if "stars" in data:
+                from .effects import preflight_stars_operation
+
+                operation = {
+                    key: value
+                    for key, value in data.items()
+                    if key not in {"action", "authoring_digest", "revision_manifest_sha256"}
+                }
+                preflight_stars_operation(
+                    self.project, dict(operation, kind="effects", schema_version=2)
+                )
             # Reject invalid or oversized geometry before reading the master.
             for field, validate in (
                 ("mist", validate_mist_request),
@@ -1286,6 +1369,7 @@ class ReviewServer(ThreadingHTTPServer):
                         "background_pattern",
                         "mist",
                         "cloud",
+                        "stars",
                     )
                     if k in data
                 }
@@ -1308,6 +1392,7 @@ class ReviewServer(ThreadingHTTPServer):
                 "local_texture",
                 "mist",
                 "cloud",
+                "stars",
             )
         )
         expected_manifest = data.get("revision_manifest_sha256") if bound_action else None
@@ -1323,7 +1408,14 @@ class ReviewServer(ThreadingHTTPServer):
                 model_cache=self.model_cache,
                 expected_revision_manifest_sha256=expected_manifest,
                 expected_authoring_digest=data["authoring_digest"]
-                if {"local_tone_curve", "local_texture", "mist", "cloud", "background_pattern"}
+                if {
+                    "local_tone_curve",
+                    "local_texture",
+                    "mist",
+                    "cloud",
+                    "stars",
+                    "background_pattern",
+                }
                 & request.keys()
                 else None,
                 storage_config=self.storage_config,
@@ -1373,6 +1465,29 @@ class ReviewServer(ThreadingHTTPServer):
     def image(self, path: str) -> bytes:
         return self._image_png(path)
 
+    def _stars_crop(
+        self,
+        directory: Path,
+        manifest: dict[str, Any],
+        alpha: np.ndarray,
+        crop: list[int],
+        *,
+        effects_off: bool,
+        retained_bytes: int,
+        comparison: str = "none",
+    ) -> StarsOperands | None:
+        operands = load_native_stars(
+            self.project,
+            directory,
+            manifest,
+            alpha16=alpha,
+            crops=[crop],
+            effects_off=effects_off,
+            stars_compare=comparison,
+            retained_bytes=retained_bytes,
+        )
+        return operands.crop(crop[0], crop[1], crop[2], crop[3]) if operands is not None else None
+
     def _image_png(
         self,
         path: str,
@@ -1384,7 +1499,7 @@ class ReviewServer(ThreadingHTTPServer):
         match = re.fullmatch(
             r"/image/(source|result|black|gray|white|alpha)/([a-f0-9]{64}|rev-[0-9]{3,})/"
             r"([0-9]+,[0-9]+,[0-9]+,[0-9]+)"
-            r"(/base|/background-light-off|/background-pattern-off|/mist-off|/cloud-off|/exposure-off|/tone-curve-off|/texture-off|/shadow-fade-off|/sharpening-off|/p(?:0|0.12|0.24))?",
+            r"(/base|/background-light-off|/background-pattern-off|/mist-off|/cloud-off|/stars-off|/stars-relief-off|/stars-depth-off|/exposure-off|/tone-curve-off|/texture-off|/shadow-fade-off|/sharpening-off|/p(?:0|0.12|0.24))?",
             path,
         )
         if not match:
@@ -1483,6 +1598,20 @@ class ReviewServer(ThreadingHTTPServer):
                 if spatial is not None
                 else None
             )
+            comparison = {
+                "/stars-off": "all",
+                "/stars-relief-off": "relief",
+                "/stars-depth-off": "depth",
+            }.get(base, "none")
+            stars = self._stars_crop(
+                directory,
+                manifest,
+                alpha,
+                [x0, y0, x1, y1],
+                comparison=comparison,
+                effects_off=effects_off or panel != "result",
+                retained_bytes=source.nbytes + foreground.nbytes,
+            )
             pixels = review_panels(
                 source[y0:y1, x0:x1],
                 foreground[y0:y1, x0:x1],
@@ -1507,6 +1636,8 @@ class ReviewServer(ThreadingHTTPServer):
                 fade_background16=None if target is None else target[y0:y1, x0:x1],
                 cloud=cloud.crop(x0, y0, x1, y1) if cloud is not None else None,
                 mist=mist.crop(x0, y0, x1, y1) if mist is not None else None,
+                stars=stars,
+                stars_compare=comparison,
                 dither_background=panel == "result"
                 and (
                     uses_backdrop_dither(manifest.get("background", {}).get("settings"))
@@ -1733,7 +1864,11 @@ class ReviewHandler(BaseHTTPRequestHandler):
                     json.dumps(self.server.validate_series_preset(data), allow_nan=False).encode(),
                 )
             else:
-                if isinstance(data, dict) and "cloud" in data:
+                if isinstance(data, dict) and "stars" in data:
+                    from .stars_store import parse_stars_json
+
+                    data = parse_stars_json(body)
+                elif isinstance(data, dict) and "cloud" in data:
                     data = parse_cloud_json(body)
                 elif isinstance(data, dict) and "mist" in data:
                     data = parse_mist_json(body, request=True)

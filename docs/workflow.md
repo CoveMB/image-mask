@@ -897,7 +897,8 @@ and `#251913`. Enter two custom `#RRGGBB` colours to set your own targets.
    candidate** before applying or turning the pattern off.
 5. In **Result**, use **Compare pattern OFF** to view the saved revision without
    its pattern, including while working from prepared guidance. The comparison
-   retains Background light, fade, Cloud and Mist, and leaves your draft available.
+   retains Background light, fade, Cloud, Mist/Vapor and Stars, and leaves your
+   draft available.
    **Turn pattern OFF** saves only the switch while retaining the saved
    geometry, colours and weight field. **Reload saved pattern** reloads this
    section from the working revision. Use it when the draft is stale
@@ -914,6 +915,111 @@ the transformed output coordinates, including outside the native image.
 Request editable delivery to keep the field and settings, including when OFF.
 Keep the native companion with a framed delivery. See the
 [saved pattern contract](file-contract.md#saved-background-pattern).
+
+## Stars
+
+Stars adds optional continuous points and fine stardust to the saved **Result**.
+Its Surface relief section shapes existing subject colour with one Lift oval
+and one Shade oval. Particle depth adds a few soft near/far accents. These are
+authored appearance controls; they do not infer a petal surface, reconstruct
+detail or correct an unwanted matte. Local exposure and Local texture remain
+independent. Use their [exposure](#local-exposure) and [texture](#local-texture)
+comparisons when deciding whether the photographed detail needs adjustment.
+
+1. Load the matching complete working view. For Apply on an unaccepted revision,
+   check **Explicitly compare Stars on an unaccepted candidate**.
+2. Open **Stars**, select **Stars ON**, and set **Number of stars**, **Amount (%)**
+   and **Seed**. **Next star pattern** increments the seed, wrapping after
+   4,294,967,295. Changing the pattern leaves your relief ovals in place.
+3. For depth accents, raise **Particle depth (%)** and select **Near**, **Far** or
+   **Both**. Far accents use the saved matte for occlusion; near accents may cross
+   the silhouette. Their placement is seeded, so a particular seed may have few
+   visible overlaps with the subject.
+4. For relief, choose **Lift** or **Shade** in **Oval to edit**, select
+   **Add selected oval**, and enable **Surface relief**. Use canvas
+   placement/handles, or enter native centre, radii, rotation and softness
+   numerically. In the Stars relief authoring mode, arrow keys move the selected
+   oval, Shift+arrow keys resize its local radii, and `[`/`]` rotate it by one
+   degree. Set Lift and Shade EV independently. **Clear selected oval** leaves
+   that role unconfigured. A missing oval never means the entire image. This
+   geometry is independent of Background light.
+5. Select **Apply Stars**. Form edits remain unapplied until this action succeeds.
+   Inspect matching native crops, then the intended delivery size. **Compare
+   Stars OFF** bypasses both stages; **Compare Relief OFF** retains all particles;
+   **Compare Depth OFF** retains base stars and relief. Only one comparison is
+   active at a time. The three comparisons are available on a viewed renderable
+   revision with saved Stars ON and no active edge preview, including a qualifying
+   historical view. They use the selected saved settings and leave the draft intact.
+6. On the matching complete working view with saved Stars ON, use **Turn Stars
+   OFF** to disable both stages while keeping the saved settings and ovals. The
+   candidate checkbox is required only for Apply on an unaccepted base. A different
+   pending form remains available. **Reload saved Stars** replaces it with the
+   current saved settings. **Rebind pending Stars** keeps pending values when the
+   source, native dimensions, alpha and hard protection still match and the saved
+   Stars record agrees with the draft's previous binding. If a concurrent edit to
+   the project drafts prevented automatic rebind, explicit rebind can also use
+   the record from that draft's own verified publication. The same source,
+   dimensions, alpha and protection checks still apply.
+
+| Control | Initial setting | Meaning and bounds |
+| --- | --- | --- |
+| Stars ON | OFF | Master for both relief and particles |
+| Number of stars | 192 | Integer 0–8192, a stable prefix before clipping/protection/occlusion |
+| Amount (%) | 35 | 0–100; strength of base and depth particles |
+| Seed | 1 | Integer 0–4,294,967,295 |
+| Particle depth (%) | 0 | 0–100; up to four near and twelve far accents in addition to Count |
+| Depth placement | Both | Near, Far or Both; switching classes does not move their points |
+| Surface relief | OFF | One optional Lift oval and one optional Shade oval |
+| Lift EV / Shade EV | 0.2 / 0.2 | Each 0–0.5 EV; at least one positive configured region to enable relief |
+| Oval centre | Unconfigured | Native X in [0,width], Y in [0,height] |
+| Oval radii | Unconfigured | Each 0.5 px to twice the longer native axis |
+| Oval rotation / softness | Per authored oval | [0,360) degrees and 0.05–1 |
+
+Count 0 and Amount 0 disable **particles only**. Relief can remain visible with
+either at zero. Depth 0 removes only the additional accents. The first 192 base
+entries are ordinary points, with only three possible ray profiles; increasing
+Count beyond 192 adds fine dust without moving or renormalizing existing stars.
+The selected count is not a promise of that many individually visible points.
+
+Lift is tempered near bright linear RGB values, while Shade uses a common
+linear RGB gain. These mild controls preserve colour ratios and are not the
+same numerical adjustment as ordinary Local exposure. Equal opposing weights
+cancel before colour conversion. Zero-alpha and hard-locked native pixels
+bypass relief; hard locks also protect particles. Stars changes only Result.
+Source, Alpha, Black, Gray, White, transparent views, saved foreground and
+captured RGB locks keep their established inputs. Spatial-fade highlight
+strength is computed from the foreground before relief.
+
+Apply receipts preserve edits made while processing. Preparing, completing a
+matte, repairing or restoring does not quietly apply a pending Stars draft.
+When a changed alpha or protection makes a draft incompatible, reload and
+re-enter the intended settings. No Stars action supplies photographic acceptance.
+Stars stays with this source project and cannot be exported as a portable
+Appearance recipe.
+
+**Add margins** copies the completed native Result exactly into the final
+delivery. The padding receives existing backdrop/atmosphere, without new Stars.
+Its reduced preview samples unchanged and relieved native composites according
+to the complete mapped lock footprint, then integrates particles before RGB8
+conversion. **Match series** integrates particles over their actual mapped
+footprints, including magnification. Resized relief operates on jointly
+resampled premultiplied RGB and is an explicit approximation to applying relief
+natively before resizing. Native aligned rendering remains the reference for
+exact bypasses; thumbnails and lossy viewing files are not pixel-preservation
+proofs.
+
+Choose `editable` for a reconstructable final delivery. A Stars-bearing delivery
+uses version 11 even when OFF and retains the exact alpha asset, hard protection,
+settings, pre-relief foreground and remaining composition operands. Framed
+editable output also needs its native companion folder. Keep both together.
+
+Large Count, broad regions, extreme layouts or extensive review evidence can
+exceed the bounded work/memory allowance. The operation fails with its existing
+saved work preserved; it does not lower your quality settings automatically.
+Reduce the requested count/region/layout or review scope deliberately and retry.
+[Stars recovery](troubleshooting.md#stars-recovery) ·
+[Saved Stars and exact replay](file-contract.md#saved-stars) ·
+[Verification and photographic calibration](validation.md#continuous-stars)
 
 ## Cloud
 
@@ -1203,10 +1309,13 @@ editable project, masks, original capture and accepted dependencies independentl
 For an editable handoff, add `--variant editable` to the Match series command or
 select **Include native editable companion**. Keep the native sibling and this
 presentation together; its manifest freezes the chosen settings and byte binding.
-Enabled Cloud is applied after series composition, followed by enabled Mist. The
-native companion retains their maps, settings and authored geometry.
-Repeating an intact delivery validates its
-actual files and current source/revision authorization before returning without rendering.
+Match series applies Stars relief to the subject before composing it with the
+backdrop. After composition it applies Cloud, Mist/Vapor and Stars particles
+in that order when enabled. The native companion retains the Cloud and Mist
+maps and settings and the [native Stars editable operands](file-contract.md#projection-admission-and-editable-delivery).
+Repeating an intact delivery validates its files and current source/revision
+authorization and skips final composition and staging. Building the request
+can still require rendering the saved foreground selection.
 See [preservation and recovery](troubleshooting.md#series-framing-recovery).
 
 

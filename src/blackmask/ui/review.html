@@ -468,7 +468,7 @@
       <fieldset>
         <legend>Local exposure</legend>
         <p class="small">One reversible adjustment. Brighten or darken existing detail; alpha stays unchanged. An area replacement replaces this adjustment, including its previous area. No model or internet needed.</p>
-        <label>Canvas authoring mode <select id="authorMode"><option value="guides">Matting guides</option><option value="edge">Refine edge</option><option value="sharpening">Local sharpening area</option><option value="exposure">Local exposure area</option><option value="toneCurve">Tone curve area</option><option value="texture">Local texture area</option><option value="fade">Shadow fade area</option><option value="spatial">Fade shapes</option><option value="reduction">Fade reduction</option><option value="background-light">Background light</option><option value="background-pattern">Background pattern</option><option value="cloud-placement">Cloud placement</option><option value="cloud-focus">Cloud clear focus</option><option value="cloud-coverage">Cloud coverage</option><option value="cloud-clear">Clear Cloud</option><option value="mist-placement">Mist coverage</option><option value="mist">Clear mist</option></select></label>
+        <label>Canvas authoring mode <select id="authorMode"><option value="guides">Matting guides</option><option value="edge">Refine edge</option><option value="sharpening">Local sharpening area</option><option value="exposure">Local exposure area</option><option value="toneCurve">Tone curve area</option><option value="texture">Local texture area</option><option value="fade">Shadow fade area</option><option value="spatial">Fade shapes</option><option value="reduction">Fade reduction</option><option value="background-light">Background light</option><option value="background-pattern">Background pattern</option><option value="stars-relief">Stars relief</option><option value="cloud-placement">Cloud placement</option><option value="cloud-focus">Cloud clear focus</option><option value="cloud-coverage">Cloud coverage</option><option value="cloud-clear">Clear Cloud</option><option value="mist-placement">Mist coverage</option><option value="mist">Clear mist</option></select></label>
         <label>Exposure drawing <select id="exposureRole"><option value="regions">Apply area</option><option value="protection">Protect area</option></select></label>
         <label>Exposure shape <select id="exposureShape"><option value="stroke">Brush</option><option value="rectangle">Rectangle</option></select></label>
         <label>Brush radius (native pixels) <input id="exposureRadius" type="number" min="1" step="1" value="10" /></label>
@@ -655,6 +655,45 @@
         <p id="cloudDraftStatus" role="status" class="small"></p>
         <p id="cloudValidation" role="status" class="small"></p>
         <p id="cloudApproximation" class="small" hidden>Reduced RGB8 view is approximate.</p>
+      </fieldset>
+      <fieldset id="starsControls">
+        <legend>Stars</legend>
+        <label><input id="starsEnabled" type="checkbox" /> Stars ON</label>
+        <label>Number of stars <input id="starsCount" type="number" min="0" max="8192" step="1" aria-describedby="starsCountHelp" /></label>
+        <p id="starsCountHelp" class="small">Count selects base stars before clipping and protection. Particle depth can add up to 4 near and 12 far accents. Zero count or amount hides particles and keeps enabled relief.</p>
+        <label>Amount (%) <input id="starsAmount" type="number" min="0" max="100" step="any" /></label>
+        <label>Seed <input id="starsSeed" type="number" min="0" max="4294967295" step="1" /></label>
+        <button id="starsNextPattern">Next star pattern</button>
+        <label>Particle depth (%) <input id="starsDepthAmount" type="number" min="0" max="100" step="any" /></label>
+        <label>Depth placement <select id="starsPlacement"><option value="near">Near</option><option value="far">Far</option><option value="both">Both</option></select></label>
+        <fieldset>
+          <legend>Relief ovals</legend>
+          <label><input id="starsReliefEnabled" type="checkbox" /> Surface relief</label>
+          <label>Lift EV <input id="starsLiftEV" type="number" min="0" max="0.5" step="any" /></label>
+          <label>Shade EV <input id="starsShadeEV" type="number" min="0" max="0.5" step="any" /></label>
+          <label>Oval to edit <select id="starsRole"><option value="lift">Lift</option><option value="shade">Shade</option></select></label>
+          <p id="starsOvalStatus" class="small" role="status"></p>
+          <button id="starsAddOval">Add selected oval</button>
+          <button id="starsClearOval">Clear selected oval</button>
+          <label>Centre X (native pixels) <input id="starsCenterX" type="number" min="0" step="any" /></label>
+          <label>Centre Y (native pixels) <input id="starsCenterY" type="number" min="0" step="any" /></label>
+          <label>Horizontal radius (native pixels) <input id="starsRadiusX" type="number" min="0.5" step="any" /></label>
+          <label>Vertical radius (native pixels) <input id="starsRadiusY" type="number" min="0.5" step="any" /></label>
+          <label>Rotation (degrees) <input id="starsRotation" type="number" min="0" max="360" step="any" /></label>
+          <label>Softness <input id="starsSoftness" type="number" min="0.05" max="1" step="any" /></label>
+          <p class="small">In Stars relief mode, drag the selected oval’s centre, radius or rotation handle. With the canvas focused, use arrows to move, Shift+arrows to resize, and [ or ] to rotate one degree.</p>
+        </fieldset>
+        <label><input id="starsCandidate" type="checkbox" /> Explicitly compare Stars on an unaccepted candidate</label>
+        <button id="starsApply">Apply Stars</button>
+        <button id="starsDisable">Turn Stars OFF</button>
+        <button id="starsReload">Reload saved Stars</button>
+        <button id="starsRebind">Rebind pending Stars</button>
+        <label><input id="starsCompare" type="checkbox" /> Compare Stars OFF</label>
+        <label><input id="starsReliefCompare" type="checkbox" /> Compare Relief OFF</label>
+        <label><input id="starsDepthCompare" type="checkbox" /> Compare Depth OFF</label>
+        <p id="starsSavedStatus" role="status" class="small"></p>
+        <p id="starsDraftStatus" role="status" class="small"></p>
+        <p id="starsValidation" role="status" class="small"></p>
       </fieldset>
       <fieldset id="mistControls">
         <legend>Mist</legend>
@@ -993,7 +1032,13 @@
     let fadeArea = {regions: [], protection: []}, fadeDirty = false, fadeAreaPublished = false;
     let sharpeningArea = {regions: [], protection: []}, sharpeningDirty = false, sharpeningAreaPublished = false;
     const nativeAreaModes = ["exposure", "fade", "sharpening", "toneCurve", "texture", "mist"];
-    const comparisonIds = ["cleanupBase", "exposureCompare", "fadeCompare", "sharpeningCompare", "toneCurveCompare", "textureCompare", "spatialCompare", "backgroundLightCompare", "patternCompare", "mistCompare", "cloudCompare"];
+    const starsComparisons = {
+      starsCompare: ["/stars-off", "Stars OFF comparison"],
+      starsReliefCompare: ["/stars-relief-off", "Relief OFF comparison"],
+      starsDepthCompare: ["/stars-depth-off", "Depth OFF comparison"],
+    };
+    let starsDraft = null, starsSubmission = null;
+    const comparisonIds = ["cleanupBase", "exposureCompare", "fadeCompare", "sharpeningCompare", "toneCurveCompare", "textureCompare", "spatialCompare", "backgroundLightCompare", "patternCompare", "mistCompare", "cloudCompare", ...Object.keys(starsComparisons)];
     const mistSettingsIds = ["mistEnabled", "mistDensityRange", "mistDensity", "mistColor", "mistHex", "mistSize", "mistCenterX", "mistCenterY", "mistRadiusX", "mistRadiusY", "mistSoftness", "mistStretch", "mistRotation", "mistSeed"];
     let mistDraft = null, mistSubmission = null, mistVersion = 0, loadedNativeView = null;
     let cloudDraft = null, cloudSubmission = null, cloudVersion = 0;
@@ -1056,7 +1101,7 @@
       const response = await fetch(path, {
         method: data === undefined ? "GET" : "POST",
         headers,
-        body: data === undefined ? undefined : JSON.stringify(data),
+        body: data === undefined ? undefined : path === "/api/action" && data.stars ? starsJSON(data) : JSON.stringify(data),
       });
       if (!response.ok) {
         let error = await response.json();
@@ -2023,8 +2068,8 @@
       return refreshInFlight;
     }
     async function refreshState(reload) {
-      const viewedBeforeRefresh = $("viewRevision").value;
       state = await (await api("/api/state")).json();
+      const viewedBeforeRefresh = $("viewRevision").value;
       const a = state.action,
         current = state.revisions.find(
           (r) => r.revision === state.working_revision,
@@ -2109,13 +2154,15 @@
           .join("\n");
       }
       const completed = !actionSubmitting && actionWasRunning && !a.running;
-      const retainedEffect = mistSubmission || cloudSubmission;
+      const retainedEffect = mistSubmission || cloudSubmission || starsSubmission;
       const retainedEffectView = completed && retainedEffect && viewedBeforeRefresh !== retainedEffect.base.base_revision
         && state.revisions.some(row => row.revision === viewedBeforeRefresh) ? viewedBeforeRefresh : undefined;
       syncToneCurve(current, a, completed);
       syncTexture(current, a, completed);
       syncMist(current, a, completed);
       syncCloud(current, a, completed);
+      const submittedStarsCompleted = completed && !!starsSubmission;
+      syncStars(current, a, completed);
       syncPattern(current, a, completed, reload);
       const reductionSubmission = fadeReductionSubmitted;
       const reductionCompleted = completed && !a.error && reductionSubmission && a.name === "effects"
@@ -2224,7 +2271,7 @@
       const backgroundCompleted = scalarCompletedSection === "background";
       // A background submission never owns pending subject controls, even when a
       // newer scalar edit prevents that submission from clearing its own draft.
-      const preserveSubjectDrafts = (completed && backgroundPublished) || !!spatialCompleted || !!reductionCompleted || !!lightCompleted;
+      const preserveSubjectDrafts = (completed && backgroundPublished) || !!spatialCompleted || !!reductionCompleted || !!lightCompleted || submittedStarsCompleted;
       if (reload || backgroundCompleted) backgroundDirty = false;
       if (completed) backgroundPublished = false;
       const savedBackground = current?.background?.settings || {color_srgb: "#000000", variation: 0};
@@ -2392,6 +2439,7 @@
       updateTextureControls();
       updateMistControls();
       updateCloudControls();
+      updateStarsControls();
       updatePatternControls();
       updateEdgeControls();
       $("previewRepair").disabled = authoringBusy() || !state?.preview || ["not_applicable","no_result"].includes(state.preview.status) || state.preview.reason === "configuration_required";
@@ -2443,14 +2491,16 @@
       const lightLabel = " · Background light " + (["black", "gray", "white"].includes(panel) ? "excluded from diagnostic" : $("backgroundLightCompare").checked ? "OFF comparison" : viewed?.background_light?.settings?.enabled ? "ON" : "OFF");
       const mistLabel = panel === "result" && viewed?.mist ? " · Mist " + ($("mistCompare").checked ? "OFF comparison" : viewed.mist.settings.enabled ? "ON" : "OFF") : "";
       const cloudLabel = panel === "result" && viewed?.cloud ? " · Cloud " + ($("cloudCompare").checked ? "OFF comparison" : viewed.cloud.settings.enabled ? "ON" : "OFF") : "";
+      const starsLabel = panel === "result" && viewed?.stars
+        ? " · " + (selectedStarsComparison()?.[1] ?? ("Stars " + (viewed.stars.settings.enabled ? "ON" : "OFF"))) : "";
       const patternLabel = panel === "result" && viewed?.background_pattern
         ? " · Background pattern " + ($("patternCompare").checked ? "OFF comparison" : viewed.background_pattern.settings.enabled ? "ON" : "OFF") : "";
       const spatialTarget = spatialTargetLabel(panel === "result" && !$("backgroundLightCompare").checked ? viewed?.spatial_fade?.settings : null);
       const cleanup = (viewed?.color_cleanup?.enabled ? "ON" : "OFF") + " · Local sharpening " + sharpening + " · local exposure " + exposure + " · Local tone curve " + toneCurve + " · Local texture " + texture + " · Shadow fade " + fade + " · Fade into background " + ($("spatialCompare").checked ? "OFF comparison" : viewed?.spatial_fade?.enabled ? "ON · " + spatialTarget : "OFF") + ($("exposureCompare").checked ? " · curve, texture and fade recalculated from exposure-OFF RGB" : "");
-      if (!viewed?.shading?.enabled) return "Viewed " + revision + " · RGB8 preview · cleanup " + cleanup + " · shading OFF" + lightLabel + cloudLabel + mistLabel + patternLabel;
+      if (!viewed?.shading?.enabled) return "Viewed " + revision + " · RGB8 preview · cleanup " + cleanup + " · shading OFF" + lightLabel + cloudLabel + mistLabel + patternLabel + starsLabel;
       const shading = viewed.shading,
         opacity = comparison === "" || $("exposureCompare").checked ? shading.opacity : Number(comparison);
-      return "Viewed " + revision + " · encoded-sRGB · baked shading RGB8 preview · native width " + shading.settings.width_px + " px · direction " + shading.settings.direction_degrees + "° · opacity " + opacity + " · cleanup " + cleanup + lightLabel + cloudLabel + mistLabel + patternLabel;
+      return "Viewed " + revision + " · encoded-sRGB · baked shading RGB8 preview · native width " + shading.settings.width_px + " px · direction " + shading.settings.direction_degrees + "° · opacity " + opacity + " · cleanup " + cleanup + lightLabel + cloudLabel + mistLabel + patternLabel + starsLabel;
     }
     async function loadImage() {
       if (patternPreviewCrop !== null && patternPreviewCrop !== crop?.join(",")) clearPatternPreview();
@@ -2464,6 +2514,7 @@
       const edgePath = edge ? `/edge-preview/${edge.preview_id}/${edgeSide}` : null;
       const edgePanel = panel === "result" ? "black" : panel;
       const spatialMap=$("spatialMap").value || "none", viewed=state.revisions.find(r=>r.revision===revision);
+      if (!viewed?.stars?.settings.enabled || !viewed.final_acceptable) for (const id of Object.keys(starsComparisons)) $(id).checked = false;
       if (!viewed?.mist?.settings.enabled) $("mistCompare").checked = false;
       if (!viewed?.cloud?.settings.enabled) $("cloudCompare").checked = false;
       const reductionView = $("reductionView").value || "none";
@@ -2490,6 +2541,7 @@
         $("patternCompare").checked,
         $("mistCompare").checked,
         $("cloudCompare").checked,
+        selectedStarsComparison()?.[0],
         spatialMap,
         reductionView,
         reductionTarget(),
@@ -2513,6 +2565,7 @@
       updateEdgeControls();
       updateMistControls();
       updateCloudControls();
+      updateStarsControls();
       $("coordinate").textContent = "Loading native view…";
       $("shadingStatus").textContent = "Loading selected native view…";
       draw();
@@ -2523,7 +2576,7 @@
         const path =
           panel === "source"
             ? `/image/source/${state.developed_id}/${requestedCrop.join(",")}`
-            : `/image/${panel}/${revision}/${requestedCrop.join(",")}${$("cleanupBase").checked ? "/base" : $("patternCompare").checked && panel === "result" ? "/background-pattern-off" : $("mistCompare").checked && panel === "result" ? "/mist-off" : $("cloudCompare").checked && panel === "result" ? "/cloud-off" : $("backgroundLightCompare").checked ? "/background-light-off": $("sharpeningCompare").checked ? "/sharpening-off" : $("exposureCompare").checked ? "/exposure-off" : $("toneCurveCompare").checked ? "/tone-curve-off" : $("textureCompare").checked ? "/texture-off" : $("fadeCompare").checked ? "/shadow-fade-off" : $("shadingPreview").value ? "/p" + $("shadingPreview").value : ""}`;
+            : `/image/${panel}/${revision}/${requestedCrop.join(",")}${$("cleanupBase").checked ? "/base" : selectedStarsComparison() && panel === "result" ? selectedStarsComparison()[0] : $("patternCompare").checked && panel === "result" ? "/background-pattern-off" : $("mistCompare").checked && panel === "result" ? "/mist-off" : $("cloudCompare").checked && panel === "result" ? "/cloud-off" : $("backgroundLightCompare").checked ? "/background-light-off": $("sharpeningCompare").checked ? "/sharpening-off" : $("exposureCompare").checked ? "/exposure-off" : $("toneCurveCompare").checked ? "/tone-curve-off" : $("textureCompare").checked ? "/texture-off" : $("fadeCompare").checked ? "/shadow-fade-off" : $("shadingPreview").value ? "/p" + $("shadingPreview").value : ""}`;
         next = edgePath ? await bitmap(`${edgePath}/${edgePanel}`)
           : reductionView === "off" && !["source", "alpha"].includes(panel)
           ? await spatialBitmap("off", revision, requestedCrop, panel, true)
@@ -2574,6 +2627,7 @@
         updateEdgeControls();
         updateMistControls();
         updateCloudControls();
+        updateStarsControls();
       }
     }
     function draw() {
@@ -2674,6 +2728,7 @@
       if (!activeEdgePreview()) {
         drawSpatialShapes(scale);
         drawBackgroundLight(scale);
+        drawStarsOvals(scale);
         drawPattern(scale);
         drawCloudEllipse(scale);
         drawMistCoverage(scale);
@@ -3795,6 +3850,237 @@
       if ($("cloudCompare").checked) $("panel").value = "result";
       return compareChanged("cloudCompare");
     });
+    const starsScalarIds = ["starsEnabled", "starsCount", "starsAmount", "starsSeed", "starsDepthAmount",
+      "starsPlacement", "starsReliefEnabled", "starsLiftEV", "starsShadeEV"];
+    const starsOvalFields = {
+      starsCenterX: ["center_xy", 0], starsCenterY: ["center_xy", 1],
+      starsRadiusX: ["radii_xy", 0], starsRadiusY: ["radii_xy", 1],
+      starsRotation: ["rotation_degrees"], starsSoftness: ["softness"],
+    };
+    // Canonical Stars numbers include signed zero. Python reads plain -0 as integer zero.
+    function starsJSON(value) {
+      if (Object.is(value, -0)) return "-0.0";
+      if (Array.isArray(value)) return "[" + value.map(starsJSON).join(",") + "]";
+      if (value !== null && typeof value === "object")
+        return "{" + Object.keys(value).sort().map(key => JSON.stringify(key) + ":" + starsJSON(value[key])).join(",") + "}";
+      if (value === undefined || typeof value === "number" && !Number.isFinite(value))
+        throw Error("Stars settings must use finite JSON values");
+      return JSON.stringify(value);
+    }
+    function starsNumberText(value, percent = false) {
+      return Object.is(value, -0) ? "-0" : String(percent ? backgroundPercentage(value) : value);
+    }
+    function starsBinding(row) {
+      return {...effectCurrentIdentity(), dimensions_wh: [...state.dimensions_wh],
+        revision_manifest_sha256: row?.revision_manifest_sha256 ?? null,
+        protection: row?.hard_protection_sha256 ?? null, alpha: row?.alpha_sha256 ?? null,
+        record: starsJSON(row?.stars ?? null)};
+    }
+    function starsStale(target) {
+      return starsDraft?.dirty && fadeReductionAreaIdentity(starsDraft.base) !== fadeReductionAreaIdentity(target);
+    }
+    function starsSameOperands(base, target) {
+      return sameNativeSource(base, target) && !!base.alpha && base.alpha === target.alpha
+        && !!base.protection && base.protection === target.protection;
+    }
+    function starsCanRebind(target) {
+      return starsSameOperands(starsDraft.base, target)
+        && (starsDraft.publishedRecord ?? starsDraft.base.record) === target.record;
+    }
+    function requireStarsView(draft = false) {
+      const current = workingEffectRevision();
+      if (authoringBusy() || !matchingWorkingView(current)) throw Error("Load the complete working view before editing Stars");
+      if (draft && starsStale(starsBinding(current))) throw Error("Rebind pending Stars or reload saved Stars first");
+      return current;
+    }
+    function selectedStarsComparison() {
+      const id = Object.keys(starsComparisons).find(key => $(key).checked);
+      return id ? starsComparisons[id] : null;
+    }
+    function selectedStarsOval() { return starsDraft?.ovals[$("starsRole").value] ?? null; }
+    function starsFormSettings() {
+      const lift = starsDraft.ovals.lift, shade = starsDraft.ovals.shade;
+      for (const oval of [lift, shade]) if (oval) validateLightGeometry(oval);
+      const liftEV = effectNumber("starsLiftEV", "Lift EV", 0, .5), shadeEV = effectNumber("starsShadeEV", "Shade EV", 0, .5);
+      if ($("starsReliefEnabled").checked && !(lift && liftEV > 0 || shade && shadeEV > 0))
+        throw Error("Add a Lift or Shade oval with positive EV to enable Surface relief");
+      const placement = $("starsPlacement").value;
+      if (!["near", "far", "both"].includes(placement)) throw Error("Select Near, Far or Both");
+      return {enabled: $("starsEnabled").checked, star_count: effectNumber("starsCount", "Number of stars", 0, 8192, {whole:true}) || 0,
+        amount: effectNumber("starsAmount", "Amount (%)", 0, 100, {percent:true}),
+        seed: effectNumber("starsSeed", "Seed", 0, 4294967295, {whole:true}) || 0,
+        depth: {amount: effectNumber("starsDepthAmount", "Particle depth (%)", 0, 100, {percent:true}), placement},
+        relief: {enabled: $("starsReliefEnabled").checked, lift_ev: liftEV, shade_ev: shadeEV,
+          lift_oval: structuredClone(lift), shade_oval: structuredClone(shade)}};
+    }
+    function renderStarsOval() {
+      const oval = selectedStarsOval();
+      for (const [id, [field, axis]] of Object.entries(starsOvalFields)) {
+        const value = axis === undefined ? oval?.[field] : oval?.[field][axis];
+        $(id).value = Number.isFinite(value) ? starsNumberText(value) : "";
+      }
+      $("starsOvalStatus").textContent = ["lift", "shade"].map(role =>
+        (role === "lift" ? "Lift" : "Shade") + (starsDraft.ovals[role] ? " oval configured" : " oval unconfigured")).join(" · ");
+    }
+    function loadSavedStars(row) {
+      const saved = row?.stars?.settings ?? state.stars_defaults;
+      starsDraft = {base: starsBinding(row), version: (starsDraft?.version ?? 0) + 1, dirty: false,
+        ovals: {lift: structuredClone(saved.relief.lift_oval), shade: structuredClone(saved.relief.shade_oval)}};
+      $("starsEnabled").checked = saved.enabled;
+      $("starsCount").value = String(saved.star_count);
+      $("starsAmount").value = starsNumberText(saved.amount, true);
+      $("starsSeed").value = String(saved.seed);
+      $("starsDepthAmount").value = starsNumberText(saved.depth.amount, true);
+      $("starsPlacement").value = saved.depth.placement;
+      $("starsReliefEnabled").checked = saved.relief.enabled;
+      $("starsLiftEV").value = starsNumberText(saved.relief.lift_ev);
+      $("starsShadeEV").value = starsNumberText(saved.relief.shade_ev);
+      if (!$("starsRole").value) $("starsRole").value = "lift";
+      $("starsCandidate").checked = false;
+      renderStarsOval();
+    }
+    function updateStarsControls() {
+      if (!starsDraft || !state) return;
+      const row = workingEffectRevision(), target = starsBinding(row), stale = starsStale(target);
+      const matching = matchingWorkingView(row), writable = matching && !authoringBusy();
+      const editing = matching && !stale && (writable || !!starsSubmission);
+      const oval = selectedStarsOval(), canRebind = stale && starsCanRebind(target);
+      let invalid = "";
+      try { starsFormSettings(); } catch (error) { invalid = error.message; }
+      for (const id of [...starsScalarIds, "starsNextPattern", "starsRole"]) $(id).disabled = !editing;
+      for (const id of Object.keys(starsOvalFields)) $(id).disabled = !editing || !oval;
+      $("starsAddOval").disabled = !editing || !!oval;
+      $("starsClearOval").disabled = !editing || !oval;
+      $("starsCandidate").disabled = !writable || stale || row?.revision === state.accepted_revision;
+      $("starsApply").disabled = !writable || stale || !!invalid || row?.revision !== state.accepted_revision && !$("starsCandidate").checked;
+      $("starsDisable").disabled = !writable || !row?.stars?.settings.enabled;
+      $("starsReload").disabled = !writable || !starsDraft.dirty;
+      $("starsRebind").disabled = !writable || !canRebind;
+      const viewed = state.revisions.find(record => record.revision === $("viewRevision").value);
+      for (const id of Object.keys(starsComparisons)) $(id).disabled = !viewed?.final_acceptable || !viewed?.stars?.settings.enabled || !!activeEdgePreview();
+      const saved = (viewed ? (viewed === row ? "Working view" : "Historical view") + " · " + viewed.revision + " · " : "")
+        + (viewed?.stars ? "Saved Stars " + (viewed.stars.settings.enabled ? "ON" : "OFF") : "No saved Stars");
+      const draft = stale ? "Stale · Unapplied changes · " + (canRebind ? "Rebind pending Stars on the working view." : "Reload saved Stars before applying.")
+        : starsDraft.dirty ? "Unapplied changes · Result shows the selected saved revision" : "";
+      for (const [id, value] of Object.entries({starsSavedStatus:saved, starsDraftStatus:draft, starsValidation:invalid}))
+        if ($(id).textContent !== value) $(id).textContent = value;
+    }
+    function markStarsDirty() {
+      starsDraft.dirty = true; starsDraft.version++;
+      updateStarsControls(); draw();
+    }
+    function syncStars(row, actionState, completed) {
+      const target = starsBinding(row), submission = starsSubmission, base = submission?.base, result = actionState.result;
+      const verified = completed && submission && !actionState.error && actionState.name === "effects"
+        && row?.stars && result?.developed_id === state.developed_id && result.revision === row.revision
+        && result.revision_manifest_sha256 === target.revision_manifest_sha256
+        && result.base_manifest_sha256 === base.revision_manifest_sha256
+        && (result.reused === true ? result.revision : result.parent) === base.base_revision
+        && starsSameOperands(base, target) && target.record === starsJSON(result.stars ?? null)
+        && submission.settings === starsJSON(row.stars.settings);
+      const bound = verified && fadeReductionAreaIdentity(starsDraft.base) === fadeReductionAreaIdentity(base);
+      const matchingRoot = bound && target.inputs_digest === result.inputs_digest
+        && target.authoring_digest === base.authoring_digest;
+      const clean = matchingRoot && submission.apply && starsDraft.version === submission.version;
+      if (bound && !clean && starsDraft.dirty) {
+        // A verified publication can support explicit recovery even if another writer changed
+        // root inputs. Only an exact post-action root can carry the draft forward implicitly.
+        if (matchingRoot) starsDraft.base = target;
+        else starsDraft.publishedRecord = target.record;
+        if (target.base_revision !== base.base_revision) $("starsCandidate").checked = false;
+      }
+      if (completed) starsSubmission = null;
+      if (clean || !starsDraft || !starsDraft.dirty && !starsSubmission
+        && fadeReductionAreaIdentity(starsDraft.base) !== fadeReductionAreaIdentity(target)) loadSavedStars(row);
+      updateStarsControls();
+    }
+    async function submitStars(apply) {
+      const row = requireStarsView(apply); requireSaved();
+      if (!apply && !row.stars?.settings.enabled) return;
+      const candidate = apply && $("starsCandidate").checked;
+      if (apply && row.revision !== state.accepted_revision && !candidate)
+        throw Error("Choose an accepted base or explicitly compare Stars on this candidate");
+      const base = starsBinding(row);
+      const settings = apply ? starsFormSettings() : {...row.stars.settings, enabled:false};
+      if (apply && !starsDraft.dirty) markStarsDirty();
+      starsSubmission = {apply, base, version:starsDraft.version, settings:starsJSON(settings)};
+      try {
+        await action("effects", {...effectCurrentIdentity(), revision_manifest_sha256:base.revision_manifest_sha256,
+          scope_xyxy:[0, 0, ...state.dimensions_wh], candidate_comparison:candidate,
+          stars:apply ? {action:"apply", settings} : {action:"disable"}});
+      } catch (error) { starsSubmission = null; updateStarsControls(); throw error; }
+    }
+    function starsCanvasReady() {
+      const row = workingEffectRevision();
+      return !!(starsDraft && $("authorMode").value === "stars-relief" && !selectedStarsComparison()
+        && matchingWorkingView(row) && !starsStale(starsBinding(row)));
+    }
+    function drawStarsOvals(scale) {
+      if (!starsCanvasReady()) return;
+      for (const role of ["lift", "shade"]) {
+        const oval = starsDraft.ovals[role];
+        if (!oval) continue;
+        try { validateLightGeometry(oval); } catch { continue; }
+        drawLightGeometry(oval, scale, role === "lift" ? "#ffe285" : "#91c3ff", role === $("starsRole").value, .5);
+      }
+    }
+    function editStarsOvalKey(event) {
+      if (!starsCanvasReady() || authoringBusy() || !selectedStarsOval()) return false;
+      const arrow = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].indexOf(event.key);
+      if (arrow < 0 && event.key !== "[" && event.key !== "]") return false;
+      event.preventDefault();
+      const oval = selectedStarsOval();
+      if (arrow < 0) oval.rotation_degrees = (oval.rotation_degrees + (event.key === "]" ? 1 : -1) + 360) % 360;
+      else {
+        const axis = arrow < 2 ? 0 : 1, delta = arrow % 2 ? 1 : -1;
+        const values = event.shiftKey ? oval.radii_xy : oval.center_xy;
+        values[axis] = Math.min(event.shiftKey ? 2 * Math.max(...state.dimensions_wh) : state.dimensions_wh[axis],
+          Math.max(event.shiftKey ? .5 : 0, values[axis] + delta));
+      }
+      renderStarsOval(); markStarsDirty(); return true;
+    }
+    for (const id of starsScalarIds) {
+      if (id === "starsPlacement") $(id).onchange = markStarsDirty;
+      else $(id).oninput = markStarsDirty;
+    }
+    $("starsRole").onchange = () => {
+      gesture = null; $("authorMode").value = "stars-relief"; renderStarsOval(); updateStarsControls(); draw();
+    };
+    for (const [id, [field, axis]] of Object.entries(starsOvalFields)) $(id).oninput = () => {
+      const value = $(id).value.trim() === "" ? NaN : Number($(id).value), oval = selectedStarsOval();
+      if (!oval) return;
+      if (axis === undefined) oval[field] = value; else oval[field][axis] = value;
+      $("authorMode").value = "stars-relief"; markStarsDirty();
+    };
+    for (const [id, add] of [["starsAddOval", true], ["starsClearOval", false]]) $(id).onclick = guarded(() => {
+      if ($(id).disabled) return;
+      starsDraft.ovals[$("starsRole").value] = add ? defaultLightGeometry("oval") : null;
+      $("authorMode").value = "stars-relief"; gesture = null;
+      renderStarsOval(); markStarsDirty();
+    });
+    $("starsNextPattern").onclick = guarded(() => {
+      $("starsSeed").value = String((effectNumber("starsSeed", "Seed", 0, 4294967295, {whole:true}) + 1) >>> 0);
+      markStarsDirty();
+    });
+    $("starsCandidate").onchange = updateStarsControls;
+    $("starsApply").onclick = guarded(() => submitStars(true));
+    $("starsDisable").onclick = guarded(() => submitStars(false));
+    $("starsReload").onclick = guarded(() => {
+      const row = requireStarsView();
+      if (starsDraft.dirty && !confirm("Replace pending Stars settings and ovals with saved Stars?")) return;
+      loadSavedStars(row); updateStarsControls(); draw();
+    });
+    $("starsRebind").onclick = guarded(() => {
+      const target = starsBinding(requireStarsView());
+      if (!starsStale(target) || !starsCanRebind(target))
+        throw Error("Source, dimensions, alpha, protection or saved Stars changed. Reload saved Stars.");
+      starsDraft.base = target; starsDraft.publishedRecord = null; $("starsCandidate").checked = false; markStarsDirty();
+    });
+    for (const id of Object.keys(starsComparisons)) $(id).onchange = guarded(() => {
+      if ($(id).checked) $("panel").value = "result";
+      return compareChanged(id);
+    });
+
     function backgroundLightIdentity() {
       const revision = state?.revisions.find(row => row.revision === state.working_revision);
       return JSON.stringify({...effectCurrentIdentity(), manifest: revision?.revision_manifest_sha256});
@@ -3806,11 +4092,15 @@
         : {...geometry, transition_width: Math.max(width, height)};
     }
     function validateLightSettings(settings) {
-      const [width, height] = state.dimensions_wh, limit = 2 * Math.max(width, height);
       const range = (value, low, high) => typeof value === "number" && Number.isFinite(value) && value >= low && value <= high;
       const geometry = settings?.geometry;
       if (!settings || typeof settings.enabled !== "boolean" || !range(settings.brightness, 0, 1) || !/^#[0-9A-F]{6}$/.test(settings.color_srgb))
         throw Error("Use a finite brightness from 0 to 100% and a light colour #RRGGBB");
+      validateLightGeometry(geometry);
+    }
+    function validateLightGeometry(geometry) {
+      const [width, height] = state.dimensions_wh, limit = 2 * Math.max(width, height);
+      const range = (value, low, high) => Number.isFinite(value) && value >= low && value <= high;
       if (!geometry || !["oval", "directional"].includes(geometry.type) || !range(geometry.center_xy[0], 0, width) || !range(geometry.center_xy[1], 0, height) || !range(geometry.rotation_degrees, 0, 360) || geometry.rotation_degrees === 360)
         throw Error("Use finite light centres inside native bounds and rotation from 0 to below 360");
       if (geometry.type === "oval" ? !geometry.radii_xy.every(value => range(value, .5, limit)) || !range(geometry.softness, .05, 1) : !range(geometry.transition_width, .5, limit))
@@ -3909,10 +4199,13 @@
     function drawBackgroundLight(scale) {
       if (!backgroundLightDraft || $("authorMode").value !== "background-light" || $("backgroundLightHide").checked || $("viewRevision").value !== state.working_revision) return;
       try {backgroundLightSettings();} catch {return;}
-      const geometry = backgroundLightDraft.settings.geometry;
+      drawLightGeometry(backgroundLightDraft.settings.geometry, scale, "#55ffff", true);
+    }
+    function drawLightGeometry(geometry, scale, colour, handles, sampleOffset = 0) {
       const point = local => {const p = spatialToNative(local, geometry); return [p[0] - crop[0], p[1] - crop[1]];};
       ctx.save(); ctx.beginPath(); ctx.rect(0, 0, image.width, image.height); ctx.clip();
-      ctx.strokeStyle = "#55ffff"; ctx.fillStyle = "#55ffff"; ctx.lineWidth = 2 / scale;
+      ctx.translate(sampleOffset, sampleOffset);
+      ctx.strokeStyle = colour; ctx.fillStyle = colour; ctx.lineWidth = (handles ? 2 : 1) / scale;
       if (geometry.type === "oval") {
         for (const factor of [1, 1 - geometry.softness]) if (factor > 0) {
           ctx.beginPath(); ctx.ellipse(geometry.center_xy[0] - crop[0], geometry.center_xy[1] - crop[1], geometry.radii_xy[0] * factor, geometry.radii_xy[1] * factor, geometry.rotation_degrees * Math.PI / 180, 0, 2 * Math.PI); ctx.stroke();
@@ -3923,18 +4216,21 @@
         ctx.beginPath(); ctx.moveTo(...point([-width / 2, 0])); ctx.lineTo(...point([width / 2, 0])); ctx.stroke();
         for (const sign of [-1, 1]) {ctx.beginPath(); ctx.moveTo(...point([width / 2, 0])); ctx.lineTo(...point([width / 2 - 8 / scale, sign * 5 / scale])); ctx.stroke();}
       }
-      for (const handle of backgroundLightHandles(geometry)) {ctx.beginPath(); ctx.arc(handle.point[0] - crop[0], handle.point[1] - crop[1], 4 / scale, 0, 2 * Math.PI); ctx.fill();}
+      if (handles) for (const handle of backgroundLightHandles(geometry)) {ctx.beginPath(); ctx.arc(handle.point[0] - crop[0], handle.point[1] - crop[1], 4 / scale, 0, 2 * Math.PI); ctx.fill();}
       ctx.restore();
     }
     function dragBackgroundLight(active, point) {
-      const geometry = backgroundLightDraft.settings.geometry, initial = active.lightInitial, [u, v] = spatialToLocal(point, initial);
+      dragLightGeometry(backgroundLightDraft.settings.geometry, active, point);
+      markBackgroundLightDirty(); renderBackgroundLightControls();
+    }
+    function dragLightGeometry(geometry, active, point) {
+      const initial = active.lightInitial, [u, v] = spatialToLocal(point, initial);
       const bound = value => Math.max(.5, Math.min(2 * Math.max(...state.dimensions_wh), value));
       if (active.lightHandle === "center") geometry.center_xy = point.map((value, index) => Math.max(0, Math.min(state.dimensions_wh[index], initial.center_xy[index] + value - active.points[0][index])));
       else if (active.lightHandle === "rotation") geometry.rotation_degrees = (Math.atan2(point[1] - geometry.center_xy[1], point[0] - geometry.center_xy[0]) * 180 / Math.PI + 360) % 360;
       else if (active.lightHandle === "radius-x") geometry.radii_xy[0] = bound(Math.abs(u));
       else if (active.lightHandle === "radius-y") geometry.radii_xy[1] = bound(Math.abs(v));
       else if (active.lightHandle === "width") geometry.transition_width = bound(2 * Math.abs(u));
-      markBackgroundLightDirty(); renderBackgroundLightControls();
     }
     for (const id of ["backgroundLightBrightness", "backgroundLightCenterX", "backgroundLightCenterY", "backgroundLightRotation", "backgroundLightRadiusX", "backgroundLightRadiusY", "backgroundLightSoftness", "backgroundLightTransition"])
       $(id).oninput = () => editBackgroundLightNumber(id);
@@ -4245,7 +4541,7 @@
       }
     }
     function patternRotationRadius() { return Math.max(1, Math.hypot(...state.dimensions_wh) * .09); }
-    function patternPixelCentre(point) {
+    function nativePixelCentre(point) {
       // The canvas displays the first sample at half a pixel from the image edge.
       return [point[0] - .5, point[1] - .5];
     }
@@ -4254,7 +4550,7 @@
       const shape = currentPatternShape();
       if ($("viewRevision").value !== state.working_revision || !shape)
         throw Error("Select a pattern shape and load the working native view");
-      const position = patternPixelCentre(point), radius = patternRotationRadius();
+      const position = nativePixelCentre(point), radius = patternRotationRadius();
       const [handleX, handleY] = spatialToNative([radius, 0], shape);
       const tolerance = Math.min(radius / 2, 9 / transform.scale);
       if (!patternProposal && shape.enabled && Number.isFinite(shape.rotation_degrees)
@@ -4271,7 +4567,7 @@
       if (authoringBusy() || gesture.patternIdentity !== patternIdentity()) return;
       const shape = currentPatternShape();
       if (!shape || shape.id !== gesture.patternRotation) return;
-      const [x, y] = patternPixelCentre(point);
+      const [x, y] = nativePixelCentre(point);
       shape.rotation_degrees = (Math.atan2(y - shape.center_xy[1], x - shape.center_xy[0]) * 180 / Math.PI + 360) % 360;
       $("patternRotation").value = String(shape.rotation_degrees);
       markPatternDirty();
@@ -5217,7 +5513,8 @@
     });
     canvas.onpointerdown = (event) => {
       const spatialMode=$("authorMode").value==="spatial";
-      const lightMode = $("authorMode").value === "background-light";
+      const starsMode = $("authorMode").value === "stars-relief";
+      const lightMode = $("authorMode").value === "background-light" || starsMode;
       const patternMode = $("authorMode").value === "background-pattern";
       const mode = $("authorMode").value;
       const edgeMode = mode === "edge";
@@ -5276,12 +5573,16 @@
         canvas.setPointerCapture(event.pointerId); draw(); return;
       }
       if (lightMode && !panMode) {
-        if ($("backgroundLightHide").checked || $("viewRevision").value !== state.working_revision) return;
+        if ((!starsMode && $("backgroundLightHide").checked) || $("viewRevision").value !== state.working_revision) return;
         try {
-          const geometry = backgroundLightSettings().geometry;
-          const handle = hitSpatialHandle(point, backgroundLightHandles(geometry), 9 / transform.scale);
+          if (starsMode && !starsCanvasReady()) return;
+          const geometry = starsMode ? selectedStarsOval() : backgroundLightSettings().geometry;
+          if (!geometry) return;
+          validateLightGeometry(geometry);
+          const position = starsMode ? nativePixelCentre(point) : point;
+          const handle = hitSpatialHandle(position, backgroundLightHandles(geometry), 9 / transform.scale);
           if (!handle) return;
-          gesture = {panMode: false, lightHandle: handle.name, lightInitial: geometry, points: [point]};
+          gesture = {panMode: false, lightHandle: handle.name, lightInitial: structuredClone(geometry), starsRole: starsMode ? $("starsRole").value : null, points: [position]};
           canvas.setPointerCapture(event.pointerId); return;
         } catch (error) {message(error.message); return;}
       }
@@ -5326,7 +5627,12 @@
           draw();
         }
       } else if (point && gesture.patternRotation) rotatePattern(point);
-      else if (point && gesture.lightHandle) dragBackgroundLight(gesture, point);
+      else if (point && gesture.starsRole) {
+        if (gesture.starsRole === $("starsRole").value && starsCanvasReady()) {
+          dragLightGeometry(selectedStarsOval(), gesture, nativePixelCentre(point));
+          renderStarsOval(); markStarsDirty();
+        }
+      } else if (point && gesture.lightHandle) dragBackgroundLight(gesture, point);
       else if(point && gesture.spatialId) dragSpatialHandle(gesture,point);
       else if (point && gesture.shape === "stroke") {
         if (gesture.effectMode === "mist" || gesture.cloudRole) {
@@ -5399,6 +5705,7 @@
     };
     canvas.onpointercancel = () => { const edge = gesture?.edgeRole; gesture = null; if (edge) draw(); };
     canvas.onkeydown = (event) => {
+      if (editStarsOvalKey(event)) return;
       if (event.key === "Escape" && (["mist", "mist-placement"].includes($("authorMode").value) || $("authorMode").value.startsWith("cloud-"))) { event.preventDefault(); gesture = null; draw(); return; }
       if (event.key === "Escape" && $("authorMode").value === "background-light" && !authoringBusy()) {event.preventDefault(); gesture = null; reloadBackgroundLight(); return;}
       if (event.key === "Escape" && $("authorMode").value === "reduction") {event.preventDefault(); gesture = null; reloadFadeReduction(); return;}

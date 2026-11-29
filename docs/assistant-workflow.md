@@ -431,6 +431,51 @@ switch-only OFF request. Keep the previous candidate for comparison and request
 native editable operands or the paired native companion for delivery. Preserve
 the [saved fade target and matte](file-contract.md#saved-background-pattern).
 
+## Explicit Stars
+
+Use Stars only for explicit continuous-stars, stardust, mild shaped relief or
+particle-depth intent. Keep the user's source, matte, saved foreground and
+photographic acceptance unchanged. [Stars controls](workflow.md#stars) and the
+[saved contract](file-contract.md#saved-stars) define the supported ranges,
+independent stages and replay. It is a local deterministic control, requires
+no model download, and is not part of portable Appearance recipes.
+
+Treat Lift and Shade as authored regions on photographed colour, not inferred
+three-dimensional surfaces. They neither repair an unwanted matte nor recover
+unrecorded detail. Near/far accents provide pictorial occlusion through the
+existing alpha; they do not estimate real distance between subject parts.
+Do not replace Local exposure or Local texture settings to emulate Stars.
+Their [independent evaluation](validation.md#local-texture) remains useful when
+the user intends an actual tonal/detail adjustment. A future selective rim
+effect would belong after Local texture and before Shadow fade and Stars
+relief; this Stars implementation does not add that control.
+
+Keep **Stars ON** for the paired native crop comparison. For F-only, use a
+positive **Number of stars** and **Amount (%)**, with **Surface relief** OFF
+and **Particle depth (%)** at zero. For relief-only, enable **Surface relief**
+with a configured oval and positive EV, and set **Number of stars** or
+**Amount (%)** to zero. Compare both against the combined base particles and
+relief on the same crop. At a fixed seed, Count and positive depth amount,
+compare Near, Far and Both, then inspect the intended delivery scale. Watch
+focal insect detail, bright flecks, flattened folds, oval transitions, weak
+occlusion and disappearing dust. Explicit hard locks protect detail in both
+stages. A neutral or adverse result can remain OFF.
+
+The three OFF comparisons are mutually exclusive, read-only views of the
+selected saved revision. Do not substitute unapplied fields for their operands.
+Apply only to a matching complete working base with its normal manifest/draft
+checks and candidate permission. Saved A and pending B remain distinct through
+prepare/matte/repair/restore. Compatible rebind also requires the same alpha;
+otherwise reload and re-enter the intended draft. Disable preserves saved
+settings and ovals, and does not erase unrelated pending work.
+
+Deliver editable output for a reconstructable final handoff. Preserve the exact
+bound alpha PNG, categorical protection, settings and pre-relief foreground,
+and retain both folders for a framed editable pair. Reduced margin/series
+previews have documented approximations; inspect native RGB16 for exact support
+and lock bypass. Computational checks and illustrative concepts do not supply
+human photographic acceptance. [Stars validation](validation.md#continuous-stars)
+
 ## Explicit Cloud
 
 Use Cloud for an explicitly requested colour bank across the composed Result.

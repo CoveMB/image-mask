@@ -428,7 +428,11 @@ def main() -> int:
             request = json.loads(raw_request)
             if not isinstance(request, dict):
                 raise ProjectError("Operation request must be a JSON object")
-            if "cloud" in request:
+            if "stars" in request:
+                from .stars_store import parse_stars_json
+
+                request = parse_stars_json(raw_request)
+            elif "cloud" in request:
                 from .cloud_store import parse_cloud_json
 
                 request = parse_cloud_json(raw_request)
@@ -454,6 +458,7 @@ def main() -> int:
                     else None
                 ),
                 request_file=arguments.request,
+                classified_stars_bytes=raw_request if "stars" in request else None,
                 storage_config=config,
             )
         else:

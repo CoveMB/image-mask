@@ -101,10 +101,10 @@ A publication collision means another tool/editor created a project asset while 
   a fresh current reviewed request.
 - **Final acceptance rejected:** require current complete matte and unchanged drafts,
   master/development and saved review assets. Prepared-only state never qualifies.
-- **Export collision:** keep prior delivery; an intact matching requested delivery
-  reuses before rendering or staging. Different bytes, malformed metadata or an
-  incomplete directory fail without overwrite. A newer candidate has a
-  different revision; explicit unaccepted output must use `--revision ... --draft`.
+- **Export collision:** keep the prior delivery. An intact matching delivery
+  reuses its saved output without final composition or staging. Different bytes,
+  malformed metadata or an incomplete directory fail without overwrite. Export an
+  unaccepted revision explicitly with `--revision ... --draft`.
 - **Missing black, transparent or editing layers:** default export contains the
   Result TIFF/PNG pair and compact text files. Select the independent variant
   controls or repeat `--variant black`, `--variant transparent`, `--variant editable`.
@@ -376,6 +376,86 @@ accepted dependencies, failed stages or recovery material automatically.
   Acceptance stays separate. For missing or damaged saved assets, restore an
   intact backup. Keep both the presentation and its native editable companion.
 
+## Stars recovery
+
+- **Count or Amount is zero, but the Result still changes.** These controls
+  disable particles only. Check Surface relief or use **Compare Stars OFF** to
+  bypass both stages. **Compare Relief OFF** retains particles; **Compare Depth
+  OFF** retains base stars and relief. Comparisons use saved settings, so a new
+  unapplied form value does not change them.
+- **Few particles are visible, or depth looks weak.** Count selects catalog
+  entries before clipping, protection and occlusion. Far accents disappear
+  behind opaque alpha; only a few near/far points are selected. Examine native
+  crops and delivery scale, and try a different seed if appropriate. Tiny dust
+  can disappear in an RGB8 thumbnail. Do not infer missing native detail from
+  that thumbnail or remove a hard lock merely to expose an accent.
+- **Surface relief cannot be enabled.** At least one Lift or Shade oval must be
+  configured with a positive corresponding EV. A cleared oval is unconfigured,
+  not an image-wide adjustment. Check centre/radii/rotation/softness bounds and
+  the independent EV controls. Relief cannot correct the matte or reveal detail
+  absent from the source.
+- **Apply Stars is unavailable.** Load the matching complete working view and
+  check the validation message or use the draft recovery below. For an unaccepted
+  working revision, check **Explicitly compare Stars on an unaccepted candidate**.
+  A prepared authoring snapshot can retain older raster roles. Choose a complete
+  working revision for Stars edits.
+- **Turn Stars OFF or a comparison is unavailable.** **Turn Stars OFF** requires
+  a matching complete working view with saved Stars ON. The candidate checkbox
+  gates Apply only. The three OFF comparisons use the currently viewed renderable
+  revision with saved Stars ON and require any edge preview to be closed.
+  Qualifying historical revisions support those comparisons too.
+- **Stale Unapplied changes.** Use **Rebind pending Stars** on the matching working
+  view when source, dimensions, alpha and hard protection still match and the
+  saved Stars record agrees with the form's prior binding. If concurrent edits
+  to the project drafts prevented automatic rebind, explicit rebind also accepts
+  the record from the form's own verified publication. Source, dimensions, alpha
+  and protection must still match. After incompatible changes, use **Reload saved
+  Stars** and re-enter the intended edits. **Turn Stars OFF** preserves a different
+  pending form. Late receipts retain newer edits.
+- **Stars publication was interrupted or durability is unconfirmed.** Keep your
+  pending form and reload project status. Inspect the visible revision named in
+  the error, or explicitly restore it before retrying. Follow the existing
+  [restore recovery procedure](#repair-and-restore-recovery).
+- **Work or memory admission failed.** Stars has explicit bounds for additional
+  memory, projected scratch and combined work. Native and transformed rendering,
+  historical verification and multi-row review products are admitted before
+  their additional allocations/publication. A fresh framed editable export
+  can exceed the combined work limit even when each render fits individually.
+  An intact, validated native companion needs no new rendering on retry.
+  Deliberately reduce the count, authored region, layout or review scope where
+  appropriate. The application does not silently lower quality, and a disk-space
+  success is not a memory guarantee. Preserve existing valid revisions and deliveries while retrying.
+- **A valid export blocks processing-cache inspection or clearing.** For an
+  active analytic foreground, v11 validation must reconstruct the authoritative
+  selected pixels. Its additional-memory allowance can reject a large selection
+  even when the original export fit, because export already had those arrays.
+  Keep the cache and delivery intact. A different numerical runtime can also
+  block exact validation; use the recorded matching runtime. Do not rewrite
+  bindings or remove operands to bypass either check.
+- **A request is rejected as too large or malformed.** Stars limits the complete
+  raw request to 65,536 bytes, rejects duplicate/nonfinite values and requires
+  both explicit nullable oval keys in JSON. The TOML omission rule applies only
+  to recipes. HTTP's separate 2 MB ceiling remains; unrelated generic CLI
+  requests retain their previous policy.
+- **An older application cannot open the revision.** Stars, including OFF,
+  requires revision schema 4 support. A Stars delivery uses version 11 in both
+  version fields. Use the updated reader; do not strip a record, rewrite hashes
+  or replace authoritative operands to make an old binary accept it.
+- **Saved Stars or editable delivery validation fails.** Keep the project and
+  affected output for diagnosis. Settings, alpha, hard protection, selected
+  foreground and the compositing chain have independent saved bindings.
+  Recover the exact intact files from backup, including the original bound alpha
+  PNG bytes. For a valid framed primary with a missing or damaged child, restore
+  its exact native companion from backup. An identical export retry can reuse an
+  intact pair. It refuses to replace an invalid canonical destination or recreate
+  a missing child while its primary remains. Alternatively, export from a known
+  usable revision to a fresh deterministic destination and keep the affected output.
+  A change to presentation geometry alone still uses the same native companion.
+  [Framed export recovery](#framed-export-recovery) ·
+  [Requested delivery identity](file-contract.md#requested-result-deliveries)
+
+[Stars controls](workflow.md#stars) · [Saved contracts and replay](file-contract.md#saved-stars)
+
 ## Cloud recovery
 
 - **The Cloud is hard to see against black.** Use a nonblack swatch such as
@@ -396,7 +476,8 @@ accepted dependencies, failed stages or recovery material automatically.
   still have a pending gallery derivative, which has its own retry controls.
   The accepted revision remains separate.
 - **A revision or editable delivery cannot be opened.** Open Cloud revisions
-  with a version that supports revision schema 3, including when Cloud is OFF.
+  with a version that supports revision schema 3, including when Cloud is OFF
+  (schema 4 when Stars is also present).
   Recover missing or damaged saved operands from an intact backup. For an
   editable framed pair, restore the matching native companion before retrying
   the export. [Cloud file bindings](file-contract.md#saved-cloud)

@@ -95,6 +95,7 @@ def test_appearance_recipe_strict_roundtrip(sections):
         {"project": "private"},
         {"sections": {}},
         {"sections": {"source": {}}},
+        {"sections": {"stars": {"action": "disable"}}},
         {"sections": {"shadow_fade": {"amount": True, "preserve_highlights": 0}}},
         {"sections": {"shadow_fade": {"amount": 1.01, "preserve_highlights": 0}}},
         {"sections": {"shadow_fade": {"amount": 0, "preserve_highlights": 0, "enabled": True}}},
@@ -593,6 +594,7 @@ def test_recipe_creation_rejects_missing_sections_stale_hash_and_bad_selection(t
     for sections, shape in [
         (["local_exposure"], None),
         (["background", "background"], None),
+        (["stars"], None),
         (["background"], "oval"),
         ([], None),
     ]:

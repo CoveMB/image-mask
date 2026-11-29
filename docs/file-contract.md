@@ -1,8 +1,10 @@
 # Photo project contract
 
-Project state and recipes use schema **2**. Saved revision manifests use
-schema **3** when they contain a [Cloud record](#saved-cloud), including OFF,
-and schema **2** otherwise. Schema-1 projects are rejected without writes,
+Project state, operation requests and recipes use schema **2**. Saved revision
+manifests use schema **4** when they contain a [Stars record](#saved-stars),
+including OFF; otherwise schema **3** when they contain a
+[Cloud record](#saved-cloud), including OFF, and schema **2** otherwise.
+Schema-1 projects are rejected without writes,
 including lock-file creation. Keep them for their original application version
 or start a separate new project. The independent portable series preset remains
 schema 1 and carries settings only.
@@ -991,7 +993,9 @@ stale or protection gives q=0. Decode F and fade target B, blend
 `(1-q)*F+q*B` in linear sRGB, encode, then compose encoded-sRGB alpha ONCE.
 Exact q=0/q=1 preserves F/B. Result uses B0 by default and B1 for Lit backdrop.
 Composite Result over the displayed backdrop in either mode, including any
-Background pattern. Apply saved Cloud, then Mist, when enabled. Alpha stays
+Background pattern. With Stars relief, calculate q from the original selected F
+and apply that frozen amount to the temporary relieved foreground. Apply saved
+Cloud, then Mist, then Stars particles, when enabled. Alpha stays
 saved. Black/Gray/White and transparent use B0 as the fade
 target and retain their diagnostic backdrops. Transparent
 straight RGB retains that tint; RGBA8 is reduced precision. Match-series RGBA8
@@ -1018,12 +1022,15 @@ To reconstruct without the project/models: validate the delivered records and
 select the active rendering mode. With spatial fade enabled, calculate q from
 foreground/W/protection/settings and optional reduction, blend toward the saved
 target B0 or B1 and compose alpha once over the displayed backdrop. Apply
-Cloud and Mist in that order when enabled.
+Cloud and Mist in that order when enabled, followed by any Stars particles.
+For Stars relief, first freeze q from the selected pre-relief F, then perform
+the [Result-only relief stage](#saved-stars) before this composition.
 With spatial fade OFF, q is zero; if inward shading is enabled, use delivered
 `shadow_weight16.png` and its opacity to calculate `H=1-opacity*W16/65535` and
 `round(F*A*H+B*(1-A))`. Otherwise H is 1. The native manifest/README formula
 describes the active mode even when inactive spatial operands are retained.
-Replay from selected foreground starts at shading or spatial fade and composition. For series, use
+Replay from selected foreground starts with any Stars relief, followed by
+shading or spatial fade and composition. For series, use
 compact layout/sampling/background metadata and the applicable premultiplied
 procedure above; include native H in P before sampling when inward shading is active.
 Native recipe and README are editable-handoff material, distinct from compact notes.
@@ -1570,8 +1577,9 @@ Keep saved base **B0** and light **L16** separate. Missing B0 means zero.
 When enabled, B1=encode_srgb(clamp(decode_srgb(B0)+decode_srgb(L16),0,1)).
 Zero-light pixels and absent or OFF light use B0 exactly. Native Result is
 `round(P+B1*(1-A))` once in encoded sRGB with no displayed Background pattern,
-before Cloud and Mist. P uses the existing
-foreground effects and `A` is saved alpha. **Base backdrop** fades toward B0.
+before Cloud, Mist and Stars particles. P uses the existing foreground effects
+and optional Result-only Stars relief, with fade amount frozen from pre-relief
+RGB; `A` is saved alpha. **Base backdrop** fades toward B0.
 **Lit backdrop** uses B1 to derive P and reaches that same B1 at full effective
 fade for any alpha. At zero effective fade, P is unchanged. Protected
 partial-alpha composites can still show the illuminated backdrop through A.
@@ -1666,8 +1674,9 @@ the selected tone to linear sRGB, interpolate using `strength * abs(weight)`
 and store B2 as RGB16 with ties-to-even rounding. Reversal flips the weight
 sign. Zero weight or OFF uses B1 exactly. In the established encoded-sRGB
 Result, keep the original subject contribution P (including its B0 or B1 fade)
-and composite `rint(P + B2 * (1 - alpha))`, then apply Cloud and Mist in that
-order when enabled. Alpha is
+and composite `rint(P + B2 * (1 - alpha))`, then apply Cloud, Mist and Stars
+particles in that order when enabled. P includes any Result-only Stars relief
+using the original frozen fade amount. Alpha is
 normalized. Opaque pixels, source data and all diagnostics exclude the pattern.
 The RGB8 Result uses coordinate-stable backdrop dithering when active, limited
 to fully exposed backdrop samples. Native crops retain the same sample phase.
@@ -1680,6 +1689,280 @@ including beyond the transformed native rectangle. Both editable presentation
 paths bind the native companion's exact field and settings. Revision restore
 reopens the saved pattern; a missing or corrupted operand requires intact
 saved bytes for recovery.
+
+## Saved Stars
+
+Stars has two optional stages in one photo-specific record: temporary surface
+relief before Result composition, and continuous particles after Cloud and
+Mist/Vapor. The algorithm is `linear-srgb-continuous-stars-depth-relief-v1`.
+No earlier experimental Stars schema is a supported saved format. Existing
+schema-2/3 projects remain readable without migration; an older reader that
+does not support revision schema 4 rejects Stars revisions, including OFF.
+
+### Settings, requests and recipe representation
+
+Canonical JSON has exactly these settings, including explicit null oval keys:
+
+```json
+{
+  "enabled": false,
+  "star_count": 192,
+  "amount": 0.35,
+  "seed": 1,
+  "depth": {"amount": 0.0, "placement": "both"},
+  "relief": {
+    "enabled": false,
+    "lift_ev": 0.2,
+    "shade_ev": 0.2,
+    "lift_oval": null,
+    "shade_oval": null
+  }
+}
+```
+
+Flags are exact booleans; Count is an exact integer from 0 to 8192 and seed an
+exact unsigned 32-bit integer. Amount and Depth amount are finite numbers in
+[0,1]; depth placement is `near`, `far` or `both`. Lift and Shade magnitudes are
+independently in [0,0.5] EV. An oval has exactly `type="oval"`, `center_xy`,
+`radii_xy`, `rotation_degrees` and `softness`. It uses Background light's native
+integer-centre convention: centre in [0,W]×[0,H], each radius from 0.5 to twice
+the longer native axis, rotation in [0,360), and softness in [0.05,1]. Null is
+an unconfigured region. Enabled relief requires a nonnull oval with a positive
+corresponding strength. Unknown or missing fields, boolean numbers, nonfinite
+numbers and unsupported schemas are errors, including in inactive settings.
+
+The CLI and retained Stars effects operation is an exclusive object with exactly
+`schema_version` (2), `kind` (`"effects"`), `developed_id`, `base_revision`,
+`inputs_digest`, `scope_xyxy`, `candidate_comparison` and `stars`. The raw viewer
+action uses `action: "effects"` in place of `kind` and `schema_version` and adds
+`authoring_digest` and `revision_manifest_sha256`. The viewer maps its action to
+the schema-2 operation and supplies those two digests separately as expected
+identities. The CLI operation carries `inputs_digest`, and the writer checks
+the actual saved base manifest and current snapshot. Viewer digest expectations
+are also checked by the writer.
+
+Both forms require `[0,0,W,H]` scope. The `stars` field is either
+`{"action":"apply","settings":...}` with the complete settings above, or
+`{"action":"disable"}`. Apply requires a complete working base and either
+acceptance of that base or `candidate_comparison: true`. Disable preserves the
+saved settings and ovals while switching the master OFF. Absent or already-OFF
+Stars can reuse the current revision.
+
+Once a raw CLI operation or viewer action is classified as Stars, its **whole
+body** is limited to 65,536 bytes and strictly reparsed. Duplicate keys,
+nonfinite constants and overflowing numeric literals fail. A Stars-specific
+reopen reads at most 65,537 bytes. The initial generic local CLI read and
+classification remain unbounded, preserving valid unrelated requests above 2 MB.
+HTTP retains its 2,000,000-byte physical body ceiling and then applies the
+smaller Stars limit.
+Historical request classification verifies the same bytes' recorded digest;
+unknown large generic history is scanned with bounded memory rather than
+reopened as an unbounded Stars payload. A late or escaped Stars key does not
+evade classification.
+
+TOML cannot encode null. Recipe serialization omits **only** absent
+`lift_oval`/`shade_oval` keys in `[stars.relief]`; recipe decoding restores those
+two explicit nulls before strict validation. Other fields remain required.
+This exception does not apply to requests or canonical JSON. An absent whole
+Stars section means no recipe effect. Stars is excluded from portable
+Appearance recipe import and export.
+
+### Immutable record and inheritance
+
+The only local Stars member is canonical `stars/settings.json`. The manifest's
+closed `stars` record contains exactly `schema_version` (1), `algorithm`,
+`developed_id`, `width`, `height`, `settings`, `settings_sha256`,
+`alpha_sha256` and `protection_sha256`. Settings bytes/hash, normalized settings,
+source registration and actual categorical hard-protection asset must agree.
+Completed effects/matte/repair revisions also bind the current
+`base_alpha16.png` bytes, even when Stars is OFF. A completed effective recipe
+must agree with the saved Stars record. Local members, manifest roles and their
+canonical names are validated before a cached revision result can be reused.
+
+Prepare is an authoring snapshot: its Stars alpha binding is explicitly null,
+even if old alpha raster roles remain in the inherited assets. Saved settings A
+remain authoritative while raw recipe bytes may contain pending settings B.
+Every prepare hop checks its bound parent manifest, source/dimensions, Stars
+presence or absence, algorithm and canonical saved settings. This parent
+binding also applies when both prepares have no Stars; modifying a bound
+ancestor invalidates the descendant rather than leaving a valid legacy project.
+Changed hard-lock geometry
+is checked against the current guide geometry through the canonical tiled
+rasterizer; unchanged geometry can use the validated parent's pixel witness,
+including an equivalent PNG encoding. The ancestry walk rejects cycles and
+substitution in an intermediate prepare. These are independent parent/operand
+witnesses; they cannot authenticate a wholly rewritten project history.
+
+Only a completed donor can supply a Stars-bearing effects edge, including
+Disable or an unrelated inherited effect. Matte/repair completes a prepare by
+retaining saved settings and binding validated new alpha/protection; it does not
+silently apply the pending Stars draft. Restore preserves the normal recovery
+and acceptance rules. Source or dimension changes cannot transfer Stars.
+Pending viewer bindings also include alpha, so incompatible draft rebinds fail.
+Stars-bearing effects use execution identity `validated-effects-v13-stars`,
+which takes precedence over earlier effect identities and includes SciPy for
+the analytic Gaussian integral even without Local texture.
+
+### Native composition and exact bypasses
+
+The selected foreground F remains pre-relief. Stars never overwrites Local
+exposure, foreground assets or captured RGB locks. For native pixel indices
+(x,y), each oval's smooth weight is `z*z*(3-2*z)`, where
+`z=clip((1-r)/softness,0,1)` and r is its rotated elliptical radius using the
+integer-centre convention. Let `t=lift_ev*L-shade_ev*S`. Equal opposite fields
+cancel before conversion. For active, unlocked, positive-alpha pixels, decode
+F to linear sRGB and let `m=max(F_linear)`. Apply one common RGB gain:
+
+- For t<0: `gain=2**t`.
+- For t>0: `gain=1+(2**t-1)*(1-m)`.
+
+Encode and quantize changed native relieved RGB once. Alpha is applied once by
+the existing composition. Zero net relief, alpha zero, master/relief OFF and
+categorical locks preserve the incoming RGB16 exactly. When the computed gain
+is exactly one, the runtime also preserves the incoming bytes without
+re-encoding, including a lift on pure white.
+Calculate luminance-dependent spatial-fade amount from **pre-relief** F and
+reuse it with the relieved colour. Inward shading retains its original weight.
+Compose backdrop/pattern, then Cloud, then Mist/Vapor, then particles. Source,
+Alpha, Black, Gray, White and straight transparent variants bypass both Stars
+stages. Relief-only still requires an independently owned Result panel.
+
+For each catalog index `i` and channel `c=0..3`, compute the uint32 hash
+`h_c=coordinate_hash32(i,c,seed XOR salt)` and set `u_c=(h_c+0.5)/2**32`.
+The centre is `(W*u_0,H*u_1)` in pixel-edge coordinates. Native pixel `(x,y)`
+occupies `[x,x+1]×[y,y+1]` and has centre `(x+0.5,y+0.5)` in those coordinates.
+The salts and catalog constants are fixed by the algorithm.
+
+| Catalog | Salt | Indices | Reference sigma | Intrinsic intensity |
+| --- | --- | --- | --- | --- |
+| Base ordinary | `0x53544152` | 0–191 | `0.40+0.50*u_2` | `0.40+0.60*u_3` |
+| Base fine dust | `0x53544152` | 192–8191 | `0.15+0.20*u_2` | `0.08+0.17*u_3` |
+| Near | `0x4E454152` | 0–3 | `2.0+3.0*u_2` | `0.04+0.06*u_3` |
+| Far | `0x46415221` | 0–11 | `0.75+1.25*u_2` | `0.08+0.12*u_3` |
+
+Multiply every reference sigma by `min(W,H)/1024`. Count selects the base
+prefix `[0,Count)` before support clipping, occlusion and protection. It neither
+normalizes the field nor reseeds it at crop edges. Nonzero Depth selects the
+configured accent classes with their own indices and leaves base points in
+place. Next pattern wraps the unsigned seed and leaves the ovals unchanged.
+See the [uint32 coordinate hash](../src/blackmask/pixel_math.py).
+
+For offset `d` and sigma `s`, the compact profile is
+`g(d,s)=max(exp(-d*d/(2*s*s))-exp(-4.5),0)/(1-exp(-4.5))` on `|d|<3*s`,
+with zero outside that interval. The core is `g(dx,s)*g(dy,s)`. Only base
+indices 0, 64 and 128 use a four-ray profile, a sum of separable components
+with weights 0.8 at sigmas `(s,s)`, 0.1 at `(3*s,0.16*s)` and 0.1 at
+`(0.16*s,3*s)`.
+
+For each separable component, clip the actual footprint to native bounds and
+that component's finite support. For a clipped axis interval `[a,b]` measured
+from the point centre, let `G(x)=s*sqrt(pi/2)*erf(x/(sqrt(2)*s))` and
+`tail=exp(-4.5)`. The axis mass is `(G(b)-G(a)-tail*(b-a))/(1-tail)` for
+`b>a`, and zero for a disjoint interval. Multiply axis masses, sum weighted
+components, and divide by the **full** footprint area, including any part
+outside native bounds. For far accents, integrate within each intersected
+native cell, multiply by that cell's visibility `(1-alpha16/65535)`, and sum
+before dividing by the full area. This preserves the correlation between
+profile and alpha. Base and near profiles are independent of alpha.
+
+Let `profile_mean_i` denote that footprint average, with visibility included
+for far accents. Each point's emission is
+`e_i=Amount*intrinsic_i*profile_mean_i*depth_factor`, where `depth_factor` is
+one for base points and `depth.amount` for a selected accent class. Combine
+these averages in ascending base, near, far order with `e=1-product(1-e_i)`.
+Decode incoming RGB16 to linear sRGB, screen neutrally with `out=in+(1-in)*e`,
+and encode and quantize to RGB16 once with ties-to-even rounding.
+
+These equations describe the analytical field. For very short positive
+clipped axis intervals of length at most `s/256`, the runtime evaluates the
+same Gaussian using a midpoint Taylor integral through fourth order to avoid
+precision loss from subtracting nearby erf values. It clamps axis mass to
+`[0,clipped_length]`. Use the delivered replay and matching numerical runtime
+for exact bytes. [Particle implementation](../src/blackmask/stars.py)
+
+Master OFF bypasses both stages. Count zero or particle Amount zero bypasses
+particles only; Depth amount zero removes only depth accents. Zero support,
+disabled classes and hard locks bypass conversion exactly. Stars does not
+change backdrop-only RGB8 dither eligibility. The `none`/`all`/`relief`/`depth`
+comparison modes are transient read-only rendering overrides; pending fields
+never supply their operands or rewrite saved settings.
+
+### Projection, admission and editable delivery
+
+Native crops retain full native support and coordinates. Active Stars composition
+requires the subject alpha to be the same scalar16 array view as the selected
+Stars crop, including origin, shape and strides. Final Add margins
+copies the fully decorated native rectangle exactly; exterior atmosphere gains
+neither Stars relief nor new particles. A reduced margin preview uses unchanged
+and relieved pre-particle native composites with the same frozen fade and one
+Cloud/Mist pass each. It chooses a relieved point sample only when that full
+display footprint is lock-free. A padding-centred sample receives no relief,
+but a partly native footprint can still receive area-integrated particles.
+
+Match series preserves its output-coordinate backdrop and existing alpha/layout
+sampler. Identity/integer translation uses native arithmetic when the incoming
+base agrees. Resizing uses actual native steps, including steps below one at
+magnification. Relief groups three filtered premultiplied channels, clips each
+to `[0,65535*sampled_alpha]`, recovers straight RGB only at active pixels,
+applies the projected gain without an intermediate RGB16 rounding step, then
+re-premultiplies and uses the original resampled fade amount. Inward shading
+already in those channels is not repeated. Projected oval weights average
+native piecewise-constant weights over the full footprint. This is an explicit
+approximation to native relief followed by resizing. Every projected change is
+blocked by a categorical lock anywhere in its optical or contributing subject
+filter support; negative filter weights cannot cancel a lock. Exact aligned
+native placement uses the native lock without filter expansion.
+
+Additional Stars memory is limited to 512 MiB, catalog to less than 1 MiB,
+projection axes/prefix scratch to 16 MiB, working colour/emission tiles to
+512×512, and combined profile, far-alpha, relief-cell and lock work to
+100 million visits. Newly decoded operands, codec scratch, owned Result/relief
+copies and projected iterator buffers are charged before allocation. Retained
+baseline memory is reported separately. Three grouped channel iterators retain
+three first-pass arrays, so the additional two and all live strips/transfer
+scratch count toward the Stars allowance. History verification and repeated
+native review crops also have aggregate work admission. Oversized work fails;
+the application does not silently reduce Count or quality. Disk-space checks
+are separate from memory admission. Both the viewer and the effects operation
+admit native Apply geometry and work using saved source metadata before full
+project, layer or developed-image reads. Full validation and writer-lock
+rechecks still follow. A Match series export can first need validated native
+alpha, layout and sampling to estimate Stars work. This estimate precedes
+Stars rendering, composed-output allocation and publication of either delivery.
+A framed editable request sums the visits for its missing renders. A fresh Add
+margins pair decorates the native rectangle twice. A fresh Match series pair
+charges the native companion and the projected primary at their respective
+geometries. An intact validated companion contributes zero new visits, and a
+fully validated pair requires no new rendering. The memory limit applies to
+each render phase separately.
+
+Stars-bearing deliveries, including OFF, use `requested-result-v11` in both
+version fields. Native editable carries `stars_settings.json`, categorical
+`stars_hard_protection.png`, the exact authoritative alpha asset bytes in
+`alpha16.png`, and the selected **pre-relief** foreground in
+`foreground_rgb16.tif`. The decoded foreground pixel digest is bound to
+upstream selection as `pre_relief_pixel_sha256`. The full closed `stars`
+record, `effects.stars` identity and ordered `stars_compositing_chain` come
+from the validated revision. Re-encoding alpha is not interchangeable with
+copying its bound PNG bytes. Replay notes describe both stages and include
+executable native reconstruction from the delivered upstream operands.
+Normal reuse and processing-cache validation derive expected Stars metadata and
+versions from the selected revision. A framed editable companion is resolved
+and validated at its independently derived canonical destination; a primary's
+own child claim is not its witness. Exact reconstruction is scoped to the
+recorded runtime, including SciPy; a different numerical runtime can
+conservatively block v11 cache validation.
+
+For a plain or cleanup-selected foreground, cache validation derives the
+expected pixel digest from the authoritative saved TIFF. If an analytic
+foreground effect is active, it reconstructs that selection with the canonical
+appearance renderer under a separate conservative 512 MiB incremental-memory
+check. A large analytic selection can block cache inspection/clearing even
+when ordinary export fits because export already owns the upstream foreground
+arrays. The validator
+does not replace that selection with an approximation or trust the delivery's
+own pixel claim. These contracts preserve existing legacy delivery meanings.
+[Requested deliveries](#requested-result-deliveries) · [Stars workflow](workflow.md#stars)
 
 ## Saved Cloud
 
@@ -1765,7 +2048,7 @@ the saved fields. Protection changes rebuild clearance, and amount, tint or
 light-variation changes alone reuse the maps. Restore reopens saved settings
 and native operands without changing acceptance.
 
-Cloud-bearing effects use `validated-effects-v12-cloud`. Apply keys on the
+Without Stars, Cloud-bearing effects use `validated-effects-v12-cloud`. Apply keys on the
 normalized replacement, upstream appearance, current hard protection and
 rendering inputs. Disable keys on inherited settings with the switch removed
 and its retained area and map identities. Other effects bind inherited Cloud.
@@ -1787,7 +2070,7 @@ the incoming samples exactly. Apply any enabled Mist or Vapor afterwards.
 Black, Gray, White and transparent diagnostics bypass Cloud. **Compare Cloud
 OFF** bypasses only Cloud on the viewed Result.
 
-**Delivery and framing.** Cloud-bearing deliveries use `requested-result-v10`
+**Delivery and framing.** Without Stars, Cloud-bearing deliveries use `requested-result-v10`
 even when OFF or combined with other effects. Native editable exports and
 the native companion for either framing mode include `cloud_density16.png`,
 `cloud_light16.png`, `cloud_clear16.png`, `cloud_settings.json`,
@@ -1913,7 +2196,7 @@ A protection change regenerates clear16 from saved Clear mist support and the
 destination protection raster. Alpha and RGB changes alone reuse both maps.
 Restore validates the same bindings and retains acceptance.
 
-Mist-bearing effects use `validated-effects-v9-mist`,
+Without Stars or Cloud, Mist-bearing effects use `validated-effects-v9-mist`,
 `validated-effects-v10-vapor` or `validated-effects-v11-vapor` according to the
 resulting algorithm. An Apply keys on the
 normalized replacement, current protection and the other rendering inputs.
@@ -1976,7 +2259,7 @@ thresholds and footprint taper above. Multiply the unquantized field by
 `S((distance_from_focus/s - .12)/.157)` before quantizing to uint16 once.
 The saved Clear mist and hard-lock maps and the blend retain their meanings.
 
-**Replay.** Without Cloud, Mist-bearing deliveries use `requested-result-v6`
+**Replay.** Without Stars or Cloud, Mist-bearing deliveries use `requested-result-v6`
 for the top-level and encoding versions unless they also save Lit backdrop,
 which uses v7.
 Original Vapor records use `requested-result-v8`. Vapor pattern 2 uses
@@ -1988,7 +2271,7 @@ OFF. Rebuild the pre-Mist Result from the native editable operands, including
 any enabled Cloud, then apply the saved maps and tint. Use the Result TIFF to
 check reconstruction.
 The native replay can run from the delivery alone without generating density.
-Absent Cloud leaves these delivery version rules in effect.
+Absent Stars and Cloud leaves these delivery version rules in effect.
 
 The framed record freezes the Mist algorithm, normalized settings and all four
 operand hashes. Editable framed replay requires its bound native companion.
@@ -2017,9 +2300,10 @@ Default export is exactly five regular files: `result_rgb16.tif`,
 keeps the full original pixel dimensions, without upscaling or print sizing.
 The Result backdrop follows the saved base, optional Background light and
 optional Background pattern. With those absent, the backdrop is black before
-Cloud and Mist are applied.
+Cloud, Mist and Stars particles are applied. Any Stars relief affects only the
+temporary subject before composition, using the original spatial-fade amount.
 [B0/B1 reconstruction](#saved-background-light), [Cloud reconstruction](#saved-cloud),
-[Mist reconstruction](#saved-mist)
+[Mist reconstruction](#saved-mist), [Stars reconstruction](#saved-stars)
 The TIFF is uncompressed processed sRGB uint16. The same-size PNG is RGB8; all
 delivered RGB/RGBA rasters embed the canonical sRGB ICC. Scalar16 editing masks
 remain exact and carry no ICC/gamma. A larger file container adds no captured detail.
@@ -2037,7 +2321,7 @@ The existing `--framed-transparent` spelling selects the same transparency varia
 for explicit margins/series. Canonical variant ordering gives equivalent selections
 one identity.
 
-Native editable includes selected pre-shading `foreground_rgb16.tif`, `alpha16.png`,
+Native editable includes selected pre-relief/pre-shading `foreground_rgb16.tif`, `alpha16.png`,
 `source_rgb16.tif`, saved corrected RGB and W16/settings where present, independent
 unlit background B0/settings, optional light L16/settings, and saved exposure/fade
 source, unexposed/uncurved/untextured/unfaded, support, protection, alpha, area and settings operands
@@ -2049,17 +2333,22 @@ and optional L16 reproduce native Result without the project, original, models o
 cache using the saved float64 ties-to-even renderer and
 [B0/B1 light composition](#saved-background-light). A missing base backdrop means
 zero B0. Absent or disabled light uses B1=B0. Include any enabled Background
-pattern on the displayed backdrop, then apply Cloud and Mist after subject
-composition. Preserve the selected foreground F separately from Result.
+pattern on the displayed backdrop. With Stars, freeze spatial-fade amount from
+F and apply the [relief stage](#saved-stars) to a temporary subject before
+composition. Then apply Cloud, Mist and Stars particles in that order.
+Preserve the selected foreground F separately from Result.
 Recovery uses the saved opacity only when the delivered shading record is enabled;
 disabled or absent shading means effective opacity zero, regardless of retained
 nonzero W/opacity. A missing W means zero. Keep retained editing settings unchanged.
 
-Schema-2 manifests identify `export_version=requested-result-v5`,
+Delivery manifests remain schema 2. Without Stars or Cloud, they identify
+`export_version=requested-result-v5`,
 `requested-result-v6` for Mist, `requested-result-v7` for a saved Lit backdrop
 target, `requested-result-v8` for the original Vapor pattern, or
-`requested-result-v9` for Vapor pattern 2. Cloud-bearing revisions use
-`requested-result-v10` in both version fields. They also identify the selected revision,
+`requested-result-v9` for Vapor pattern 2. Without Stars, Cloud-bearing revisions
+use `requested-result-v10` in both version fields. Any Stars record, including
+OFF, takes precedence and uses `requested-result-v11` in both fields.
+They also identify the selected revision,
 raw source/revision-manifest hashes, effective recipe hash, explicit draft status,
 mode/settings/geometry/algorithm, requested variants, native asset/effect identities,
 actual Python/NumPy/Pillow/tifffile encoding versions and profile digest. The
@@ -2077,34 +2366,47 @@ validation and framed companion bindings check the fade settings and its rasters
 the base backdrop pixels and settings, and the saved light pixels and settings
 against the selected revision when those operands exist. Versions 8 and 9 retain
 the inventory and bindings for the selected operands and identify their Vapor
-fields. With Cloud absent and Mist or no atmosphere, Base backdrop keeps the
+fields. With Stars and Cloud absent and Mist or no atmosphere, Base backdrop keeps the
 v5 or v6 identity and notes. Version 10 binds the saved Cloud record and the
 [Cloud editable operands](#saved-cloud) when editable is requested.
+Version 11 binds the canonical Stars settings, authoritative alpha/protection,
+pre-relief foreground pixel digest and compositing-chain identity. Its execution
+record includes SciPy even without Local texture. Editable alpha uses the exact
+bound revision PNG bytes. Normal reuse and cache inspect/clear rebuild the
+expected record from the saved revision; delivery self-hashes do not establish
+the authority of those claims.
 Unversioned and v1–v4 files remain preserved at their existing paths; no legacy
 lookup, recreation, migration or rewrite is performed.
 
 For presentation+editable, the native child is a native requested delivery with
 `requested_variants=["editable"]`, independent of presentation geometry and its
-black/transparent choices. Before any producer, selection, allocation or staging,
-build its pure request and deterministic directory, then include only
+black/transparent choices. Before either delivery is produced or staged,
+build its pure request and deterministic directory from validated inputs and
+the required authoritative selection digests, then include only
 `editable_companion_request={identity_sha256,directory_name}` in the primary's pure
 request. Neither directory lookup depends on existing child bytes. The primary
 manifest additionally requires `editable_companion` with exactly `directory_name`,
 `manifest_sha256`, `files_sha256` (every child member except manifest, including
 README). These actual byte bindings and both `files` tables are strictly validated;
 they do not enter the primary lookup hash. Unexpected/missing binding fields fail.
+For a Stars-bearing pair, validation independently rebuilds the expected native
+child request and destination from the authoritative revision/draft/native
+selection, validates that actual child and compares the primary to its binding.
+An internally rehashed redirection to a different valid child is not accepted.
 Return JSON adds exactly `{directory,manifest_file,manifest_sha256}` beneath
 `editable_companion`. Keep both folders and their names for portable editing.
 
-A present primary with an entirely absent, corrupt, mismatched or symlinked child
-fails before either producer; it never recreates that child. An exact native-only
-partial may be reused before producing its missing primary. Both absent permits
-native-first publication after paired admission; both intact permits no-render
-full-pair reuse with exact binding/status/source rechecks and parent sync. A
-primary that is itself invalid is preserved. The pair publishes sequentially, not
-atomically: later failure can leave a usable native-only partial or visible output
-with unconfirmed durability. Preserve named outputs/failed stages and retry the
-identical request; do not overwrite or silently repair damaged pairs.
+A present primary with an absent, corrupt, mismatched or symlinked child fails
+before either delivery producer. For a primary whose own files are intact,
+restore its exact native companion. An intact native-only partial may be
+reused before producing its missing primary. When both are absent, publication
+starts with the native companion after paired admission. When both are intact,
+reuse skips final composition for both and rechecks bindings, status and source
+before returning after parent sync. An invalid primary is preserved. Publication
+is sequential, so a later failure can leave a usable native-only partial or a
+visible output with unconfirmed durability. An identical retry can validate and
+reuse intact files. See [framed export recovery](troubleshooting.md#framed-export-recovery)
+for a damaged delivery.
 
 The project lock covers capture, authorization, native operand validation, member
 validation and publication. Default selects retained acceptance even with newer
@@ -2114,12 +2416,15 @@ presets and unrelated pointers do not change a frozen effective delivery request
 Current acceptance/stale flags, expected source/raw revision and all saved operands
 are checked anyway; raw state/source/revision are rechecked before return/publication.
 
-An intact exact matching delivery validates before renderer/effect application,
-full composed-output allocation, pending-write admission, exports creation or staging.
-Validation still reads native saved operands and may replay scalar repair/layout
-calculations. Existing delivery rasters use streaming hashes and TIFF/PNG headers,
-not full decoded output arrays. Exact canonical metadata/member sets, file sizes,
-bit depth, channel layout, profiles and before/after file signatures must match.
+Delivery identity and validation can require saved native operands, scalar
+repair/layout calculations, upstream selected-foreground rendering for Stars or
+derivation of the editable Local texture operand. An intact exact matching
+delivery skips final native or presentation composition, composed-output
+allocation, pending-write admission, exports creation and staging. Existing
+delivery rasters are validated with streaming file hashes, TIFF/PNG headers
+and any required selected-foreground pixel checks. Exact canonical metadata and
+member sets, file sizes, bit depth, channel layout, profiles and before/after
+file signatures must match.
 Missing, changed, hidden extra, directory, FIFO or symlink members fail preserved;
 they are not replacement cache misses. This cooperative local trust boundary is not
 an authenticity guarantee against an attacker rewriting files and their hashes.
@@ -2350,9 +2655,12 @@ Pillow version/filter/float-box/rounding policy, encoding/profile and variants.
 Delivered members have exact hashes/dimensions/precision records; no personal paths,
 capture metadata or editable native rasters ship. Notes label resampling,
 enlargement, final-size backdrop regeneration and absent separate composition acceptance.
-Saved Cloud and Mist apply in that order after series composition. The optional
+Saved Cloud, Mist and Stars particles apply in that order after series
+composition. Optional Stars relief uses the grouped premultiplied subject
+before composition, with its documented projected approximation. The optional
 native editable companion holds the original-size operands.
-[Cloud projection](#saved-cloud), [Mist projection](#saved-mist)
+[Cloud projection](#saved-cloud), [Mist projection](#saved-mist),
+[Stars projection](#saved-stars)
 
 Shared compact export publication retains validation, exclusive no-overwrite
 publication, exact identical reuse, durability diagnostics and the repaired
@@ -2530,8 +2838,11 @@ Alpha weights context, not write strength. Changed RGB encodes/quantizes once wi
 float64 ties-to-even. Full-width strips retain the full kernel halo and write only
 core rows; previews crop the native result and use this same kernel.
 
-Order is cleanup → sharpening → exposure → Local tone curve → Local texture → Shadow fade → shading or spatial fade →
-alpha/background composition. New selected-RGB locks are protected from reapplication;
+Selected-foreground order is cleanup → sharpening → exposure → Local tone curve →
+Local texture → Shadow fade. Result continues with optional Stars relief →
+shading or spatial fade → alpha/background composition → Cloud → Mist/Vapor →
+Stars particles. Diagnostic and straight transparent variants bypass both Stars
+stages. New selected-RGB locks are protected from reapplication;
 their captured values become part of subsequent neighborhood context. Alpha changes
 make enabled sharpening stale, blocking acceptance/export until whole-adjustment
 rebuild or Reset. Prepare/matte/repair, restore, processing-cache context and gallery

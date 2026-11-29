@@ -1,0 +1,895 @@
+"""Deterministic, native-registered area-integrated particles for the composed Result."""
+
+import math
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import Any, Literal, NamedTuple
+
+import numpy as np
+from scipy.special import erf
+
+from .exposure import linear_to_rgb16, srgb_to_linear
+from .pixel_math import coordinate_hash32
+from .project import ProjectError
+
+STARS_ALGORITHM = "linear-srgb-continuous-stars-depth-relief-v1"
+STARS_TILE_SIZE = 512
+STARS_MAX_VISITS = 100_000_000
+_MAX_EXTRA = 512 * 2**20
+_MAX_AXES = 16 * 2**20
+# A pair of <=512-element slices, ufunc conversion buffers (including mixed
+# integer dtypes), bool comparisons, reductions and their small array headers.
+_FILTER_VALIDATION_SCRATCH = 32 * 1024
+_TAIL = math.exp(-4.5)
+
+type StarsSettings = dict[str, Any]
+type Bounds = tuple[int, int, int, int]
+type Size = tuple[int, int]
+type Pair = tuple[float, float]
+type SubjectFilterBounds = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+
+
+def _size(value: Size) -> Size:
+    # Float64 pixel edges must be able to distinguish adjacent native integer cells.
+    if (
+        not isinstance(value, (tuple, list))
+        or len(value) != 2
+        or any(type(n) is not int or not 1 <= n < 2**53 for n in value)
+    ):
+        raise ProjectError("Stars needs two positive, representable image dimensions")
+    return value[0], value[1]
+
+
+def _fields(value: Any, names: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or value.keys() != set(names.split()):
+        raise ProjectError(f"Stars requires exactly these fields: {names}")
+    return value
+
+
+def _bool(value: Any) -> bool:
+    if type(value) is not bool:
+        raise ProjectError("Stars enabled flags must be booleans")
+    return value
+
+
+def _number(value: Any, lower: float, upper: float) -> float:
+    if type(value) not in (int, float) or not lower <= value <= upper:
+        raise ProjectError(f"Stars number outside [{lower}, {upper}]")
+    return float(value)
+
+
+def _integer(value: Any, upper: int) -> int:
+    if type(value) is not int or not 0 <= value <= upper:
+        raise ProjectError(f"Stars needs an integer in [0, {upper}]")
+    return value
+
+
+def _oval(value: Any, size: Size) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    item = _fields(value, "type center_xy radii_xy rotation_degrees softness")
+    center, radii = item["center_xy"], item["radii_xy"]
+    if item["type"] != "oval" or any(type(p) is not list or len(p) != 2 for p in (center, radii)):
+        raise ProjectError("Stars relief needs an oval with a native centre and radii")
+    angle = _number(item["rotation_degrees"], 0, 360)
+    if angle == 360:
+        raise ProjectError("Stars oval rotation must be below 360 degrees")
+    return {
+        "type": "oval",
+        "center_xy": [_number(v, 0, n) for v, n in zip(center, size, strict=True)],
+        "radii_xy": [_number(v, 0.5, 2 * max(size)) for v in radii],
+        "rotation_degrees": angle,
+        "softness": _number(item["softness"], 0.05, 1),
+    }
+
+
+def default_stars_settings() -> StarsSettings:
+    return {
+        "enabled": False,
+        "star_count": 192,
+        "amount": 0.35,
+        "seed": 1,
+        "depth": {"amount": 0.0, "placement": "both"},
+        "relief": {
+            "enabled": False,
+            "lift_ev": 0.2,
+            "shade_ev": 0.2,
+            "lift_oval": None,
+            "shade_oval": None,
+        },
+    }
+
+
+def _active_ovals(settings: StarsSettings) -> Iterator[dict[str, Any]]:
+    relief = settings["relief"]
+    if relief["enabled"]:
+        for role in ("lift", "shade"):
+            if relief[f"{role}_ev"] > 0 and relief[f"{role}_oval"] is not None:
+                yield relief[f"{role}_oval"]
+
+
+def validate_stars_settings(value: Any, native_size_wh: Size) -> StarsSettings:
+    """Return independent canonical dictionaries, including inactive settings and null ovals."""
+    size = _size(native_size_wh)
+    s = _fields(value, "enabled star_count amount seed depth relief")
+    d = _fields(s["depth"], "amount placement")
+    r = _fields(s["relief"], "enabled lift_ev shade_ev lift_oval shade_oval")
+    if d["placement"] not in ("both", "near", "far"):
+        raise ProjectError("Stars depth placement must be near, far or both")
+    result = {
+        "enabled": _bool(s["enabled"]),
+        "star_count": _integer(s["star_count"], 8192),
+        "amount": _number(s["amount"], 0, 1),
+        "seed": _integer(s["seed"], 2**32 - 1),
+        "depth": {"amount": _number(d["amount"], 0, 1), "placement": d["placement"]},
+        "relief": {
+            "enabled": _bool(r["enabled"]),
+            "lift_ev": _number(r["lift_ev"], 0, 0.5),
+            "shade_ev": _number(r["shade_ev"], 0, 0.5),
+            "lift_oval": _oval(r["lift_oval"], size),
+            "shade_oval": _oval(r["shade_oval"], size),
+        },
+    }
+    if r["enabled"] and not any(_active_ovals(result)):
+        raise ProjectError("Enabled Stars relief needs an oval with positive strength")
+    return result
+
+
+def particles_active(settings: StarsSettings) -> bool:
+    return bool(settings["enabled"] and settings["star_count"] and settings["amount"])
+
+
+def relief_active(settings: StarsSettings) -> bool:
+    return bool(settings["enabled"] and settings["relief"]["enabled"])
+
+
+def stars_active(settings: StarsSettings) -> bool:
+    return particles_active(settings) or relief_active(settings)
+
+
+@dataclass(frozen=True, slots=True)
+class StarViewport:
+    """Affine map from output pixel edges to native pixel edges."""
+
+    output_size_wh: Size
+    native_origin_xy: Pair
+    native_step_xy: Pair
+
+    def __post_init__(self) -> None:
+        size = _size(self.output_size_wh)
+        if any(
+            not isinstance(pair, (tuple, list)) or len(pair) != 2
+            for pair in (self.native_origin_xy, self.native_step_xy)
+        ):
+            raise ProjectError("Stars needs x/y viewport pairs")
+        try:
+            for n, origin, step in zip(
+                size, self.native_origin_xy, self.native_step_xy, strict=True
+            ):
+                if any(
+                    isinstance(v, bool) or not isinstance(v, (float, int, np.floating, np.integer))
+                    for v in (origin, step)
+                ):
+                    raise ProjectError("Stars viewport coordinates must be numeric")
+                o, s = float(origin), float(step)
+                if (
+                    s <= 0
+                    or not math.isfinite(o)
+                    or not math.isfinite(o + n * s)
+                    or o + s <= o
+                    or o + (n - 1) * s >= o + n * s
+                ):
+                    raise ProjectError("Stars needs finite, distinct increasing viewport edges")
+                # Multiplication and addition each round once. If the ideal step
+                # dominates both rounding errors, adjacent represented edges are
+                # strictly ordered. Near the precision limit, check the actual map.
+                rounding_bound = 2 * (math.ulp(n * s) + math.ulp(max(abs(o), abs(o + n * s))))
+                if n > 1 and s <= rounding_bound:
+                    _axis_guard(self)
+                    edges = o + np.arange(n + 1, dtype=np.float64) * s
+                    if np.any(edges[1:] <= edges[:-1]):
+                        raise ProjectError(
+                            "Stars viewport has an unrepresentable interior footprint"
+                        )
+        except OverflowError as exc:
+            raise ProjectError("Stars viewport exceeds finite geometry") from exc
+        object.__setattr__(self, "output_size_wh", size)
+        object.__setattr__(self, "native_origin_xy", tuple(map(float, self.native_origin_xy)))
+        object.__setattr__(self, "native_step_xy", tuple(map(float, self.native_step_xy)))
+
+    @property
+    def aligned(self) -> bool:
+        return self.native_step_xy == (1.0, 1.0) and all(
+            v.is_integer() for v in self.native_origin_xy
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class StarDomain:
+    x: np.ndarray
+    y: np.ndarray
+    sigma: np.ndarray
+    intrinsic: np.ndarray
+    ray: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class StarCatalog:
+    base: StarDomain
+    near: StarDomain
+    far: StarDomain
+    seed: int
+    native_size_wh: Size
+
+
+def make_star_catalog(seed: int, native_size_wh: Size) -> StarCatalog:
+    """Generate all three immutable domains without consuming any stateful random stream."""
+    seed = _integer(seed, 2**32 - 1)
+    w, h = _size(native_size_wh)
+
+    def domain(n: int, salt: int, sigma: Pair, intensity: Pair) -> StarDomain:
+        indices = np.arange(n, dtype=np.uint32)
+
+        def unit(c: int) -> np.ndarray:
+            return (coordinate_hash32(indices, np.asarray(c, np.uint32), seed ^ salt) + 0.5) / 2**32
+
+        x, y, u, v = (unit(c) for c in range(4))
+        x *= w
+        y *= h
+        s = sigma[0] + sigma[1] * u
+        a = intensity[0] + intensity[1] * v
+        rays = np.zeros(n, bool)
+        if n == 8192:
+            s[192:] = 0.15 + 0.20 * u[192:]
+            a[192:] = 0.08 + 0.17 * v[192:]
+            rays[[0, 64, 128]] = True
+        s *= min(w, h) / 1024
+        for array in (x, y, s, a, rays):
+            array.flags.writeable = False
+        return StarDomain(x, y, s, a, rays)
+
+    return StarCatalog(
+        domain(8192, 0x53544152, (0.4, 0.5), (0.4, 0.6)),
+        domain(4, 0x4E454152, (2, 3), (0.04, 0.06)),
+        domain(12, 0x46415221, (0.75, 1.25), (0.08, 0.12)),
+        seed,
+        (w, h),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class StarsOperands:
+    settings: StarsSettings
+    catalog: StarCatalog
+    native_size_wh: Size
+    alpha16: np.ndarray
+    protection: np.ndarray
+    origin_xy: Size = (0, 0)
+    size_wh: Size = field(init=False)
+
+    def __post_init__(self) -> None:
+        size = _size(self.native_size_wh)
+        settings = validate_stars_settings(self.settings, size)
+        if (
+            self.catalog.seed != settings["seed"]
+            or self.catalog.native_size_wh != size
+            or self.alpha16.dtype != np.uint16
+            or self.alpha16.shape != size[::-1]
+            or self.protection.dtype not in (np.bool_, np.uint8)
+            or self.protection.shape != size[::-1]
+        ):
+            raise ProjectError("Stars needs matching native catalog, alpha16 and hard protection")
+        if len(self.origin_xy) != 2 or any(
+            type(o) is not int or not 0 <= o < n for o, n in zip(self.origin_xy, size, strict=True)
+        ):
+            raise ProjectError("Stars crop origin outside native image")
+        object.__setattr__(self, "native_size_wh", size)
+        object.__setattr__(self, "origin_xy", tuple(self.origin_xy))
+        object.__setattr__(self, "settings", settings)
+        object.__setattr__(
+            self, "size_wh", (size[0] - self.origin_xy[0], size[1] - self.origin_xy[1])
+        )
+
+    def crop(self, x0: int, y0: int, x1: int, y1: int) -> "StarsOperands":
+        w, h = self.size_wh
+        if any(type(v) is not int for v in (x0, y0, x1, y1)) or not (
+            0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h
+        ):
+            raise ProjectError("Stars crop outside available native view")
+        ox, oy = self.origin_xy
+        crop = StarsOperands(
+            self.settings,
+            self.catalog,
+            self.native_size_wh,
+            self.alpha16,
+            self.protection,
+            (ox + x0, oy + y0),
+        )
+        object.__setattr__(crop, "size_wh", (x1 - x0, y1 - y0))
+        return crop
+
+    def validate_alpha_view(self, selected: np.ndarray) -> None:
+        """Require both subject and Stars to read the same native alpha coordinates."""
+        x, y = self.origin_xy
+        width, height = self.size_wh
+        view = self.alpha16[y : y + height, x : x + width]
+        if (
+            view.dtype != selected.dtype
+            or view.shape != selected.shape
+            or view.strides != selected.strides
+            or view.ctypes.data != selected.ctypes.data
+        ):
+            raise ProjectError("Stars and subject must share the same native alpha view")
+
+    def native_viewport(self) -> StarViewport:
+        return StarViewport(self.size_wh, self.origin_xy, (1.0, 1.0))
+
+
+class _Point(NamedTuple):
+    x: float
+    y: float
+    sigma: float
+    intrinsic: float
+    ray: bool
+    far: bool
+
+
+def _active_points(settings: StarsSettings, catalog: StarCatalog) -> Iterator[_Point]:
+    if not particles_active(settings):
+        return
+    depth = settings["depth"]
+    for name, domain in (("base", catalog.base), ("near", catalog.near), ("far", catalog.far)):
+        if name != "base" and (depth["amount"] == 0 or depth["placement"] not in (name, "both")):
+            continue
+        count = settings["star_count"] if name == "base" else len(domain.x)
+        strength = 1.0 if name == "base" else depth["amount"]
+        for i in range(count):
+            yield _Point(
+                float(domain.x[i]),
+                float(domain.y[i]),
+                float(domain.sigma[i]),
+                float(domain.intrinsic[i]) * strength,
+                bool(domain.ray[i]),
+                name == "far",
+            )
+
+
+def canonical_relief_oval(oval: dict[str, Any]) -> dict[str, Any]:
+    """Canonical axes for evaluating equivalent authored ellipses without editing the settings."""
+    rx, ry = oval["radii_xy"]
+    angle = oval["rotation_degrees"]
+    if rx == ry:
+        angle = 0.0
+    else:
+        turns, angle = divmod(angle, 90.0)
+        if int(turns) % 2:
+            rx, ry = ry, rx
+    return {
+        **oval,
+        "center_xy": list(oval["center_xy"]),
+        "radii_xy": [rx, ry],
+        "rotation_degrees": angle,
+    }
+
+
+def oval_native_bounds(oval: dict[str, Any], native_size_wh: Size) -> Bounds:
+    """Cover the unit native cells carrying the integer-centre oval samples."""
+    oval = canonical_relief_oval(oval)
+    cx, cy = oval["center_xy"]
+    rx, ry = oval["radii_xy"]
+    angle = math.radians(oval["rotation_degrees"])
+    c, s = math.cos(angle), math.sin(angle)
+    dx, dy = math.hypot(rx * c, ry * s), math.hypot(rx * s, ry * c)
+    w, h = native_size_wh
+    return (
+        max(0, math.ceil(cx - dx)),
+        max(0, math.ceil(cy - dy)),
+        min(w, math.floor(cx + dx) + 1),
+        min(h, math.floor(cy + dy) + 1),
+    )
+
+
+def _axis_guard(viewport: StarViewport) -> int:
+    # Simultaneous edges, optical and supplied filter bounds, width prefixes,
+    # arange/clip/cumsum temporaries, and slice headers, for BOTH axes.
+    scratch = 128 * 1024 + 128 * sum(viewport.output_size_wh)
+    if scratch > _MAX_AXES:
+        raise ProjectError("Stars projection axis scratch exceeds 16 MiB")
+    return scratch
+
+
+@dataclass(frozen=True, slots=True)
+class _Axis:
+    edges: np.ndarray
+    starts: np.ndarray
+    stops: np.ndarray
+    optical_prefix: np.ndarray
+    subject_start: np.ndarray | None
+    subject_stop: np.ndarray | None
+    subject_prefix: np.ndarray | None
+
+    def span(self, lo: float, hi: float) -> tuple[int, int]:
+        n = len(self.starts)
+        if hi <= lo:
+            return (0, 0)
+        return (
+            max(0, min(n, int(self.edges.searchsorted(lo, side="right")) - 1)),
+            min(n, int(self.edges.searchsorted(hi, side="left"))),
+        )
+
+    def cells(self, i: int, j: int, lo: float, hi: float) -> int:
+        if j <= i:
+            return 0
+        # Only the two outside output intervals can cross a clipped support edge.
+        count = int(self.optical_prefix[j]) - int(self.optical_prefix[i])
+        return (
+            count
+            - max(0, math.floor(lo) - int(self.starts[i]))
+            - max(0, int(self.stops[j - 1]) - math.ceil(hi))
+        )
+
+
+def _prefix(start: np.ndarray, stop: np.ndarray) -> np.ndarray:
+    widths = stop.astype(np.int64) - start.astype(np.int64)
+    if int(widths.max()) * len(widths) > np.iinfo(np.int64).max:
+        raise ProjectError("Stars projection cell counts exceed representable prefix bounds")
+    return np.concatenate(([0], np.cumsum(widths, dtype=np.int64)))
+
+
+def _axis(
+    n: int, origin: float, step: float, native: int, subject: tuple[np.ndarray, np.ndarray] | None
+) -> _Axis:
+    edges = np.arange(n + 1, dtype=np.float64) * step + origin
+    clipped = np.clip(edges, 0, native)
+    starts = np.floor(clipped[:-1]).astype(np.int64)
+    stops = np.ceil(clipped[1:]).astype(np.int64)
+    a = b = prefix = None
+    if subject is not None:
+        a, b = subject
+        prefix = _prefix(a, b)
+    return _Axis(edges, starts, stops, _prefix(starts, stops), a, b, prefix)
+
+
+@dataclass(frozen=True, slots=True)
+class StarLockFootprints:
+    x: _Axis
+    y: _Axis
+
+    def blocked(
+        self, protection: np.ndarray, tile_bounds: Bounds, *, candidates: np.ndarray | None = None
+    ) -> np.ndarray:
+        """Categorical union of the optical rectangle and the contributing filter rectangle."""
+        x0, y0, x1, y1 = tile_bounds
+        if not (
+            0 <= x0 <= x1 <= len(self.x.starts)
+            and 0 <= y0 <= y1 <= len(self.y.starts)
+            and max(x1 - x0, y1 - y0) <= STARS_TILE_SIZE
+        ):
+            raise ProjectError("Stars protection needs bounded output tile coordinates")
+        out = np.zeros((y1 - y0, x1 - x0), bool)
+        if candidates is not None and (
+            candidates.dtype != np.bool_ or candidates.shape != out.shape
+        ):
+            raise ProjectError("Stars lock candidates must match the tile")
+        selected = np.ones_like(out) if candidates is None else candidates
+        rows, cols = np.nonzero(selected)
+        for xs, xe, ys, ye in [
+            (self.x.starts, self.x.stops, self.y.starts, self.y.stops),
+            (self.x.subject_start, self.x.subject_stop, self.y.subject_start, self.y.subject_stop),
+        ]:
+            if xs is None or xe is None or ys is None or ye is None:
+                continue
+            xl, xr = xs[x0 + cols], xe[x0 + cols]
+            yl, yr = ys[y0 + rows], ye[y0 + rows]
+            active = (~out[rows, cols]) & (xr > xl) & (yr > yl)
+            single = active & (xr - xl == 1) & (yr - yl == 1)
+            out[rows[single], cols[single]] = protection[yl[single], xl[single]] != 0
+            for k in np.flatnonzero(active & ~single):
+                out[rows[k], cols[k]] = protection[yl[k] : yr[k], xl[k] : xr[k]].any()
+        return out
+
+
+def _validate_subject_bounds(
+    native_size_wh: Size, viewport: StarViewport, subject: SubjectFilterBounds | None
+) -> None:
+    if subject is None:
+        return
+    if not isinstance(subject, (tuple, list)) or len(subject) != 4:
+        raise ProjectError("Stars subject filter needs four axis bounds")
+    for n, native, a, b in zip(
+        viewport.output_size_wh, native_size_wh, subject[:2], subject[2:], strict=True
+    ):
+        if any(
+            not isinstance(v, np.ndarray) or v.shape != (n,) or v.dtype.kind not in "iu"
+            for v in (a, b)
+        ):
+            raise ProjectError("Stars needs clipped, half-open subject-filter axis bounds")
+        for start in range(0, n, STARS_TILE_SIZE):
+            lower = a[start : start + STARS_TILE_SIZE]
+            upper = b[start : start + STARS_TILE_SIZE]
+            if np.any(lower < 0) or np.any(upper > native) or np.any(upper < lower):
+                raise ProjectError("Stars needs clipped, half-open subject-filter axis bounds")
+
+
+def star_lock_footprints(
+    native_size_wh: Size,
+    viewport: StarViewport,
+    *,
+    subject_filter_bounds: SubjectFilterBounds | None = None,
+) -> StarLockFootprints:
+    _axis_guard(viewport)
+    w, h = _size(native_size_wh)
+    subject = subject_filter_bounds
+    _validate_subject_bounds(native_size_wh, viewport, subject)
+    ox, oy = viewport.native_origin_xy
+    sx, sy = viewport.native_step_xy
+    nx, ny = viewport.output_size_wh
+    return StarLockFootprints(
+        _axis(
+            nx, ox, sx, w, None if subject is None or viewport.aligned else (subject[0], subject[2])
+        ),
+        _axis(
+            ny, oy, sy, h, None if subject is None or viewport.aligned else (subject[1], subject[3])
+        ),
+    )
+
+
+def _components(p: _Point) -> tuple[tuple[float, float, float], ...]:
+    s = p.sigma
+    if p.ray:
+        return ((0.8, s, s), (0.1, 3 * s, 0.16 * s), (0.1, 0.16 * s, 3 * s))
+    return ((1.0, s, s),)
+
+
+def _component_bounds(
+    p: _Point, sx: float, sy: float, size: Size
+) -> tuple[float, float, float, float]:
+    return (
+        max(0.0, p.x - 3 * sx),
+        max(0.0, p.y - 3 * sy),
+        min(size[0], p.x + 3 * sx),
+        min(size[1], p.y + 3 * sy),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class StarsResourceEstimate:
+    peak_extra_bytes: int
+    peak_total_bytes: int
+    projection_scratch_bytes: int
+    profile_visits: int
+    alpha_intersections: int
+    relief_cell_visits: int
+    lock_pixel_visits: int
+
+    @property
+    def total_visits(self) -> int:
+        return (
+            self.profile_visits
+            + self.alpha_intersections
+            + self.relief_cell_visits
+            + self.lock_pixel_visits
+        )
+
+
+def _lock_visits(axes: StarLockFootprints, bounds: Bounds) -> int:
+    x, y = axes.x, axes.y
+    x0, y0, x1, y1 = bounds
+
+    def length(prefix: np.ndarray, i: int, j: int) -> int:
+        return int(prefix[j]) - int(prefix[i])
+
+    visits = (x1 - x0) * (y1 - y0) + length(x.optical_prefix, x0, x1) * length(
+        y.optical_prefix, y0, y1
+    )
+    if x.subject_prefix is not None and y.subject_prefix is not None:
+        visits += length(x.subject_prefix, x0, x1) * length(y.subject_prefix, y0, y1)
+    return visits
+
+
+def _output_bounds(axes: StarLockFootprints, rect: tuple[float, float, float, float]) -> Bounds:
+    x0, x1 = axes.x.span(rect[0], rect[2])
+    y0, y1 = axes.y.span(rect[1], rect[3])
+    return x0, y0, x1, y1
+
+
+def _estimate(
+    settings: StarsSettings,
+    size: Size,
+    viewport: StarViewport,
+    subject: SubjectFilterBounds | None,
+    retained: int,
+    additional: int,
+    catalog: StarCatalog | None,
+    relief_sampling: Literal["area", "native-sample"] = "area",
+) -> tuple[StarsResourceEstimate, StarLockFootprints | None]:
+    if any(type(n) is not int or n < 0 for n in (retained, additional)):
+        raise ProjectError("Stars resource inputs must be nonnegative byte counts")
+    if relief_sampling not in ("area", "native-sample"):
+        raise ProjectError("Unknown Stars relief sampling mode")
+    active = stars_active(settings)
+    # Cap colour/weight/integration scratch independently of output frame size.
+    # Reserve catalog construction and Python sparse point/rectangle/bucket metadata.
+    if active:
+        scratch = _axis_guard(viewport)
+        ow, oh = viewport.output_size_wh
+        sx, sy = viewport.native_step_xy
+        axis_pairs = []
+        for pixels, step, native in zip((ow, oh), (sx, sy), size, strict=True):
+            cells_per_pixel = min(native, math.ceil(step) + 1)
+            # Relief groups intersecting (output pixel, native cell) pairs across a tile.
+            grouped = (
+                min(pixels, STARS_TILE_SIZE)
+                if relief_sampling == "area" and relief_active(settings)
+                else 1
+            )
+            axis_pairs.append(min(STARS_TILE_SIZE, cells_per_pixel * grouped))
+        tile_pixels = max(
+            min(ow, STARS_TILE_SIZE) * min(oh, STARS_TILE_SIZE),
+            axis_pairs[0] * axis_pairs[1],
+        )
+        metadata = 2**20
+        if particles_active(settings):
+            metadata += (settings["star_count"] + 16) * 1024
+        extra = additional + scratch + metadata + tile_pixels * 512
+    else:
+        scratch = _FILTER_VALIDATION_SCRATCH if subject is not None else 0
+        extra = additional + scratch
+    if extra > _MAX_EXTRA:
+        raise ProjectError("Stars incremental memory exceeds 512 MiB")
+    profile = alpha = relief = locks = 0
+    axes = None
+    if active:
+        axes = star_lock_footprints(size, viewport, subject_filter_bounds=subject)
+
+        def charge(rect: tuple[float, float, float, float], kind: str) -> None:
+            nonlocal profile, alpha, relief, locks
+            assert axes is not None
+            b = _output_bounds(axes, rect)
+            x0, y0, x1, y1 = b
+            if x1 <= x0 or y1 <= y0:
+                return
+            if kind != "relief":
+                profile += (x1 - x0) * (y1 - y0)
+            if kind == "far" or (kind == "relief" and relief_sampling == "area"):
+                cells = axes.x.cells(x0, x1, rect[0], rect[2]) * axes.y.cells(
+                    y0, y1, rect[1], rect[3]
+                )
+                if kind == "far":
+                    alpha += cells
+                else:
+                    relief += cells
+            locks += _lock_visits(axes, b)
+            if profile + alpha + relief + locks > STARS_MAX_VISITS:
+                raise ProjectError("Stars projection exceeds 100 million work visits")
+
+        if particles_active(settings):
+            catalog = catalog or make_star_catalog(settings["seed"], size)
+            for p in _active_points(settings, catalog):
+                for _, sx, sy in _components(p):
+                    charge(_component_bounds(p, sx, sy, size), "far" if p.far else "base")
+        for oval in _active_ovals(settings):
+            charge(oval_native_bounds(oval, size), "relief")
+    else:
+        _validate_subject_bounds(size, viewport, subject)
+    return StarsResourceEstimate(
+        extra, retained + extra, scratch, profile, alpha, relief, locks
+    ), axes
+
+
+def estimate_stars_resources(
+    settings: StarsSettings,
+    native_size_wh: Size,
+    viewport: StarViewport,
+    *,
+    subject_filter_bounds: SubjectFilterBounds | None = None,
+    retained_bytes: int = 0,
+    additional_native_bytes: int = 0,
+    relief_sampling: Literal["area", "native-sample"] = "area",
+) -> StarsResourceEstimate:
+    """A pre-relieved native sample needs projected lock checks but no oval integration."""
+    settings = validate_stars_settings(settings, native_size_wh)
+    return _estimate(
+        settings,
+        native_size_wh,
+        viewport,
+        subject_filter_bounds,
+        retained_bytes,
+        additional_native_bytes,
+        None,
+        relief_sampling,
+    )[0]
+
+
+def _interval_integral(lo: np.ndarray, hi: np.ndarray, center: float, sigma: float) -> np.ndarray:
+    """Analytic mass of the compact 1-D Gaussian clipped to each physical interval."""
+    left = np.maximum(lo, center - 3 * sigma)
+    right = np.minimum(hi, center + 3 * sigma)
+    length = np.maximum(0.0, right - left)
+    z = math.sqrt(2) * sigma
+    mass = (
+        math.sqrt(math.pi / 2) * sigma * (erf((right - center) / z) - erf((left - center) / z))
+        - _TAIL * length
+    ) / (1 - _TAIL)
+    # erf subtraction loses relative precision on short, nonzero intervals.
+    # Integrate the same Gaussian's midpoint Taylor series through fourth order.
+    # On |m| <= 3 and h <= 1/256 the omitted sixth-order mean is below 1e-18.
+    short = (length > 0) & (length <= sigma / 256)
+    if short.any():
+        h = length[short] / sigma
+        m = (left[short] - center) / sigma + h / 2
+        m2, h2 = m * m, h * h
+        curvature = (m2 - 1) * h2 / 24 + (m2 * m2 - 6 * m2 + 3) * h2 * h2 / 1920
+        density = np.exp(-m2 / 2) * (1 + curvature)
+        mass[short] = length[short] * (density - _TAIL) / (1 - _TAIL)
+    return np.clip(mass, 0.0, length)
+
+
+def _far_mean(
+    point: _Point,
+    alpha: np.ndarray,
+    xedge: np.ndarray,
+    yedge: np.ndarray,
+    step: Pair,
+    profile: np.ndarray,
+) -> np.ndarray:
+    sx, sy = step
+    x0 = np.maximum(xedge[:-1], point.x - 3 * point.sigma)
+    x1 = np.minimum(xedge[1:], point.x + 3 * point.sigma)
+    y0 = np.maximum(yedge[:-1], point.y - 3 * point.sigma)
+    y1 = np.minimum(yedge[1:], point.y + 3 * point.sigma)
+    xl, xr = np.floor(x0).astype(int), np.ceil(x1).astype(int)
+    yl, yr = np.floor(y0).astype(int), np.ceil(y1).astype(int)
+    if np.all(xr - xl == 1) and np.all(yr - yl == 1):
+        # The visibility is constant on each of these complete integration regions.
+        return profile * (1.0 - alpha[np.ix_(yl, xl)] / 65535.0)
+    result = np.zeros_like(profile)
+    for j, (ya, yb) in enumerate(zip(yl, yr, strict=True)):
+        for i, (xa, xb) in enumerate(zip(xl, xr, strict=True)):
+            for top in range(ya, yb, STARS_TILE_SIZE):
+                rows = np.arange(top, min(yb, top + STARS_TILE_SIZE))
+                wy = (
+                    _interval_integral(
+                        np.maximum(rows, y0[j]), np.minimum(rows + 1, y1[j]), point.y, point.sigma
+                    )
+                    / sy
+                )
+                for left in range(xa, xb, STARS_TILE_SIZE):
+                    cols = np.arange(left, min(xb, left + STARS_TILE_SIZE))
+                    wx = (
+                        _interval_integral(
+                            np.maximum(cols, x0[i]),
+                            np.minimum(cols + 1, x1[i]),
+                            point.x,
+                            point.sigma,
+                        )
+                        / sx
+                    )
+                    cells = alpha[top : top + len(rows), left : left + len(cols)]
+                    result[j, i] += np.einsum("i,ij,j->", wy, 1.0 - cells / 65535.0, wx)
+    return result
+
+
+def _component_mean(
+    p: _Point,
+    xx: np.ndarray,
+    yy: np.ndarray,
+    sx: float,
+    sy: float,
+    step: Pair,
+    alpha16: np.ndarray | None,
+) -> np.ndarray:
+    horizontal = _interval_integral(xx[:-1], xx[1:], p.x, sx) / step[0]
+    vertical = _interval_integral(yy[:-1], yy[1:], p.y, sy) / step[1]
+    profile = vertical[:, None] * horizontal
+    if p.far:
+        if alpha16 is None:
+            raise ProjectError("Far Stars need full native alpha")
+        return _far_mean(p, alpha16, xx, yy, step, profile)
+    return profile
+
+
+def _point_mean(
+    p: _Point,
+    viewport: StarViewport,
+    bounds: Bounds,
+    native_size_wh: Size,
+    alpha16: np.ndarray | None,
+) -> np.ndarray:
+    x0, y0, x1, y1 = bounds
+    ox, oy = viewport.native_origin_xy
+    dx, dy = viewport.native_step_xy
+    x = np.clip(ox + np.arange(x0, x1 + 1) * dx, 0, native_size_wh[0])
+    y = np.clip(oy + np.arange(y0, y1 + 1) * dy, 0, native_size_wh[1])
+    result = np.zeros((y1 - y0, x1 - x0), np.float64)
+    for weight, sx, sy in _components(p):
+        left, top, right, bottom = _component_bounds(p, sx, sy, native_size_wh)
+        if left >= right or top >= bottom:
+            continue
+        # Skip repeated clipped exterior edges and the empty corners between ray components.
+        a = max(0, int(x.searchsorted(left, "right")) - 1)
+        b = min(len(x) - 1, int(x.searchsorted(right, "left")))
+        c = max(0, int(y.searchsorted(top, "right")) - 1)
+        d = min(len(y) - 1, int(y.searchsorted(bottom, "left")))
+        if b <= a or d <= c:
+            continue
+        xx, yy = x[a : b + 1], y[c : d + 1]
+        component = _component_mean(p, xx, yy, sx, sy, viewport.native_step_xy, alpha16)
+        result[c:d, a:b] += weight * component
+    return np.clip(result, 0.0, 1.0)
+
+
+def _particle_tile(
+    rgb16: np.ndarray,
+    operands: StarsOperands,
+    viewport: StarViewport,
+    axes: StarLockFootprints,
+    tile: Bounds,
+    points: list[tuple[_Point, Bounds]],
+) -> None:
+    x0, y0, x1, y1 = tile
+    transmission = np.ones((y1 - y0, x1 - x0), np.float64)
+    for p, (left, top, right, bottom) in points:
+        l, t, r, b = max(left, x0), max(top, y0), min(right, x1), min(bottom, y1)
+        mean = _point_mean(p, viewport, (l, t, r, b), operands.native_size_wh, operands.alpha16)
+        transmission[t - y0 : b - y0, l - x0 : r - x0] *= (
+            1.0 - (operands.settings["amount"] * p.intrinsic) * mean
+        )
+    changed = transmission < 1.0
+    if not changed.any():
+        return
+    changed &= ~axes.blocked(operands.protection, tile, candidates=changed)
+    if changed.any():
+        original = rgb16[y0:y1, x0:x1]
+        incoming = srgb_to_linear(original[changed] / 65535.0)
+        emission = 1.0 - transmission[changed, None]
+        original[changed] = linear_to_rgb16(incoming + (1.0 - incoming) * emission)
+
+
+def blend_stars_into_result(
+    owned_rgb16: np.ndarray,
+    operands: StarsOperands,
+    viewport: StarViewport,
+    *,
+    subject_filter_bounds: SubjectFilterBounds | None = None,
+) -> np.ndarray:
+    """Screen the owned Result once per affected pixel, leaving bypassed bytes untouched."""
+    if (
+        owned_rgb16.shape != (*viewport.output_size_wh[::-1], 3)
+        or owned_rgb16.dtype != np.uint16
+        or not owned_rgb16.flags.writeable
+        or any(np.shares_memory(owned_rgb16, p) for p in (operands.alpha16, operands.protection))
+    ):
+        raise ProjectError("Stars needs a writable aligned RGB16 Result independent of its maps")
+    settings = validate_stars_settings(operands.settings, operands.native_size_wh)
+    if settings["seed"] != operands.catalog.seed:
+        raise ProjectError("Stars catalog seed differs from settings")
+    if not particles_active(settings):
+        _validate_subject_bounds(operands.native_size_wh, viewport, subject_filter_bounds)
+        return owned_rgb16
+    _, axes = _estimate(
+        settings, operands.native_size_wh, viewport, subject_filter_bounds, 0, 0, operands.catalog
+    )
+    assert axes is not None
+    entries = []
+    for p in _active_points(settings, operands.catalog):
+        s = p.sigma * (3 if p.ray else 1)
+        rect = _output_bounds(axes, _component_bounds(p, s, s, operands.native_size_wh))
+        if rect[2] > rect[0] and rect[3] > rect[1]:
+            entries.append((p, rect))
+    width, height = viewport.output_size_wh
+    for y0 in range(0, height, STARS_TILE_SIZE):
+        y1 = min(y0 + STARS_TILE_SIZE, height)
+        # Bucket only the current strip. Point order within each tile stays base, near, far.
+        columns: dict[int, list[tuple[_Point, Bounds]]] = {}
+        for entry in entries:
+            left, top, right, bottom = entry[1]
+            if bottom <= y0 or top >= y1:
+                continue
+            for col in range(left // STARS_TILE_SIZE, (right - 1) // STARS_TILE_SIZE + 1):
+                columns.setdefault(col, []).append(entry)
+        for col, points in columns.items():
+            x0 = col * STARS_TILE_SIZE
+            tile = (x0, y0, min(x0 + STARS_TILE_SIZE, width), y1)
+            _particle_tile(owned_rgb16, operands, viewport, axes, tile, points)
+    return owned_rgb16

@@ -1196,8 +1196,17 @@ def test_cli_routes_model_config_with_explicit_flag_precedence(
         assert storage_config.destination == config.destination
         selected.update(matte=str(model_cache), sam=str(sam_cache))
 
-    def run(project, request, *, model_cache, request_file, storage_config=None):
+    def run(
+        project,
+        request,
+        *,
+        model_cache,
+        request_file,
+        storage_config=None,
+        classified_stars_bytes=None,
+    ):
         assert storage_config.destination == config.destination
+        assert classified_stars_bytes is None
         return {"selected": str(model_cache)}
 
     def resume(project, operation, *, model_cache, source, storage_config=None):

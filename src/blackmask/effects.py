@@ -51,6 +51,7 @@ from .mist import (
     parse_mist_json,
     read_mist_request_bytes,
     saved_mist,
+    separate_result_panel,
     stage_mist,
     validate_mist_request,
 )
@@ -68,6 +69,7 @@ from .project import (
     read_project,
     read_revision,
     record_generated_result,
+    revision_schema_for_effects,
 )
 from .repair import scalar16, validate_support
 from .shadow_fade import (
@@ -89,6 +91,16 @@ from .spatial_fade import (
     read_spatial_fade,
     spatial_fade_files,
     validate_spatial_fade,
+)
+from .stars import STARS_ALGORITHM
+from .stars_store import (
+    ALPHA_ROLE,
+    PROTECTION_ROLE,
+    parse_stars_json,
+    read_stars_request_bytes,
+    stage_stars,
+    stars_settings_to_recipe,
+    validate_stars_operation,
 )
 from .texture import (
     TEXTURE_ALGORITHM,
@@ -154,6 +166,23 @@ def _effective_shading_settings(
     return settings
 
 
+def preflight_stars_operation(project: Path, operation: dict[str, Any]) -> dict[str, Any]:
+    """Admit full-native Stars geometry and work using source metadata alone."""
+    from .export import preflight_native_views
+
+    source = _read_json(project, "source.json")
+    metadata = source["metadata"]
+    size = metadata["width"], metadata["height"]
+    change = validate_stars_operation(operation, size)
+    if operation["developed_id"] != source["developed_id"]:
+        raise ProjectError("Stale Stars developed source")
+    if change["action"] == "apply":
+        preflight_native_views(
+            change["settings"], size, [[0, 0, *size]], extra_result_panel="overview"
+        )
+    return change
+
+
 def _effects_request_identity(
     operation: dict[str, Any],
     settings: dict[str, Any],
@@ -162,6 +191,7 @@ def _effects_request_identity(
     *,
     mist_request: dict[str, Any] | None = None,
     cloud_request: dict[str, Any] | None = None,
+    stars_request: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .background import normalized_background
 
@@ -186,9 +216,14 @@ def _effects_request_identity(
         "fade_reduction",
         "mist",
         "cloud",
+        "stars",
     }:
         normalized["color_cleanup"] = settings
-    for name, effect_request in (("mist", mist_request), ("cloud", cloud_request)):
+    for name, effect_request in (
+        ("mist", mist_request),
+        ("cloud", cloud_request),
+        ("stars", stars_request),
+    ):
         if effect_request is not None:
             # The candidate choice is enforced per submission and does not change pixels.
             normalized.pop("candidate_comparison")
@@ -383,7 +418,12 @@ def _reused_effects_result(
         request_path = directory / "request.json"
         mist_request = None
         cloud_request = None
-        if "cloud" in identity["request"]:
+        stars_request = None
+        if "stars" in identity["request"]:
+            request = parse_stars_json(read_stars_request_bytes(request_path))
+            record = manifest["stars"]
+            stars_request = validate_stars_operation(request, (record["width"], record["height"]))
+        elif "cloud" in identity["request"]:
             request = parse_cloud_json(read_cloud_request_bytes(request_path))
             cloud = manifest["cloud"]
             cloud_request = validate_cloud_request(
@@ -416,6 +456,7 @@ def _reused_effects_result(
                     "local_texture",
                     "mist",
                     "cloud",
+                    "stars",
                 )
             )
             or _json_bytes(
@@ -426,6 +467,7 @@ def _reused_effects_result(
                     manifest.get("shading"),
                     mist_request=mist_request,
                     cloud_request=cloud_request,
+                    stars_request=stars_request,
                 )
             )
             != _json_bytes(identity["request"])
@@ -1280,6 +1322,47 @@ def saved_effect_lock_layers(project: Path, revision: str, developed_id: str):
     return saved_layers(project, revision, developed_id)
 
 
+def saved_overview_effects(
+    project: Path,
+    directory: Path,
+    manifest: dict[str, Any],
+    alpha: np.ndarray,
+    *,
+    has_backdrop: bool,
+    effects_off: bool,
+    retained_bytes: int,
+    protection: np.ndarray | None = None,
+    crops: list[list[int]] | None = None,
+    complete_ancestor: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Load native review operands and budget the extra Stars panel when needed."""
+    from .export import load_native_stars
+
+    mist = saved_mist(project, directory, manifest, effects_off=effects_off)
+    cloud = saved_cloud(project, directory, manifest, effects_off=effects_off)
+    if effects_off or "stars" not in (complete_ancestor or manifest):
+        return {"cloud": cloud, "mist": mist, "stars": None}
+    if complete_ancestor is not None:
+        # Prepared guide revisions carry no renderable Stars alpha. The repair's
+        # before panel depicts the completed donor with its original hard locks.
+        manifest = complete_ancestor
+        directory = saved_asset(project, f"revisions/{manifest['revision']}")
+    stars = load_native_stars(
+        project,
+        directory,
+        manifest,
+        alpha16=alpha,
+        protection=protection,
+        crops=crops,
+        effects_off=effects_off,
+        retained_bytes=retained_bytes,
+        extra_result_panel=None
+        if separate_result_panel(has_backdrop or cloud is not None, mist)
+        else "overview",
+    )
+    return {"cloud": cloud, "mist": mist, "stars": stars}
+
+
 def run_effects(
     project: Path,
     operation: dict[str, Any],
@@ -1287,6 +1370,7 @@ def run_effects(
     *,
     expected_revision_manifest_sha256: str | None = None,
     expected_authoring_digest: str | None = None,
+    classified_stars_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     """Caller holds the canonical writer lock; preserve all prior complete revisions."""
     from .background_pattern import (
@@ -1300,10 +1384,11 @@ def run_effects(
         saved_pattern,
         stage_background_pattern,
     )
-    from .export import publish_artifacts, read_rgb16, saved_layers
+    from .export import preflight_stars_review_product, publish_artifacts, read_rgb16, saved_layers
     from .operations import (
         _input_file,
         _reject_pending_guidance,
+        _same_effective_recipe,
         draft_digest,
         guidance_draft_digest,
     )
@@ -1328,6 +1413,7 @@ def run_effects(
             "background_pattern",
             "mist",
             "cloud",
+            "stars",
             "support_file",
             "color_cleanup",
             "shading",
@@ -1362,6 +1448,8 @@ def run_effects(
         or type(operation["candidate_comparison"]) is not bool
     ):
         raise ProjectError("Invalid schema-2 effects request")
+    stars_changed = "stars" in operation
+    stars_request = None
     mist_changed = "mist" in operation
     mist_request = None
     cloud_changed = "cloud" in operation
@@ -1516,6 +1604,7 @@ def run_effects(
         and not reduction_changed
         and not mist_changed
         and not cloud_changed
+        and not stars_changed
         and "support_file" not in operation
     ):
         raise ProjectError("Invalid effects support/exposure fields")
@@ -1559,6 +1648,8 @@ def run_effects(
         reduction_request = operation["fade_reduction"]
 
     def read_request(path: Path) -> bytes:
+        if stars_changed:
+            return read_stars_request_bytes(path)
         if cloud_changed:
             return read_cloud_request_bytes(path)
         if mist_changed:
@@ -1566,7 +1657,11 @@ def run_effects(
         return path.read_bytes()
 
     request_bytes = read_request(request_file) if request_file else _json_bytes(operation)
-    if cloud_changed:
+    if stars_changed:
+        request_snapshot = parse_stars_json(request_bytes)
+        if classified_stars_bytes is not None and classified_stars_bytes != request_bytes:
+            raise ProjectError("Stale Stars request changed since classification")
+    elif cloud_changed:
         request_snapshot = parse_cloud_json(request_bytes)
     elif mist_changed:
         request_snapshot = parse_mist_json(request_bytes, request=True)
@@ -1575,11 +1670,13 @@ def run_effects(
             parse_texture_json(request_bytes) if texture_changed else json.loads(request_bytes)
         )
     if request_snapshot != operation or (
-        (tone_changed or texture_changed or mist_changed or cloud_changed)
+        (tone_changed or texture_changed or mist_changed or cloud_changed or stars_changed)
         and _json_bytes(request_snapshot) != _json_bytes(operation)
     ):
         raise ProjectError("Stale effects request file")
     project = _root(project)
+    if stars_changed:
+        stars_request = preflight_stars_operation(project, request_snapshot)
     if mist_changed or cloud_changed:
         source_record = _read_json(project, "source.json")
         metadata = source_record["metadata"]
@@ -1636,6 +1733,7 @@ def run_effects(
         or reduction_changed
         or mist_changed
         or cloud_changed
+        or stars_changed
     )
     settings = operation.get(
         "color_cleanup",
@@ -1658,13 +1756,14 @@ def run_effects(
     scope = coordinates(operation["scope_xyxy"], width, height, box=True)
     mist_apply = mist_request is not None and mist_request["action"] == "apply"
     cloud_apply = cloud_request is not None and cloud_request["action"] == "apply"
+    stars_apply = stars_request is not None and stars_request["action"] == "apply"
     if (
-        (mist_apply or cloud_apply)
+        (mist_apply or cloud_apply or stars_apply)
         and parent != state["accepted_revision"]
         and not operation["candidate_comparison"]
     ):
         raise ProjectError(
-            f"{'Cloud' if cloud_apply else 'Mist'} requires accepted base or explicit candidate comparison"
+            f"{'Stars' if stars_apply else 'Cloud' if cloud_apply else 'Mist'} requires accepted base or explicit candidate comparison"
         )
     if light_changed:
         from .background_light import validate_background_light
@@ -1789,6 +1888,8 @@ def run_effects(
         or "mist" in manifest
         or cloud_changed
         or "cloud" in manifest
+        or stars_changed
+        or "stars" in manifest
     ) and _json_bytes(json.loads(parent_bytes)) != _json_bytes(manifest):
         raise ProjectError("Stale local effect base manifest")
     parent_guides = saved_asset(project, f"revisions/{parent}/guides.json").read_bytes()
@@ -1814,6 +1915,7 @@ def run_effects(
             "background_pattern",
             "mist",
             "cloud",
+            "stars",
             "notes",
         }
     ):
@@ -1823,7 +1925,7 @@ def run_effects(
     with Image.open(saved_asset(project, f"revisions/{parent}/trimap.png")) as image:
         trimap = np.array(image)
     with Image.open(saved_asset(project, f"revisions/{parent}/supports/protection.png")) as image:
-        protection = np.array(image) != 0
+        hard_protection = np.array(image) != 0
     guides = json.loads(saved_asset(project, f"revisions/{parent}/guides.json").read_bytes())
     # Explicit saved-value locks use the selected saved RGB, including partial-alpha colors.
     lock_values = foreground.copy()
@@ -1848,7 +1950,8 @@ def run_effects(
             raise ProjectError("Conflicting saved cleanup RGB locks")
         lock_values[mask] = rgb[mask]
         locked |= mask
-    protection |= locked
+    locked |= hard_protection
+    protection = locked
     tone_input_bytes = {}
     tone_area_bytes = None
     if tone_changed:
@@ -2177,9 +2280,9 @@ def run_effects(
             (sharpening_support != 0) & (alpha != 0) & ~sharpening_protection
         ):
             raise ProjectError("Enabled Local sharpening requires a nonempty eligible selection")
-    if not (spatial_changed or tone_changed or texture_changed) and current_recipe.get(
-        "spatial_fade"
-    ) != parent_recipe.get("spatial_fade"):
+    if not (
+        spatial_changed or tone_changed or texture_changed or stars_changed
+    ) and current_recipe.get("spatial_fade") != parent_recipe.get("spatial_fade"):
         raise ProjectError("Changed spatial fade recipe requires explicit spatial fade operation")
     spatial_inputs = {}
     if spatial_changed:
@@ -2255,10 +2358,12 @@ def run_effects(
     # saved_layers above validates all inherited effects, including disabled operands.
     parent_mist = manifest.get("mist")
     parent_cloud = manifest.get("cloud")
+    parent_stars = manifest.get("stars")
     request_inputs: dict[str, bytes] = dict(tone_input_bytes)
     for name, changed, applying, previous in (
         ("mist", mist_changed, mist_apply, parent_mist),
         ("cloud", cloud_changed, cloud_apply, parent_cloud),
+        ("stars", stars_changed, stars_apply, parent_stars),
     ):
         if changed and not applying and (previous is None or not previous["settings"]["enabled"]):
             recheck()
@@ -2318,6 +2423,7 @@ def run_effects(
             shading_record,
             mist_request=mist_request,
             cloud_request=cloud_request,
+            stars_request=stars_request,
         ),
         "inputs": {
             "source": digest(snapshots["source.json"]),
@@ -2340,6 +2446,7 @@ def run_effects(
                     "spatial_fade",
                     "mist",
                     "cloud",
+                    "stars",
                     "notes",
                 }
             },
@@ -2383,9 +2490,13 @@ def run_effects(
     if identity["execution"] is not None and (cloud_changed or parent_cloud is not None):
         identity["execution"]["version"] = "validated-effects-v12-cloud"
         identity["execution"]["algorithms"]["cloud"] = CLOUD_ALGORITHM
+    if identity["execution"] is not None and (stars_changed or parent_stars is not None):
+        identity["execution"]["version"] = "validated-effects-v13-stars"
+        identity["execution"]["algorithms"]["stars"] = STARS_ALGORITHM
     for name, changed, applying, previous in (
         ("mist", mist_changed, mist_apply, parent_mist),
         ("cloud", cloud_changed, cloud_apply, parent_cloud),
+        ("stars", stars_changed, stars_apply, parent_stars),
     ):
         if previous is not None and not applying:
             identity["inputs"][name] = (
@@ -2440,6 +2551,40 @@ def run_effects(
             )
             if key in manifest
         }
+    if stars_changed:
+        upstream_names = (
+            "color_cleanup",
+            "shading",
+            "local_sharpening",
+            "local_exposure",
+            "local_tone_curve",
+            "local_texture",
+            "shadow_fade",
+            "spatial_fade",
+            "background",
+            "background_light",
+            "background_pattern",
+            "mist",
+            "cloud",
+        )
+        identity["inputs"]["stars_upstream"] = {
+            "records": {name: manifest[name] for name in upstream_names if name in manifest},
+            "operands": {
+                role: checksum
+                for role, checksum in revision_hashes(manifest).items()
+                if role == "corrected_rgb16.tif"
+                or role.startswith(
+                    (
+                        "effects/",
+                        "background/",
+                        "background_light/",
+                        "background_pattern/",
+                        "mist/",
+                        "cloud/",
+                    )
+                )
+            },
+        }
     reused_result = _reused_effects_result(
         project,
         state,
@@ -2460,6 +2605,7 @@ def run_effects(
             ),
             **({"mist": parent_mist} if parent_mist is not None else {}),
             **({"cloud": parent_cloud} if parent_cloud is not None else {}),
+            **({"stars": parent_stars} if parent_stars is not None else {}),
             **(
                 {"background_pattern": manifest["background_pattern"]}
                 if "background_pattern" in manifest
@@ -2469,7 +2615,7 @@ def run_effects(
     )
     if reused_result is not None:
         recheck()
-        if mist_changed or cloud_changed or pattern_changed:
+        if mist_changed or cloud_changed or stars_changed or pattern_changed:
             return dict(
                 reused_result,
                 base_manifest_sha256=digest(parent_bytes),
@@ -3003,7 +3149,20 @@ def run_effects(
 
     mist_record = stage_mist(project, parent, stage, assets, manifest, mist_request)
     cloud_record = stage_cloud(project, parent, stage, assets, manifest, cloud_request)
+    stars_record = stage_stars(
+        project,
+        parent,
+        stage,
+        assets,
+        manifest,
+        stars_request,
+        target_kind="effects",
+        current_alpha_role=ALPHA_ROLE,
+        current_lock_role=PROTECTION_ROLE,
+    )
     effect_records = {}
+    if stars_record is not None:
+        effect_records["stars"] = stars_record
     if mist_record is not None:
         effect_records["mist"] = mist_record
     if cloud_record is not None:
@@ -3068,17 +3227,21 @@ def run_effects(
         if changed:
             effective_recipe[name] = dict(effect_records[name]["settings"])
             applied_sections.add(name)
+    if stars_changed:
+        assert stars_record is not None
+        effective_recipe["stars"] = stars_settings_to_recipe(stars_record["settings"])
+        applied_sections.add("stars")
     synchronized_recipe = dict(current_recipe)
     for name in applied_sections:
         synchronized_recipe[name] = effective_recipe[name]
     published_recipe = (
         snapshots["recipe.toml"]
-        if synchronized_recipe == current_recipe
+        if _same_effective_recipe(synchronized_recipe, current_recipe, (width, height))
         else tomli_w.dumps(synchronized_recipe).encode()
     )
     effective_recipe_bytes = (
         published_recipe
-        if synchronized_recipe == effective_recipe
+        if _same_effective_recipe(synchronized_recipe, effective_recipe, (width, height))
         else tomli_w.dumps(effective_recipe).encode()
     )
     (stage / "recipe.toml").write_bytes(effective_recipe_bytes)
@@ -3177,14 +3340,25 @@ def run_effects(
         "weight16": review_weight,
         "opacity": opacity,
     }
+    compare_parent = mist_changed or cloud_changed or stars_changed or pattern_changed
+    if compare_parent and not stale:
+        preflight_stars_review_product([[0, 0, width, height]], stars_record, parent_stars)
     review = write_revision_overview(
         stage / "review",
         source,
         appearance,
         alpha,
         revision=revision,
-        mist=saved_mist(project, stage, {"assets": assets, **effect_records}, effects_off=stale),
-        cloud=saved_cloud(project, stage, {"assets": assets, **effect_records}, effects_off=stale),
+        **saved_overview_effects(
+            project,
+            stage,
+            {"assets": assets, **effect_records},
+            alpha,
+            protection=hard_protection,
+            effects_off=stale,
+            has_backdrop=review_background is not None or shown is not None,
+            retained_bytes=source.nbytes + appearance.nbytes,
+        ),
         **overview_options,
     )
     review.update(effect_records)
@@ -3230,7 +3404,7 @@ def run_effects(
             "; BASE comparison: cleanup OFF; shading OFF; stale enabled effects need scoped rebuild or explicit disable"
         )
     (stage / "review/manifest.json").write_bytes(_json_bytes(review))
-    if mist_changed or cloud_changed or pattern_changed:
+    if compare_parent:
         before_options = dict(overview_options)
         if pattern_changed:
             old_pattern = saved_pattern(
@@ -3249,11 +3423,16 @@ def run_effects(
             appearance,
             alpha,
             revision=parent,
-            mist=saved_mist(
-                project, saved_asset(project, f"revisions/{parent}"), manifest, effects_off=stale
-            ),
-            cloud=saved_cloud(
-                project, saved_asset(project, f"revisions/{parent}"), manifest, effects_off=stale
+            **saved_overview_effects(
+                project,
+                saved_asset(project, f"revisions/{parent}"),
+                manifest,
+                alpha,
+                protection=hard_protection,
+                effects_off=stale,
+                has_backdrop=review_background is not None
+                or before_options["display_background16"] is not None,
+                retained_bytes=source.nbytes + appearance.nbytes,
             ),
             align_result=True,
             **before_options,
@@ -3307,6 +3486,8 @@ def run_effects(
     )
     if mist_record is not None:
         identity["mist"] = mist_record
+    if stars_record is not None:
+        identity["stars"] = stars_record
     if cloud_record is not None:
         identity["cloud"] = cloud_record
     if pattern_record is not None:
@@ -3333,7 +3514,7 @@ def run_effects(
         manifest,
         **result,
         complete=True,
-        schema_version=3 if cloud_record is not None else 2,
+        schema_version=revision_schema_for_effects(effect_records),
         files=files,
         assets=assets,
         parent_manifest_sha256=digest(parent_bytes),
@@ -3354,6 +3535,7 @@ def run_effects(
             texture_record,
             mist_record,
             cloud_record,
+            stars_record,
         )
     )
     if validated_appearance:
@@ -3377,10 +3559,12 @@ def run_effects(
         if (
             validated_appearance
             and destination.exists()
-            and (isinstance(error, OSError) or mist_changed or cloud_changed)
+            and (isinstance(error, OSError) or mist_changed or cloud_changed or stars_changed)
         ):
             effect_name = (
-                "Mist"
+                "Stars"
+                if stars_changed
+                else "Mist"
                 if mist_changed
                 else "Cloud"
                 if cloud_changed
@@ -3401,7 +3585,9 @@ def run_effects(
                 if isinstance(error, ProjectError)
                 else "publication durability unconfirmed"
             )
-            original_diagnosis = f" ({error})" if mist_changed or cloud_changed else ""
+            original_diagnosis = (
+                f" ({error})" if mist_changed or cloud_changed or stars_changed else ""
+            )
             raise ProjectError(
                 f"{effect_name} {publication_status}: visible revision {destination}"
                 f"{original_diagnosis}. "
@@ -3420,7 +3606,7 @@ def run_effects(
                 "base_manifest_sha256": digest(parent_bytes),
                 "revision_manifest_sha256": digest(_json_bytes(new_manifest)),
             }
-            if mist_changed or cloud_changed or pattern_changed
+            if mist_changed or cloud_changed or stars_changed or pattern_changed
             else {}
         ),
     )

@@ -142,13 +142,18 @@ def test_pattern_generate_preview_and_saved_comparison(tmp_path, style, shape_co
 
 def test_pattern_preview_checks_native_allocation_before_render(tmp_path, monkeypatch):
     project, _, _, lit, _ = lit_project(tmp_path)
-    native_wh = (8000, 5000)
+    native_wh = (6, 4)
+    monkeypatch.setattr(viewer, "_PATTERN_PREVIEW_MAX_BYTES", 16 * 1024**2 + 6 * 1024)
     rendered = []
     with running(project) as server:
-        binding = {"revision": lit["revision"]}
-        monkeypatch.setattr(
-            server, "_pattern_target", lambda data, fields: (binding, native_wh, {})
-        )
+        snapshot = server.snapshot()
+        row = next(row for row in snapshot["revisions"] if row["revision"] == lit["revision"])
+        binding = {
+            "revision": row["revision"],
+            "revision_manifest_sha256": row["revision_manifest_sha256"],
+            "inputs_digest": snapshot["inputs_digest"],
+            "developed_id": snapshot["developed_id"],
+        }
 
         def render(path, **options):
             rendered.append(path)
@@ -161,9 +166,9 @@ def test_pattern_preview_checks_native_allocation_before_render(tmp_path, monkey
         assert status == 400, payload
         assert "smaller crop" in json.loads(payload)["error"]
         assert rendered == []
-        status, _, _ = http(server, route, "POST", dict(request, crop_xyxy=[0, 0, 512, 512]))
+        status, _, _ = http(server, route, "POST", dict(request, crop_xyxy=[0, 0, 2, 2]))
         assert status == 200
-        assert rendered == [f"/image/result/{lit['revision']}/0,0,512,512"]
+        assert rendered == [f"/image/result/{lit['revision']}/0,0,2,2"]
 
 
 def test_pattern_preview_budget_includes_visible_saved_cloud(tmp_path, monkeypatch):

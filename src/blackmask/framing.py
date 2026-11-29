@@ -1,13 +1,14 @@
 """Exact presentation padding; all source coordinates remain native."""
 
 import json
+import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
-from .assets import saved_asset
+from .assets import pillow_mask_decode_bytes, saved_asset
 from .cloud import CloudOperands, CloudProjector, cloud_visible
 from .mist import ROWS_PER_CHUNK, MistOperands, blend_mist_into_result, sample_mist_density
 from .pixel_math import result_rgb8
@@ -21,6 +22,19 @@ from .project import (
     digest,
     project_lock,
     read_project,
+)
+from .stars import (
+    STARS_MAX_VISITS,
+    STARS_TILE_SIZE,
+    StarsOperands,
+    StarsSettings,
+    StarViewport,
+    blend_stars_into_result,
+    estimate_stars_resources,
+    particles_active,
+    relief_active,
+    star_lock_footprints,
+    stars_active,
 )
 
 
@@ -196,6 +210,80 @@ def frame_transparent(native_rgba8: np.ndarray, margins: Margins) -> np.ndarray:
     return result
 
 
+def _margin_viewport(native_size: tuple[int, int], margins: Margins, max_edge: int) -> StarViewport:
+    width, height, rectangle = framed_geometry(native_size, margins)
+    if type(max_edge) is not int or not 1 <= max_edge <= 1600:
+        raise ValueError("Preview maximum edge must be an integer from 1 to 1600")
+    longest = max(width, height)
+    display = tuple(max(1, side * min(max_edge, longest) // longest) for side in (width, height))
+    return StarViewport(
+        (display[0], display[1]),
+        (-rectangle[0], -rectangle[1]),
+        (width / display[0], height / display[1]),
+    )
+
+
+def preflight_margin_stars(
+    native_wh: tuple[int, int],
+    margins: Margins,
+    settings: StarsSettings,
+    *,
+    max_edge: int = 1600,
+    retained_bytes: int = 0,
+    additional_native_bytes: int = 0,
+    decode_protection: bool = True,
+) -> tuple[StarViewport, int]:
+    """Return the admitted display viewport and combined native/projected work."""
+    from .export import preflight_native_stars
+
+    viewport = _margin_viewport(native_wh, margins, max_edge)
+    if not stars_active(settings):
+        return viewport, 0
+    native_pixels = native_wh[0] * native_wh[1]
+    retained = retained_bytes + 6 * native_pixels  # ordinary pre-particle native base
+    extra = additional_native_bytes
+    if decode_protection:
+        estimate_stars_resources(
+            dict(settings, enabled=False),
+            native_wh,
+            viewport,
+            retained_bytes=retained_bytes,
+            additional_native_bytes=extra + pillow_mask_decode_bytes(native_wh, "L") + 2**20,
+        )
+        extra += native_pixels
+    native_work = 0
+    if relief_active(settings):
+        # Includes both the new relieved base and temporary relieved foreground.
+        native_work = preflight_native_stars(
+            dict(settings, star_count=0),
+            native_wh,
+            StarViewport(native_wh, (0, 0), (1, 1)),
+            retained_bytes=retained,
+            additional_native_bytes=extra,
+        )
+        extra += 6 * native_pixels  # second base remains for point sampling
+    if particles_active(settings):
+        extra += 6 * math.prod(viewport.output_size_wh)
+    estimate = estimate_stars_resources(
+        settings,
+        native_wh,
+        viewport,
+        retained_bytes=retained,
+        additional_native_bytes=extra,
+        relief_sampling="native-sample",
+    )
+    total_visits = (
+        native_work
+        + estimate.profile_visits
+        + estimate.alpha_intersections
+        + estimate.relief_cell_visits
+        + estimate.lock_pixel_visits
+    )
+    if total_visits > STARS_MAX_VISITS:
+        raise ProjectError("Stars margin preview exceeds 100 million work visits")
+    return viewport, total_visits
+
+
 def framing_preview(
     native_rgb16: np.ndarray,
     background_rgb16: np.ndarray | None,
@@ -205,10 +293,10 @@ def framing_preview(
     mist: MistOperands | None = None,
     cloud: CloudOperands | None = None,
     dither_alpha16: np.ndarray | None = None,
+    stars: StarsOperands | None = None,
+    relieved_native_rgb16: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, object]]:
-    """Sample the virtual presentation canvas using only bounded display-row scratch."""
-    if type(max_edge) is not int or not 1 <= max_edge <= 1600:
-        raise ValueError("Preview maximum edge must be an integer from 1 to 1600")
+    """Point-sample the layout; integrate active particles on the bounded display before RGB8."""
     if (
         not isinstance(native_rgb16, np.ndarray)
         or native_rgb16.dtype != np.uint16
@@ -230,9 +318,38 @@ def framing_preview(
         or dither_alpha16.shape != native_rgb16.shape[:2]
     ):
         raise ValueError("Framing preview dither requires aligned native alpha16 and backdrop")
-    longest = max(width, height)
-    display_width = max(1, width * min(max_edge, longest) // longest)
-    display_height = max(1, height * min(max_edge, longest) // longest)
+    footprints = None
+    particle_base = None
+    if stars is not None and stars_active(stars.settings):
+        if (
+            stars.native_size_wh != (source_width, source_height)
+            or stars.size_wh != stars.native_size_wh
+        ):
+            raise ProjectError("Margin Stars requires aligned full native operands")
+        viewport, _ = preflight_margin_stars(
+            stars.native_size_wh,
+            margins,
+            stars.settings,
+            max_edge=max_edge,
+            decode_protection=False,
+            additional_native_bytes=stars.protection.nbytes,
+            retained_bytes=stars.alpha16.nbytes,
+        )
+        if relief_active(stars.settings):
+            if (
+                relieved_native_rgb16 is None
+                or relieved_native_rgb16.dtype != np.uint16
+                or relieved_native_rgb16.shape != native_rgb16.shape
+            ):
+                raise ProjectError(
+                    "Margin Stars relief requires both aligned pre-particle RGB16 composites"
+                )
+            footprints = star_lock_footprints(stars.native_size_wh, viewport)
+        if particles_active(stars.settings):
+            particle_base = np.empty((*viewport.output_size_wh[::-1], 3), np.uint16)
+    else:
+        viewport = _margin_viewport((source_width, source_height), margins, max_edge)
+    display_width, display_height = viewport.output_size_wh
     x0, y0, _, _ = rectangle
     source_x = (2 * np.arange(display_width) + 1) * width // (2 * display_width) - x0
     inside_x = (source_x >= 0) & (source_x < source_width)
@@ -246,6 +363,18 @@ def framing_preview(
     projector = (
         CloudProjector(cloud) if cloud is not None and cloud_visible(cloud.settings) else None
     )
+
+    def encode_row(row_index: int, row: np.ndarray) -> None:
+        backdrop = None
+        if dither_alpha16 is not None:
+            source_y = (2 * row_index + 1) * height // (2 * display_height) - y0
+            backdrop = np.ones((1, display_width), dtype=bool)
+            if 0 <= source_y < source_height:
+                backdrop[0, inside_x] = dither_alpha16[source_y, source_x[inside_x]] == 0
+        pixels[row_index] = result_rgb8(
+            row[None], backdrop_only=backdrop, origin_xy=(0, row_index)
+        )[0]
+
     for row_index in range(display_height):
         source_y = (2 * row_index + 1) * height // (2 * display_height) - y0
         row = (
@@ -256,6 +385,22 @@ def framing_preview(
         inside_y = 0 <= source_y < source_height
         if inside_y:
             row[inside_x] = native_rgb16[source_y, source_x[inside_x]]
+            if footprints is not None and stars is not None and relieved_native_rgb16 is not None:
+                # A sampled pixel can be unlocked while another native cell in
+                # its display footprint is locked. Query only changed samples.
+                for left in range(0, display_width, STARS_TILE_SIZE):
+                    right = min(left + STARS_TILE_SIZE, display_width)
+                    span = slice(left, right)
+                    relieved = relieved_native_rgb16[source_y, clipped_x[span]]
+                    changing = inside_x[span] & np.any(relieved != row[span], axis=1)
+                    if changing.any():
+                        blocked = footprints.blocked(
+                            stars.protection,
+                            (left, row_index, right, row_index + 1),
+                            candidates=changing[None],
+                        )
+                        changing &= ~blocked[0]
+                        row[span][changing] = relieved[changing]
         if (
             projector is not None
             or mist is not None
@@ -272,14 +417,20 @@ def framing_preview(
                 if mist is not None and mist.settings["enabled"] and mist.settings["density"]:
                     _blend_margin_mist(margin_row, mist, source_x[exterior], np.array([source_y]))
                 row[exterior] = margin_row[0]
-        backdrop = None
-        if dither_alpha16 is not None:
-            backdrop = np.ones((1, display_width), dtype=bool)
-            if inside_y:
-                backdrop[0, inside_x] = dither_alpha16[source_y, source_x[inside_x]] == 0
-        pixels[row_index] = result_rgb8(
-            row[None], backdrop_only=backdrop, origin_xy=(0, row_index)
-        )[0]
+        if particle_base is None:
+            encode_row(row_index, row)
+        else:
+            particle_base[row_index] = row
+    if particle_base is not None and stars is not None:
+        del footprints  # The particle pass builds its own optical axes.
+        # The native bases already include relief. Its output lock checks finished
+        # above, so the remaining pass admits and evaluates particles alone.
+        particle_settings = dict(
+            stars.settings, relief=dict(stars.settings["relief"], enabled=False)
+        )
+        blend_stars_into_result(particle_base, replace(stars, settings=particle_settings), viewport)
+        for row_index, row in enumerate(particle_base):
+            encode_row(row_index, row)
     return pixels, {
         "source_dimensions_wh": [source_width, source_height],
         "output_dimensions_wh": [width, height],

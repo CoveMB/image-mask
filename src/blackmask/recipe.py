@@ -43,8 +43,14 @@ class Recipe:
     mist: dict[str, Any] | None = None
     background_pattern: "PatternSettings | None" = None
     cloud: dict[str, Any] | None = None
+    stars: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        stars = {}
+        if self.stars is not None:
+            from .stars_store import stars_settings_to_recipe
+
+            stars["stars"] = stars_settings_to_recipe(self.stars)
         return {
             "schema_version": 2,
             "developed_id": self.developed_id,
@@ -72,6 +78,7 @@ class Recipe:
             **({"local_texture": self.local_texture} if self.local_texture is not None else {}),
             **({"mist": self.mist} if self.mist is not None else {}),
             **({"cloud": self.cloud} if self.cloud is not None else {}),
+            **stars,
             **(
                 {"background_pattern": self.background_pattern}
                 if self.background_pattern is not None
@@ -102,6 +109,7 @@ class Recipe:
                 "local_texture",
                 "mist",
                 "cloud",
+                "stars",
                 "background_pattern",
             }
             != set(expected)
@@ -162,6 +170,13 @@ class Recipe:
             if dimensions_wh is None:
                 raise ValueError("Native dimensions required to validate Mist recipe")
             mist = validate_mist_settings(value["mist"], *dimensions_wh)
+        stars = None
+        if "stars" in value:
+            from .stars_store import stars_settings_from_recipe
+
+            if dimensions_wh is None:
+                raise ValueError("Native dimensions required to validate Stars recipe")
+            stars = stars_settings_from_recipe(value["stars"], dimensions_wh)
         cloud = None
         if "cloud" in value:
             from .cloud import validate_cloud_settings
@@ -248,4 +263,5 @@ class Recipe:
             mist,
             background_pattern,
             cloud,
+            stars,
         )

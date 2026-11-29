@@ -1,0 +1,883 @@
+"""Strict ingress, immutable operands and inheritance witnesses for photo-specific Stars."""
+
+import codecs
+import hashlib
+import json
+import math
+import re
+import sys
+import tomllib
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from functools import lru_cache
+from itertools import chain
+from pathlib import Path
+from typing import Any, BinaryIO
+
+import numpy as np
+
+from .assets import (
+    _checksum,
+    logical_revision_path,
+    open_mask_pixels,
+    pillow_mask_decode_bytes,
+    revision_asset,
+    revision_hashes,
+    stage_asset,
+)
+from .guidance import _region_mask, _region_parts, validate_guides
+from .mist import PROTECTION_ROLE
+from .project import (
+    ProjectError,
+    _asset,
+    _file_signature,
+    _json_bytes,
+    _read_json,
+    digest,
+    revision_schema_for_effects,
+)
+from .stars import (
+    STARS_ALGORITHM,
+    StarsOperands,
+    make_star_catalog,
+    stars_active,
+    validate_stars_settings,
+)
+
+MAX_STARS_REQUEST_BYTES = 65_536
+SETTINGS_ROLE = "stars/settings.json"
+ALPHA_ROLE = "base_alpha16.png"
+_KINDS = ("prepare", "effects", "matte", "repair")
+_RECORD_FIELDS = {
+    "schema_version",
+    "algorithm",
+    "developed_id",
+    "width",
+    "height",
+    "settings",
+    "settings_sha256",
+    "alpha_sha256",
+    "protection_sha256",
+}
+
+
+def parse_stars_json(raw: bytes, *, bounded: bool = True) -> dict[str, Any]:
+    if bounded and len(raw) > MAX_STARS_REQUEST_BYTES:
+        raise ProjectError("Stars JSON exceeds 65536 bytes")
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ProjectError("Duplicate Stars JSON field")
+        return value
+
+    def finite(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ProjectError("Nonfinite Stars JSON number")
+        return value
+
+    try:
+        value = json.loads(raw, object_pairs_hook=unique, parse_float=finite, parse_constant=finite)
+    except ProjectError:
+        raise
+    except (ValueError, RecursionError) as error:
+        raise ProjectError("Invalid Stars JSON") from error
+    if not isinstance(value, dict):
+        raise ProjectError("Stars JSON must be an object")
+    return value
+
+
+def read_stars_request_bytes(path: Path) -> bytes:
+    with path.open("rb") as stream:
+        return stream.read(MAX_STARS_REQUEST_BYTES + 1)
+
+
+def validate_stars_request(value: Any, native_size_wh: tuple[int, int]) -> dict[str, Any]:
+    if isinstance(value, dict):
+        if set(value) == {"action"} and value["action"] == "disable":
+            return {"action": "disable"}
+        if set(value) == {"action", "settings"} and value["action"] == "apply":
+            return {
+                "action": "apply",
+                "settings": validate_stars_settings(value["settings"], native_size_wh),
+            }
+    raise ProjectError("Stars requires Apply with complete settings or Disable alone")
+
+
+def validate_stars_operation(operation: Any, native_size_wh: tuple[int, int]) -> dict[str, Any]:
+    """Validate the full saved or incoming schema-2 envelope before using its settings."""
+    if (
+        not isinstance(operation, dict)
+        or set(operation)
+        != {
+            "schema_version",
+            "kind",
+            "developed_id",
+            "base_revision",
+            "inputs_digest",
+            "scope_xyxy",
+            "candidate_comparison",
+            "stars",
+        }
+        or type(operation["schema_version"]) is not int
+        or operation["schema_version"] != 2
+        or operation["kind"] != "effects"
+        or type(operation["candidate_comparison"]) is not bool
+        or not isinstance(operation["base_revision"], str)
+        or not re.fullmatch(r"rev-[0-9]{3,}", operation["base_revision"])
+        or any(
+            not isinstance(operation[name], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", operation[name])
+            for name in ("developed_id", "inputs_digest")
+        )
+    ):
+        raise ProjectError("Stars requires an exclusive schema-2 effects operation")
+    scope = operation["scope_xyxy"]
+    if (
+        not isinstance(scope, list)
+        or any(type(v) is not int for v in scope)
+        or scope != [0, 0, *native_size_wh]
+    ):
+        raise ProjectError("Stars scope must cover the full native image")
+    return validate_stars_request(operation["stars"], native_size_wh)
+
+
+def stars_settings_to_recipe(settings: dict[str, Any]) -> dict[str, Any]:
+    """TOML has no null; only the two explicitly nullable oval keys may be omitted."""
+    relief = dict(settings["relief"])
+    for key in ("lift_oval", "shade_oval"):
+        if relief[key] is None:
+            del relief[key]
+    return dict(settings, relief=relief)
+
+
+def stars_settings_from_recipe(value: Any, native_size_wh: tuple[int, int]) -> dict[str, Any]:
+    if isinstance(value, dict) and isinstance(value.get("relief"), dict):
+        value = dict(value, relief={"lift_oval": None, "shade_oval": None, **value["relief"]})
+    return validate_stars_settings(value, native_size_wh)
+
+
+def validate_stars_bindings(directory: Path, manifest: dict[str, Any]) -> None:
+    expected = {SETTINGS_ROLE} if "stars" in manifest else set()
+    namespace = directory / "stars"
+    local = set()
+    if namespace.exists() or namespace.is_symlink():
+        if not expected or namespace.is_symlink() or not namespace.is_dir():
+            raise ProjectError("Invalid saved Stars namespace")
+        for member in namespace.iterdir():
+            if member.is_symlink() or not member.is_file():
+                raise ProjectError("Invalid saved Stars member")
+            local.add(f"stars/{member.name}")
+    for group, roles in (("files", expected), ("assets", set())):
+        names = manifest.get(group)
+        if not isinstance(names, dict):
+            raise ProjectError("Invalid saved Stars revision roles")
+        declared = set()
+        for name in names:
+            try:
+                relative = logical_revision_path(name)
+            except ProjectError as error:
+                raise ProjectError("Invalid saved Stars revision asset path") from error
+            if relative.parts[0] == "stars":
+                declared.add(name)
+        if declared != roles:
+            raise ProjectError("Missing, unknown or unbound saved Stars roles")
+    if local != expected:
+        raise ProjectError("Missing or unknown saved Stars members")
+
+
+def _bound_guides(
+    project: Path, directory: Path, manifest: dict[str, Any], size: tuple[int, int]
+) -> dict[str, Any]:
+    raw = revision_asset(project, directory, manifest, "guides.json").read_bytes()
+    if digest(raw) != manifest["files"].get("guides.json"):
+        raise ProjectError("Invalid Stars guide byte binding")
+    return validate_guides(json.loads(raw), manifest["developed_id"], *size)
+
+
+def _lock_shapes(guides: dict[str, Any]) -> set[bytes]:
+    # Categorical support depends on native geometry, independently of guide IDs,
+    # ordering and which saved alpha supplied a lock's retained pixel values.
+    return {
+        _json_bytes({k: v for k, v in region.items() if k not in {"id", "role", "revision"}})
+        for region in guides["regions"]
+        if region["role"] == "lock"
+    }
+
+
+_MAX_HISTORY_VISITS = 100_000_000
+_HISTORY_TILE = 512
+type RasterKey = tuple[str, str, str]
+
+
+def _tiles(size: tuple[int, int]) -> Iterator[tuple[int, int, int, int]]:
+    width, height = size
+    for top in range(0, height, _HISTORY_TILE):
+        for left in range(0, width, _HISTORY_TILE):
+            yield left, top, min(left + _HISTORY_TILE, width), min(top + _HISTORY_TILE, height)
+
+
+@lru_cache(maxsize=128)
+def _verify_equal_protection(
+    first: Path,
+    first_signature: tuple[int, ...],
+    second: Path,
+    second_signature: tuple[int, ...],
+    size: tuple[int, int],
+) -> None:
+    """Hash-validated PNGs may encode the same categorical pixels differently."""
+    with open_mask_pixels(first) as old, open_mask_pixels(second) as new:
+        if old.size != size or new.size != size or old.mode != "L" or new.mode != "L":
+            raise ProjectError("Invalid Stars historical protection precision or dimensions")
+        for box in _tiles(size):
+            if old.crop(box).tobytes() != new.crop(box).tobytes():
+                raise ProjectError("Stars protection changed with unchanged lock geometry")
+    if _file_signature(first) != first_signature or _file_signature(second) != second_signature:
+        raise ProjectError("Stars protection changed while checking native pixels")
+
+
+@lru_cache(maxsize=128)
+def _verify_changed_protection(
+    path: Path,
+    signature: tuple[int, ...],
+    guide_path: Path,
+    guide_hash: str,
+    developed_id: str,
+    size: tuple[int, int],
+) -> None:
+    raw = guide_path.read_bytes()
+    if digest(raw) != guide_hash:
+        raise ProjectError("Stars guide bytes changed while verifying protection")
+    guides = validate_guides(json.loads(raw), developed_id, *size)
+    locks = [item for item in guides["regions"] if item["role"] == "lock"]
+    with open_mask_pixels(path) as current:
+        if current.size != size or current.mode != "L":
+            raise ProjectError("Invalid Stars historical protection precision or dimensions")
+        for box in _tiles(size):
+            left, top, right, bottom = box
+            expected = np.zeros((bottom - top, right - left), dtype=bool)
+            for region in locks:
+                _region_mask(region, *size, bounds=box, out=expected)
+            if not np.array_equal(expected, np.asarray(current.crop(box)) != 0):
+                raise ProjectError(
+                    "Stars protection disagrees with the current guide-lock geometry"
+                )
+    if _file_signature(path) != signature:
+        raise ProjectError("Stars protection changed while checking current guides")
+
+
+@dataclass
+class _HistoryVerification:
+    """Collect native operand reads during text validation; admit the whole walk before decode."""
+
+    project: Path
+    size: tuple[int, int]
+    current_protection: dict[str, str] | None
+    visits: int = 0
+    rasters: dict[RasterKey, Path] = field(default_factory=dict)
+    equal_masks: set[tuple[RasterKey, RasterKey]] = field(default_factory=set)
+    changed_masks: dict[tuple[RasterKey, str], tuple[Path, str]] = field(default_factory=dict)
+
+    def charge(self, visits: int, live_bytes: int) -> None:
+        self.visits += visits
+        if self.visits > _MAX_HISTORY_VISITS or live_bytes > 512 * 2**20:
+            raise ProjectError(
+                "Stars historical protection verification exceeds its work/memory budget"
+            )
+
+    def bind(self, directory: Path, manifest: dict[str, Any], role: str) -> RasterKey:
+        reference = manifest["assets"][role]
+        key = (role, reference["path"], reference["sha256"])
+        if directory.name.startswith(".") and (directory / role).is_file():
+            raise ProjectError("Unsealed local raster obscures the saved Stars binding")
+        if key not in self.rasters:
+            self.rasters[key] = directory
+            # The tip's ordinary categorical role check is already baseline. Each different
+            # historical L mask can require a cold Pillow decode and a tiled categorical scan.
+            if role == PROTECTION_ROLE and reference != self.current_protection:
+                pixels = self.size[0] * self.size[1]
+                self.charge(
+                    pixels,
+                    pillow_mask_decode_bytes(self.size, "L", numpy_copy=False)
+                    + 16 * _HISTORY_TILE**2
+                    + 4 * 2**20,
+                )
+        return key
+
+    def prepare_edge(
+        self, directory: Path, manifest: dict[str, Any], parent_dir: Path, donor: dict[str, Any]
+    ) -> None:
+        current_key = self.bind(directory, manifest, PROTECTION_ROLE)
+        parent_key = self.bind(parent_dir, donor, PROTECTION_ROLE)
+        current_guides = _bound_guides(self.project, directory, manifest, self.size)
+        old_guides = _bound_guides(self.project, parent_dir, donor, self.size)
+        width, height = self.size
+        pixels = width * height
+        if _lock_shapes(current_guides) == _lock_shapes(old_guides):
+            comparison = (parent_key, current_key)
+            if current_key != parent_key and comparison not in self.equal_masks:
+                self.charge(
+                    2 * pixels,
+                    2 * pillow_mask_decode_bytes(self.size, "L", numpy_copy=False) + 4 * 2**20,
+                )
+                self.equal_masks.add(comparison)
+            return
+        # Reconstruct even when a changed guide retained the same PNG reference.
+        guide_hash = manifest["files"]["guides.json"]
+        witness = (current_key, guide_hash)
+        if witness in self.changed_masks:
+            return
+        tiles_count = ((width + _HISTORY_TILE - 1) // _HISTORY_TILE) * (
+            (height + _HISTORY_TILE - 1) // _HISTORY_TILE
+        )
+        # The single decoded L image remains live while canonical segment arithmetic owns
+        # its bounded integer/float64 coordinate, distance, boolean and comparison tiles.
+        self.charge(
+            pixels,
+            pillow_mask_decode_bytes(self.size, "L", numpy_copy=False)
+            + 96 * _HISTORY_TILE**2
+            + 4 * 2**20,
+        )
+        for region in current_guides["regions"]:
+            if region["role"] == "lock":
+                for (x0, y0, x1, y1), _ in _region_parts(region, width, height):
+                    self.charge((x1 - x0) * (y1 - y0) + tiles_count, 0)
+        self.changed_masks[witness] = (directory / "guides.json", manifest["developed_id"])
+
+    def verify(self) -> None:
+        paths: dict[RasterKey, tuple[Path, tuple[int, ...]]] = {}
+        for key, directory in self.rasters.items():
+            role, name, checksum = key
+            manifest = {"assets": {role: {"path": name, "sha256": checksum}}}
+            signature = _file_signature(_asset(self.project, name))
+            path = revision_asset(self.project, directory, manifest, role)
+            if _file_signature(path) != signature:
+                raise ProjectError("Stars native operand changed while resolving its role")
+            paths[key] = (path, signature)
+        for first, second in self.equal_masks:
+            _verify_equal_protection(*paths[first], *paths[second], self.size)
+        for (key, guide_hash), (guide_path, developed_id) in self.changed_masks.items():
+            _verify_changed_protection(*paths[key], guide_path, guide_hash, developed_id, self.size)
+        if any(_file_signature(path) != signature for path, signature in paths.values()):
+            raise ProjectError("Stars native operand changed during historical verification")
+
+
+def _record_settings(
+    project: Path,
+    directory: Path,
+    manifest: dict[str, Any],
+    size: tuple[int, int],
+    checks: _HistoryVerification,
+) -> dict[str, Any] | None:
+    validate_stars_bindings(directory, manifest)
+    prepared = manifest.get("kind") == "prepare"
+    recipe_raw = revision_asset(project, directory, manifest, "recipe.toml").read_bytes()
+    if digest(recipe_raw) != manifest["files"].get("recipe.toml"):
+        raise ProjectError("Saved revision hash mismatch: Stars recipe.toml")
+    recipe = tomllib.loads(recipe_raw.decode())
+    if prepared:
+        _bound_guides(project, directory, manifest, size)
+        if "stars" in recipe:
+            stars_settings_from_recipe(recipe["stars"], size)
+    if "stars" not in manifest:
+        if not prepared and "stars" in recipe:
+            raise ProjectError("Unbound saved Stars recipe settings")
+        return None
+    record = manifest["stars"]
+    if (
+        not isinstance(record, dict)
+        or set(record) != _RECORD_FIELDS
+        or type(record["schema_version"]) is not int
+        or record["schema_version"] != 1
+        or record["algorithm"] != STARS_ALGORITHM
+        or record["developed_id"] != manifest["developed_id"]
+        or type(record["width"]) is not int
+        or type(record["height"]) is not int
+        or (record["width"], record["height"]) != size
+        or manifest.get("kind") not in _KINDS
+    ):
+        raise ProjectError("Invalid saved Stars identity, dimensions, algorithm or schema")
+    settings = validate_stars_settings(record["settings"], size)
+    raw = read_stars_request_bytes(revision_asset(project, directory, manifest, SETTINGS_ROLE))
+    hashes = revision_hashes(manifest)
+    if (
+        raw != _json_bytes(settings)
+        or raw != _json_bytes(record["settings"])
+        or record["settings_sha256"] != digest(raw)
+        or record["settings_sha256"] != hashes.get(SETTINGS_ROLE)
+    ):
+        raise ProjectError("Invalid canonical saved Stars settings or hash")
+    roles = [(PROTECTION_ROLE, "protection_sha256")]
+    if prepared:
+        if record["alpha_sha256"] is not None:
+            raise ProjectError("Prepared Stars must have a null alpha binding")
+    else:
+        roles.append((ALPHA_ROLE, "alpha_sha256"))
+        if _json_bytes(stars_settings_from_recipe(recipe.get("stars"), size)) != raw:
+            raise ProjectError("Stars effective recipe and saved settings differ")
+    for role, key in roles:
+        if role not in manifest["assets"] or record[key] != hashes[role]:
+            raise ProjectError(f"Stars operand differs from the saved {role} binding")
+        checks.bind(directory, manifest, role)
+    return settings
+
+
+_REVIEW_EFFECT_KEYS = frozenset({"stars", "mist", "background_pattern"})
+_MAX_EFFECT_KEY_LENGTH = max(map(len, _REVIEW_EFFECT_KEYS))
+
+
+def _large_json_tokens(characters: Iterator[str]) -> Iterator[str]:
+    """Classify JSON tokens without retaining long keys, strings or numeric literals."""
+    c = next(characters, "")
+    while c:
+        if c in " \r\n\t":
+            c = next(characters, "")
+            continue
+        if c in "{}[],:":
+            yield c
+        elif c == '"':
+            short_literal: list[str] | None = []
+            for c in characters:
+                if c == '"':
+                    break
+                if c == "\\":
+                    c = next(characters, "")
+                    if c == "u":
+                        digits = "".join(next(characters, "") for _ in range(4))
+                        if not re.fullmatch("[0-9a-fA-F]{4}", digits):
+                            raise ProjectError("Invalid saved request Unicode escape")
+                        c = chr(int(digits, 16))
+                    elif c and c in '"\\/bfnrt':
+                        # None of these escapes can spell part of a recognized effect key.
+                        c = "\x00"
+                    else:
+                        raise ProjectError("Invalid saved request string escape")
+                elif ord(c) < 32:
+                    raise ProjectError("Invalid control character in saved request")
+                if short_literal is not None:
+                    if len(short_literal) == _MAX_EFFECT_KEY_LENGTH:
+                        short_literal = None
+                    else:
+                        short_literal.append(c)
+            else:
+                raise ProjectError("Incomplete saved request string")
+            literal = "".join(short_literal) if short_literal is not None else ""
+            yield literal if literal in _REVIEW_EFFECT_KEYS else "string"
+        elif c == "-" or c in "0123456789":
+            if c == "-":
+                c = next(characters, "")
+                if c == "I":
+                    if "".join(next(characters, "") for _ in range(7)) != "nfinity":
+                        raise ProjectError("Invalid saved request number")
+                    yield "scalar"
+                    c = next(characters, "")
+                    continue
+            integer_digits = 0
+            if c == "0":
+                integer_digits = 1
+                c = next(characters, "")
+            elif c and c in "123456789":
+                while c and c in "0123456789":
+                    integer_digits += 1
+                    c = next(characters, "")
+            else:
+                raise ProjectError("Invalid saved request number")
+            if c == ".":
+                integer_digits = 0
+                c = next(characters, "")
+                if not c or c not in "0123456789":
+                    raise ProjectError("Invalid saved request fraction")
+                while c and c in "0123456789":
+                    c = next(characters, "")
+            if c and c in "eE":
+                integer_digits = 0
+                c = next(characters, "")
+                if c and c in "+-":
+                    c = next(characters, "")
+                if not c or c not in "0123456789":
+                    raise ProjectError("Invalid saved request exponent")
+                while c and c in "0123456789":
+                    c = next(characters, "")
+            digit_limit = sys.get_int_max_str_digits()
+            if digit_limit and integer_digits > digit_limit:
+                raise ProjectError("Saved request integer exceeds the configured digit limit")
+            yield "scalar"
+            continue
+        else:
+            # The original generic JSON decoder accepts these nonfinite constants.
+            suffix = {"t": "rue", "f": "alse", "n": "ull", "N": "aN", "I": "nfinity"}.get(c)
+            if suffix is None or "".join(next(characters, "") for _ in suffix) != suffix:
+                raise ProjectError("Invalid saved request literal")
+            yield "scalar"
+        c = next(characters, "")
+
+
+def _large_effect_request_keys(
+    stream: BinaryIO, prefix: bytes, expected_hash: str
+) -> frozenset[str]:
+    """Hash and classify the same bounded reads, including escaped and late top-level keys."""
+    checksum = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder(json.detect_encoding(prefix))(errors="surrogatepass")
+
+    def decoded_chunks() -> Iterator[str]:
+        data = prefix
+        while data:
+            checksum.update(data)
+            yield decoder.decode(data)
+            data = stream.read(MAX_STARS_REQUEST_BYTES)
+        yield decoder.decode(b"", final=True)
+
+    tokens = _large_json_tokens(chain.from_iterable(decoded_chunks()))
+    if next(tokens, None) != "{":
+        raise ProjectError("Saved effects request must be a JSON object")
+    # Each open container retains only its parser state, bounded like the original
+    # recursive generic JSON decoder. No decoded payload is constructed.
+    stack = ["object-first"]
+    keys: set[str] = set()
+    for token in tokens:
+        if not stack:
+            raise ProjectError("Trailing saved request JSON")
+        state = stack[-1]
+        if state in ("object-first", "key"):
+            if state == "object-first" and token == "}":
+                stack.pop()
+            elif token == "string" or token in _REVIEW_EFFECT_KEYS:
+                if len(stack) == 1 and token in _REVIEW_EFFECT_KEYS:
+                    if token == "stars":
+                        # A positive classification always rejects this oversized body.
+                        # Do not read its remaining bytes, even for the checksum.
+                        raise ProjectError("Stars JSON exceeds 65536 bytes")
+                    keys.add(token)
+                stack[-1] = "colon"
+            else:
+                raise ProjectError("Invalid saved request object key")
+        elif state == "colon":
+            if token != ":":
+                raise ProjectError("Missing saved request colon")
+            stack[-1] = "object-value"
+        elif state in ("object-end", "array-end"):
+            if token == ("}" if state == "object-end" else "]"):
+                stack.pop()
+            elif token == ",":
+                stack[-1] = "key" if state == "object-end" else "array-value"
+            else:
+                raise ProjectError("Invalid saved request separator")
+        elif state == "array-first" and token == "]":
+            stack.pop()
+        else:
+            stack[-1] = "object-end" if state == "object-value" else "array-end"
+            if token in ("{", "["):
+                if len(stack) >= sys.getrecursionlimit():
+                    raise ProjectError("Saved request nesting is too deep")
+                stack.append("object-first" if token == "{" else "array-first")
+            elif token not in ("scalar", "string") and token not in _REVIEW_EFFECT_KEYS:
+                raise ProjectError("Invalid saved request value")
+    if stack or checksum.hexdigest() != expected_hash:
+        raise ProjectError("Incomplete or changed saved effects request")
+    return frozenset(keys)
+
+
+def _read_retained_effect_request(
+    path: Path,
+    expected_sha256: str,
+    *,
+    known_stars: bool = False,
+) -> tuple[frozenset[str], dict[str, Any] | None]:
+    """Return hash-attested key classification and the small strict Stars envelope, if present."""
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_STARS_REQUEST_BYTES + 1)
+        if len(raw) > MAX_STARS_REQUEST_BYTES:
+            if known_stars:
+                raise ProjectError("Stars JSON exceeds 65536 bytes")
+            return _large_effect_request_keys(stream, raw, expected_sha256), None
+    if digest(raw) != expected_sha256:
+        raise ProjectError("Changed saved effects request hash")
+    generic = json.loads(raw)
+    if not isinstance(generic, dict):
+        raise ProjectError("Invalid saved effects request")
+    keys = _REVIEW_EFFECT_KEYS.intersection(generic)
+    if known_stars and "stars" not in keys:
+        raise ProjectError("Missing Stars operation in retained request")
+    return keys, parse_stars_json(raw) if "stars" in keys else None
+
+
+def retained_effect_request_keys(path: Path, expected_sha256: str) -> frozenset[str]:
+    """Return only the attested top-level Stars, Mist and Background pattern flags used by review."""
+    try:
+        keys, _ = _read_retained_effect_request(path, expected_sha256)
+        return keys
+    except ProjectError:
+        raise
+    except (OSError, ValueError, RecursionError) as error:
+        raise ProjectError(f"Invalid retained effects request: {error}") from error
+
+
+def _effects_request(
+    project: Path,
+    directory: Path,
+    manifest: dict[str, Any],
+    size: tuple[int, int],
+    *,
+    changed_settings: bool,
+) -> dict[str, Any] | None:
+    path = revision_asset(project, directory, manifest, "request.json")
+    reuse = manifest.get("effects_reuse", {})
+    legacy_null_reuse = reuse is None and "stars" not in manifest and not changed_settings
+    if legacy_null_reuse:
+        reuse = {}
+    if not isinstance(reuse, dict) or not isinstance(reuse.get("request", {}), dict):
+        raise ProjectError("Invalid saved effects reuse request")
+    _, operation = _read_retained_effect_request(
+        path,
+        manifest["files"]["request.json"],
+        known_stars=changed_settings or "stars" in reuse.get("request", {}),
+    )
+    if operation is None:
+        return None
+    if legacy_null_reuse:
+        raise ProjectError("Invalid saved effects reuse request")
+    change = validate_stars_operation(operation, size)
+    if (
+        operation["developed_id"] != manifest["developed_id"]
+        or operation["base_revision"] != manifest.get("parent")
+        or operation["inputs_digest"] != manifest.get("inputs_digest")
+        or operation["scope_xyxy"] != manifest.get("scope_xyxy")
+    ):
+        raise ProjectError("Stars request and saved revision identities differ")
+    return change
+
+
+def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) -> None:
+    source = _read_json(project, "source.json")
+    size = (source["metadata"]["width"], source["metadata"]["height"])
+    checks = _HistoryVerification(project, size, manifest["assets"].get(PROTECTION_ROLE))
+    seen: set[str] = set()
+    while True:
+        revision = manifest["revision"]
+        if revision in seen:
+            raise ProjectError("Cycle in saved Stars inheritance")
+        seen.add(revision)
+        if (
+            manifest.get("developed_id") != source["developed_id"]
+            or type(manifest.get("schema_version")) is not int
+            or manifest["schema_version"] != revision_schema_for_effects(manifest)
+            or manifest.get("complete") is not True
+        ):
+            raise ProjectError("Invalid Stars revision source, schema or completeness")
+        current = _record_settings(project, directory, manifest, size, checks)
+        if current is not None:
+            strict = parse_stars_json((directory / "manifest.json").read_bytes(), bounded=False)
+            if _json_bytes(strict) != _json_bytes(manifest):
+                raise ProjectError("Stars manifest changed during validation")
+        kind = manifest.get("kind")
+        parent = manifest.get("parent")
+        if parent is None:
+            if (
+                current is not None
+                or kind == "effects"
+                or (kind == "prepare" and manifest.get("parent_manifest_sha256") is not None)
+            ):
+                raise ProjectError("Initial prepare cannot inherit Stars without a bound parent")
+            break
+        if (
+            not isinstance(parent, str)
+            or re.fullmatch(r"rev-[0-9]{3,}", parent) is None
+            or parent in seen
+        ):
+            raise ProjectError("Invalid or cyclic Stars parent revision")
+        parent_dir = _asset(project, f"revisions/{parent}")
+        raw = _asset(project, f"revisions/{parent}/manifest.json").read_bytes()
+        donor = json.loads(raw)
+        if not isinstance(donor, dict):
+            raise ProjectError("Invalid Stars parent manifest")
+        change = None
+        if kind == "effects":
+            inherited = donor.get("stars", {})
+            if not isinstance(inherited, dict):
+                raise ProjectError("Invalid Stars parent record")
+            change = _effects_request(
+                project,
+                directory,
+                manifest,
+                size,
+                changed_settings=(
+                    manifest.get("stars", {}).get("settings_sha256")
+                    != inherited.get("settings_sha256")
+                ),
+            )
+        # A legacy completed edge with no Stars on either side needs no Stars history.
+        if (
+            current is None
+            and change is None
+            and "stars" not in donor
+            and kind != "prepare"
+            and donor.get("kind") != "prepare"
+        ):
+            break
+        if (
+            donor.get("revision") != parent
+            or donor.get("developed_id") != source["developed_id"]
+            or donor.get("complete") is not True
+            or digest(raw) != manifest.get("parent_manifest_sha256")
+        ):
+            raise ProjectError("Invalid Stars parent manifest binding")
+        if (
+            kind == "effects"
+            and (current is not None or change is not None)
+            and donor.get("kind") not in ("effects", "matte", "repair")
+        ):
+            raise ProjectError("Stars effects require a complete base")
+        if change is not None and change["action"] == "apply":
+            expected = change["settings"]
+        else:
+            inherited = donor.get("stars")
+            if inherited is not None and not isinstance(inherited, dict):
+                raise ProjectError("Invalid inherited Stars record")
+            expected = inherited["settings"] if inherited is not None else None
+            if change is not None and expected is not None:
+                expected = dict(expected, enabled=False)
+        # A JSON-number equality check would silently conflate -0.0 with 0.0.
+        if _json_bytes({"settings": current}) != _json_bytes({"settings": expected}):
+            raise ProjectError("Saved Stars differ from the bound parent or the retained request")
+        if kind == "prepare" and current is not None:
+            checks.prepare_edge(directory, manifest, parent_dir, donor)
+        if kind == "effects" and current is not None:
+            for role in (PROTECTION_ROLE, ALPHA_ROLE):
+                if manifest["assets"].get(role) != donor.get("assets", {}).get(role):
+                    raise ProjectError(
+                        "Stars effects changed the complete base alpha or protection"
+                    )
+        directory, manifest = parent_dir, donor
+    checks.verify()
+
+
+def validate_stars_revision(project: Path, directory: Path, manifest: dict[str, Any]) -> None:
+    """Validate Stars and prepare/inheritance witnesses before read-validation cache reuse."""
+    try:
+        _validate_history(project, directory, manifest)
+    except ProjectError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        raise ProjectError(f"Invalid saved Stars revision: {error}") from error
+
+
+def stage_stars(
+    project: Path,
+    parent_revision_id: str | None,
+    stage: Path,
+    assets: dict[str, Any],
+    manifest: dict[str, Any],
+    request: dict[str, Any] | None = None,
+    *,
+    target_kind: str,
+    current_alpha_role: str | None,
+    current_lock_role: str,
+) -> dict[str, Any] | None:
+    prepared = target_kind == "prepare"
+    if (
+        target_kind not in _KINDS
+        or current_lock_role != PROTECTION_ROLE
+        or current_alpha_role != (None if prepared else ALPHA_ROLE)
+        or (request is not None and target_kind != "effects")
+    ):
+        raise ProjectError("Invalid Stars target kind, request or current operand roles")
+    old = manifest.get("stars")
+    if old is None and request is None:
+        return None
+    if target_kind == "effects" and manifest.get("kind") not in ("matte", "effects", "repair"):
+        raise ProjectError("Stars effects require a complete base")
+    if parent_revision_id is None or parent_revision_id != manifest.get("revision"):
+        raise ProjectError("Stars requires a bound donor revision")
+    source = _read_json(project, "source.json")
+    size = (source["metadata"]["width"], source["metadata"]["height"])
+    if source["developed_id"] != manifest.get("developed_id"):
+        raise ProjectError("Stars cannot transfer across developed sources")
+    if old is not None and (
+        old["algorithm"] != STARS_ALGORITHM
+        or old["developed_id"] != source["developed_id"]
+        or (old["width"], old["height"]) != size
+    ):
+        raise ProjectError("Invalid Stars donor algorithm, dimensions or developed source")
+    change = validate_stars_request(request, size) if request is not None else None
+    if change is not None and change["action"] == "apply":
+        settings = change["settings"]
+    elif old is None:
+        return None
+    else:
+        settings = validate_stars_settings(old["settings"], size)
+        if change is not None:
+            settings["enabled"] = False
+
+    def bound_hash(role: str) -> str:
+        path = stage_asset(project, stage, assets, role)
+        with open_mask_pixels(path) as raster:
+            expected_modes = ("L",) if role == current_lock_role else ("I;16", "I;16L", "I;16B")
+            if raster.size != size or raster.mode not in expected_modes:
+                raise ProjectError(f"Invalid Stars native precision or size for {role}")
+        return _checksum(path)
+
+    protection_hash = bound_hash(current_lock_role)
+    alpha_hash = bound_hash(current_alpha_role) if current_alpha_role is not None else None
+    raw = _json_bytes(settings)
+    (stage / "stars").mkdir()
+    (stage / SETTINGS_ROLE).write_bytes(raw)
+    return {
+        "schema_version": 1,
+        "algorithm": STARS_ALGORITHM,
+        "developed_id": source["developed_id"],
+        "width": size[0],
+        "height": size[1],
+        "settings": settings,
+        "settings_sha256": digest(raw),
+        "protection_sha256": protection_hash,
+        "alpha_sha256": alpha_hash,
+    }
+
+
+def saved_stars(
+    project: Path,
+    directory: Path,
+    manifest: dict[str, Any],
+    *,
+    effects_off: bool = False,
+    alpha16: np.ndarray | None = None,
+    protection: np.ndarray | None = None,
+) -> StarsOperands | None:
+    """Read active authoritative operands from a validated revision or its owned stage."""
+    record = manifest.get("stars")
+    if (
+        effects_off
+        or record is None
+        or manifest.get("kind") == "prepare"
+        or record["alpha_sha256"] is None
+        or not stars_active(record["settings"])
+    ):
+        return None
+    size = (record["width"], record["height"])
+    settings = record["settings"]
+    pixels = size[0] * size[1]
+    # Pillow, its byte export and the owning ndarray can briefly coexist during decode.
+    decode_peak = max(
+        pillow_mask_decode_bytes(size, "I;16") if alpha16 is None else 0,
+        (2 * pixels if alpha16 is None else 0) + pillow_mask_decode_bytes(size, "L")
+        if protection is None
+        else 0,
+    )
+    if decode_peak + 2**20 > 512 * 2**20:
+        raise ProjectError("Stars operand loading exceeds 512 MiB")
+    if alpha16 is None:
+        with open_mask_pixels(revision_asset(project, directory, manifest, ALPHA_ROLE)) as raster:
+            if raster.size != size or raster.mode not in {"I;16", "I;16B", "I;16L"}:
+                raise ProjectError("Stars alpha operand must be grayscale16 PNG")
+            alpha16 = np.array(raster, dtype=np.uint16)
+    if protection is None:
+        with open_mask_pixels(
+            revision_asset(project, directory, manifest, PROTECTION_ROLE)
+        ) as raster:
+            if raster.size != size or raster.mode != "L":
+                raise ProjectError("Invalid Stars native dimensions or protection precision")
+            protection = np.array(raster, dtype=np.uint8)
+    return StarsOperands(
+        settings, make_star_catalog(settings["seed"], size), size, alpha16, protection
+    )
