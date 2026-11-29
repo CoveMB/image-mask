@@ -88,3 +88,5 @@ Maintain a local, single-photo workflow for black-background photography with ed
 Use [the bounded assisted workflow](docs/assistant-workflow.md) for supported commands, data/coordinate meanings, effect availability, preservation and the two-attempt source-based procedure. Keep engineering safeguards above in force. Assistance never supplies human trimap or photographic acceptance.
 
 For named looks or framing references, follow the [named local reference workflow](docs/assistant-workflow.md#named-local-references).
+
+For collection photos, use the configured Library by default. Open the existing managed project or import the capture into the Library. Use a standalone project only when the user explicitly asks for an experiment. Follow the [managed mask workflow](docs/library.md#delivering-a-managed-mask) for the saved base and previews. Routine edits need no collection audit or separate per-photo verification. Test the mechanisms with synthetic fixtures so changes to the collection do not break tests.

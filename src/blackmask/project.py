@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
+from io import BufferedReader
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -150,6 +151,37 @@ def _private_temporary_directory(parent: Path, prefix: str) -> Path:
     # This path was just exclusively created; never repair a retained attempt.
     path.chmod(0o700, follow_symlinks=False)
     return path
+
+
+@contextmanager
+def _open_regular_file(directory: Path, name: str) -> Iterator[tuple[BufferedReader, int]]:
+    _filename_component(name)
+    with _directory(directory) as parent:
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with open(descriptor, "rb", closefd=True) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ProjectError(f"Source must be a regular file: {directory / name}")
+            yield stream, parent
+
+
+def _regular_file_details(directory: Path, name: str) -> dict[str, Any]:
+    def signature(info: os.stat_result) -> tuple[int, ...]:
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    with _open_regular_file(directory, name) as (stream, parent):
+        before = os.fstat(stream.fileno())
+        hashed = hashlib.file_digest(stream, "sha256").hexdigest()
+        after = os.fstat(stream.fileno())
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if signature(before) != signature(after) or signature(current) != signature(after):
+            raise ProjectError(f"Source changed during hashing: {directory / name}")
+        return {
+            "filename": name,
+            "sha256": hashed,
+            "size_bytes": after.st_size,
+            "device": after.st_dev,
+            "inode": after.st_ino,
+        }
 
 
 @contextmanager
@@ -532,21 +564,34 @@ def _revision_signature(project: Path, directory: str, manifest: dict[str, Any])
     return (digest(_json_bytes(manifest)), tuple(signatures))
 
 
+def capture_sha256(record: dict[str, Any]) -> str:
+    value = record.get("capture_sha256" if record.get("schema_version") == 3 else "source_sha256")
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise ProjectError("Invalid capture SHA-256")
+    return value
+
+
 def _validate_imported_source(record: dict[str, Any]) -> None:
+    version = record.get("schema_version")
+    dual_source = version == 3
+    dual_fields = {"capture_sha256", "working_source_path"}
     if "library" not in record and "original_filename" not in record:
+        if dual_source or dual_fields & record.keys():
+            raise ProjectError("Two-source records require managed capture ownership")
         return
     identity = record.get("library")
     filename = record.get("original_filename")
     source_hash = record.get("source_sha256")
+    capture_hash = capture_sha256(record)
 
     if (
         not isinstance(identity, dict)
         or set(identity) != {"photo_id", "folder_basename", "sidecars"}
         or not isinstance(source_hash, str)
-        or type(record.get("schema_version")) is not int
-        or record["schema_version"] != 2
+        or type(version) is not int
+        or version not in (2, 3)
         or re.fullmatch("[0-9a-f]{64}", source_hash) is None
-        or identity.get("photo_id") != "P" + source_hash[:12]
+        or identity.get("photo_id") != "P" + capture_hash[:12]
         or not _filename_component(identity.get("folder_basename"))
         or not identity["folder_basename"].startswith(identity["photo_id"] + "_")
         or not _filename_component(filename)
@@ -556,6 +601,16 @@ def _validate_imported_source(record: dict[str, Any]) -> None:
         or record["metadata"].get("source_sha256") != source_hash
     ):
         raise ProjectError("Invalid imported source ownership")
+    if dual_source:
+        working = record.get("working_source_path")
+        if (
+            capture_hash == source_hash
+            or not isinstance(working, str)
+            or working != f"working-source/{_filename_component(Path(working).name)}"
+        ):
+            raise ProjectError("Invalid saved working source ownership")
+    elif dual_fields & record.keys():
+        raise ProjectError("Two-source fields require the versioned managed source record")
     names = {filename}
     for sidecar in identity["sidecars"]:
         if (
@@ -581,13 +636,20 @@ def _validate_assets(
     metadata = record.get("metadata")
     if (
         type(record.get("schema_version")) is not int
-        or record["schema_version"] != 2
+        or record["schema_version"] not in (2, 3)
         or record.get("developed_id") != developed_id
         or not isinstance(metadata, dict)
     ):
         raise ProjectError("Source/master identity mismatch")
     master = _asset(project, f"assets/developed/{developed_id}.tif")
     try:
+        if record["schema_version"] == 3:
+            working = Path(record["working_source_path"])
+            if (
+                _regular_file_details(project / working.parent, working.name)["sha256"]
+                != record["source_sha256"]
+            ):
+                raise ProjectError("Saved working source hash mismatch")
         validation = _read_validation.get()
         key = (str(master), digest(_json_bytes(record)), _file_signature(master))
         cached = validation["master"] if validation is not None else None

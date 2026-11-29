@@ -27,9 +27,12 @@ Use the installed `blackmask` command, or `.venv/bin/blackmask` from the reposit
 | Include selected same-stem sidecars | Add one `--sidecar FILE` per file |
 | Supply a known capture date | Add `--capture-date YYYY-MM-DD` |
 | Resume an interrupted import | `--config FILE import-resume PENDING/import.json` |
+| Adopt a saved project | `--config FILE adopt SOURCE --project STANDALONE --subject LABEL --capture-sha256 HASH --revision REV --manifest-sha256 HASH` |
+| Retain a distinct approved working source | Add `--working-source FILE` to adoption |
 | Open the returned project | `--config FILE open --project PROJECT` |
 | Read existing project status | `--config FILE status PROJECT` |
 | Repair the latest Result gallery image | `--config FILE preview repair PROJECT` |
+| Verify the chosen base mask | `--config FILE base-mask PROJECT` |
 | Save a focused comparison | `--config FILE review PROJECT --comparison --crops CROPS.json` |
 | Inspect expendable processing predictions | `cache inspect PROJECT` |
 | Clear the exact inspected eligible set | `--config FILE cache clear PROJECT --confirm DIGEST` |
@@ -110,6 +113,54 @@ remove a lock file to recover. A failure after publication may leave a complete
 photo with uncertain directory durability; resume checks and reports actual saved
 state rather than promising rollback. Retain the original configuration to resume
 an old library. See the normative [file contract](file-contract.md#configured-library-and-original-ownership).
+
+## Adopting a saved project
+
+Use `adopt` when a standalone project already contains the desired editable work.
+Keep an independent recovery copy and place the exact capture and any explicitly
+selected same-stem sidecars directly in `Inbox`. Supply the full capture hash and
+the SHA-256 of the selected revision's `manifest.json`. If the saved working source
+differs from the camera capture, also supply the exact approved development input
+with `--working-source FILE`. The camera file owns the Library photo ID. The
+working file must have the recorded hash and reproduce the oriented RGB16 pixels
+and developed ID. Keep both files in backups and use an app version that supports
+source schema 3 when the library contains any two-source photo.
+
+Adoption validates a private copy of the standalone project and moves only the
+declared Inbox files. It preserves the master, guides, edit history and working,
+accepted and latest pointers. The previous source record stays in
+`standalone-source.json`. Requests and reviews bound to the previous record keep
+their bytes as history. Check configured status for stale operations and prepare
+new requests or reviews against the managed project when needed.
+
+If adoption gives an `import.json` recovery path, run `import-resume` on that
+record. A stopped copy before reservation remains under `Inbox/.adopt-*` for
+inspection. Keep it until the verified library and backup are available.
+
+## Delivering a managed mask
+
+Open the collection photo's managed project with the same explicit Library config.
+For a newly imported photo with a chosen complete mask, use `base-mask PROJECT --select REV
+--manifest-sha256 HASH`. A deliberate replacement also takes
+`--expected-record-sha256` from the current verified record. If you have a separate
+effects-free starting revision, use `--effects-free-revision REV` with selection
+or adoption. It must preserve the selected mask and foreground. Use that verified
+starting revision for separate appearance work. A later accepted appearance or
+gallery update leaves the base selection intact.
+
+Saving a complete Result maintains `Results Preview/<frozen-folder>.jpg` and the
+project's `preview.json` receipt. If the app reports a pending preview, use
+`status PROJECT` to diagnose it and `preview repair PROJECT` to rebuild it.
+If the selected base is in question, `base-mask PROJECT` checks its saved layers.
+
+Show one full-frame Source and selected mask result side by side at the same
+scale. Link their individual views and the gallery. Label an effects-free mask
+view accordingly. If the gallery and selected base differ, name both revisions.
+Use the [focused comparison workflow](file-contract.md#focused-comparisons) for
+explicitly saved comparisons. Keep any supplemental two-panel chat view with
+private review evidence.
+
+## Local models and backups
 
 Optional `[models] sam_cache` and `vitmatte_cache` select existing pinned native
 directories shared by all photos. Explicit CLI flags take precedence; config

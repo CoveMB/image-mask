@@ -6,6 +6,9 @@ same explicit `--config FILE`. This selects shared existing model locations and
 leaves the manual masking controls below unchanged. Standalone projects use the
 commands below without library configuration.
 
+For collection photos, follow the [managed mask workflow](library.md#delivering-a-managed-mask)
+to save the chosen base and show the original and masked result together.
+
 For an imported photo, the recovery panel reports the latest Result gallery's
 Draft/Accepted or pending status. Repair latest Result preview explicitly repairs pending
 output from saved layers; polling and restore do not publish it. Keep the matching

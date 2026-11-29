@@ -48,6 +48,7 @@ from .project import (
     _sync_directory,
     _validate_assets,
     _validate_revision_directory,
+    capture_sha256,
     check_space,
     digest,
     load_developed,
@@ -1060,7 +1061,7 @@ def resume_operation(
         with _recovery_record_errors():
             if source is not None:
                 record = json.loads(saved_asset(project, "source.json").read_bytes())
-                if digest(source.read_bytes()) != record["source_sha256"]:
+                if digest(source.read_bytes()) != capture_sha256(record):
                     raise ProjectError("Moved source hash differs from recorded capture")
             completion = directory / "completion.json"
             has_completion = completion.is_file()

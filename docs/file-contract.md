@@ -15,7 +15,8 @@ precision (RAW captured precision unknown), original dimensions/profile hash whe
 available, applied orientation owner, crop/development decisions, output encoding,
 clipping count and developed file hash. Standalone locators are resolved absolute
 paths; imported locators are `../original/<camera-name>`, relative to `project/`.
-The original remains outside writable assets.
+A two-source managed photo also keeps a separate [working source](#configured-library-and-original-ownership).
+The camera original remains outside writable assets.
 
 `assets/developed/<developed_id>.tif` is uncompressed RGB16 with embedded canonical sRGB ICC.
 Identity is SHA-256 of canonical JSON development/source metadata followed by
@@ -213,6 +214,47 @@ library; recovery requires its matching original destination. Publication follow
 by sync/record failure can leave a complete published photo with uncertain
 durability. Resume rechecks actual state and reports it; no rollback is promised.
 Originals and recovery records require independent backups. See [library usage](library.md).
+
+Matching-source `adopt` places a validated private copy of a standalone project
+in the existing import transaction. The master, editable operands, manifests and
+revision pointers retain their bytes. The managed schema-2 source record uses
+the ordinary relative original locator and ownership. `standalone-source.json`
+retains the old source bytes. Existing requests and reviews keep their original
+source and state bindings as evidence. Adoption preserves existing acceptance.
+
+With an explicitly approved distinct working source, adoption uses source schema
+3. `capture_sha256` and `original_path` identify the untouched camera file in
+`original/`. `source_sha256` and `working_source_path` identify the approved file
+in `project/working-source/`. The full camera hash governs the photo ID, duplicate
+lookup, the import record and the gallery receipt's `source_sha256`. The working
+hash stays in the original development metadata. Adoption verifies both files and
+checks RGB16 pixels and developed ID by decoding the saved working file. The camera
+container can be retained even if its format cannot be developed with the current
+decoder. Reopen verifies the saved working file alongside the master and native
+revisions. Saved-layer replay works when the camera file is unavailable. The
+project state and revision formats do not change.
+
+Older versions reject a two-source project and may fail ownership scans in a
+library containing one. Keep the unchanged standalone project and both source
+files if an older version is still needed.
+
+The native import record becomes visible after its staged project is complete.
+An adjacent schema-1 `adoption.json` binds the frozen project tree, managed source
+record and base selection by SHA-256. `import-resume` validates a pending stage
+before moving originals and before final publication. It can finish the frozen
+transaction without the standalone project. Published projects use the ordinary
+editing and gallery contracts. If interruption leaves a visible bundle with an
+unfinished import receipt, ordinary gallery repair may add `preview.json` before
+`import-resume` finalizes the journal. Recovery still verifies the frozen native
+project and selection.
+
+`collection-base-mask.json` is schema 1 and has kind `collection-base-mask`. It
+binds the full capture and working-source hashes, developed ID, native dimensions, selected revision
+and raw manifest SHA-256, and the project-relative alpha16 and foreground files
+and their hashes. An optional effects-free reference binds its revision and raw
+manifest hash after verifying equivalent mask and foreground assets. The base
+record is independent of the pointers in `state.json` and of gallery publication.
+See the [selection and delivery workflow](library.md#delivering-a-managed-mask).
 
 ## Current Result gallery
 

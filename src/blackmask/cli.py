@@ -11,6 +11,8 @@ from typing import Any
 
 import rawpy
 
+from .adoption import adopt_photo
+from .base_mask import read_base_mask, select_base_mask
 from .export import export_project
 from .ingest import IngestError
 from .library import (
@@ -78,6 +80,31 @@ def main() -> int:
     )
     imported_resume = commands.add_parser("import-resume", help="Resume one exact pending import")
     imported_resume.add_argument("pending", type=Path)
+    adopted = commands.add_parser(
+        "adopt", help="Move a matching Inbox capture with its saved project"
+    )
+    adopted.add_argument("source", type=Path)
+    adopted.add_argument("--project", type=Path, required=True, help="Existing standalone project")
+    adopted.add_argument("--subject", required=True)
+    adopted.add_argument("--capture-date")
+    adopted.add_argument("--sidecar", type=Path, action="append", default=[])
+    adopted.add_argument("--capture-sha256", required=True)
+    adopted.add_argument("--revision", required=True, help="Selected complete base mask revision")
+    adopted.add_argument(
+        "--manifest-sha256", required=True, help="Exact selected revision manifest digest"
+    )
+    adopted.add_argument("--effects-free-revision")
+    adopted.add_argument(
+        "--working-source",
+        type=Path,
+        help="Approved distinct working source that created the saved master",
+    )
+    base = commands.add_parser("base-mask", help="Verify or explicitly select a managed base mask")
+    base.add_argument("project", type=Path)
+    base.add_argument("--select", metavar="REVISION")
+    base.add_argument("--manifest-sha256")
+    base.add_argument("--expected-record-sha256", help="Current base record digest for reselection")
+    base.add_argument("--effects-free-revision")
     opened = commands.add_parser(
         "open", help="Create/reopen a project and open its offline review window"
     )
@@ -238,17 +265,31 @@ def main() -> int:
         }:
             validate_library_project(arguments.project, config)
         result: dict[str, Any]
-        if arguments.command in {"library-init", "import", "import-resume"}:
+        if arguments.command in {"library-init", "import", "import-resume", "adopt"}:
             if config is None:
                 raise ProjectError("Library commands require an explicit --config FILE")
             if arguments.command == "library-init":
                 ensure_library(config)
                 result = {"destination": str(config.destination)}
             else:
-                path = (
-                    resume_import(config, arguments.pending)
-                    if arguments.command == "import-resume"
-                    else import_photo(
+                if arguments.command == "import-resume":
+                    path = resume_import(config, arguments.pending)
+                elif arguments.command == "adopt":
+                    path = adopt_photo(
+                        config,
+                        arguments.source,
+                        arguments.project,
+                        subject=arguments.subject,
+                        capture_date=arguments.capture_date,
+                        sidecars=tuple(arguments.sidecar),
+                        capture_sha256=arguments.capture_sha256,
+                        revision=arguments.revision,
+                        manifest_sha256=arguments.manifest_sha256,
+                        effects_free_revision=arguments.effects_free_revision,
+                        working_source=arguments.working_source,
+                    )
+                else:
+                    path = import_photo(
                         config,
                         arguments.source,
                         subject=arguments.subject,
@@ -260,14 +301,39 @@ def main() -> int:
                         },
                         sidecars=tuple(arguments.sidecar),
                     )
-                )
                 result = (
                     {"status": "pending", "pending": str(path), "input_preserved": True}
                     if path.name == "import.json"
                     else {"status": "ready", "project": str(path)}
                 )
-                if arguments.command == "import":
+                if arguments.command in {"import", "adopt"}:
                     result["input_preserved"] = arguments.source.exists()
+        elif arguments.command == "base-mask":
+            if arguments.select is None:
+                if any(
+                    (
+                        arguments.manifest_sha256,
+                        arguments.expected_record_sha256,
+                        arguments.effects_free_revision,
+                    )
+                ):
+                    raise ProjectError("Base selection options require --select REVISION")
+                if config is not None:
+                    validate_library_project(arguments.project, config)
+                result = read_base_mask(arguments.project)
+            else:
+                if config is None or not arguments.manifest_sha256:
+                    raise ProjectError(
+                        "Base selection requires --config FILE and --manifest-sha256"
+                    )
+                validate_library_project(arguments.project, config)
+                result = select_base_mask(
+                    arguments.project,
+                    arguments.select,
+                    arguments.manifest_sha256,
+                    expected_record_sha256=arguments.expected_record_sha256,
+                    effects_free_revision=arguments.effects_free_revision,
+                )
         elif arguments.command == "open":
             if arguments.source is not None:
                 development = {
