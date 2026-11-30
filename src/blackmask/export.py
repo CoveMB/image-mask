@@ -2543,7 +2543,7 @@ def _export_delivery(
         width, height, rectangle = framed_geometry(size, margins_settings)
         settings = margins_settings.to_dict()
         mode = "add-margins"
-    elif source.get("schema_version") == 4:
+    elif accept_presentation and source.get("schema_version") == 4:
         from .presentations import read_member_placement
         from .series_framing import series_sampling_plan
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import json
 import os
 import re
 import shutil
@@ -84,9 +85,20 @@ def _sha(value: object) -> bool:
 
 
 def photo_registry(photo: Path) -> dict[str, Any]:
-    record = _read_json(_root(photo), REGISTRY)
+    return _registry_snapshot(photo)[0]
+
+
+def _registry_snapshot(photo: Path) -> tuple[dict[str, Any], bytes]:
+    try:
+        with _open_regular_file(_root(photo), REGISTRY) as (stream, _):
+            raw = stream.read()
+        record = json.loads(raw)
+        if not isinstance(record, dict):
+            raise TypeError("expected object")
+    except (OSError, ValueError, TypeError) as error:
+        raise ProjectError(f"Invalid or incomplete {REGISTRY}: {error}") from error
     _check_registry(record, photo.name)
-    return record
+    return record, raw
 
 
 def _check_registry(record: dict[str, Any], folder: str) -> None:
@@ -302,8 +314,11 @@ def copy_native(source: Path, destination: Path, *, branch: bool = False) -> Non
         raise ProjectError("Native source changed during copy; staged attempt retained")
 
 
-def _complete_publication(photo: Path) -> Path:
+def _complete_publication(photo: Path, config: StorageConfig) -> Path:
     """Resume an exclusive tree rename followed by the registry commit point under the photo lock."""
+    from .base_mask import read_base_mask
+    from .collection_context import check_capture_destination
+
     tx = _read_json(photo, PUBLICATION)
     if (
         set(tx) != {"schema_version", "member", "stage", "before", "registry"}
@@ -318,10 +333,13 @@ def _complete_publication(photo: Path) -> Path:
     if not isinstance(stage_name, str) or not re.fullmatch(r"\.member-[a-zA-Z0-9_-]+", stage_name):
         raise ProjectError("Invalid member publication stage")
     after = tx["registry"]
+    if not isinstance(after, dict):
+        raise ProjectError("Invalid member publication registry")
     _check_registry(after, photo.name)
+    check_capture_destination(config, after["capture_sha256"])
     stage = photo / stage_name
     target = photo / kind / name
-    before = (photo / REGISTRY).read_bytes() if os.path.lexists(photo / REGISTRY) else None
+    before = _registry_snapshot(photo)[1] if os.path.lexists(photo / REGISTRY) else None
     if (
         before != _json_bytes(after)
         and (digest(before) if before is not None else None) != tx["before"]
@@ -339,13 +357,17 @@ def _complete_publication(photo: Path) -> Path:
         or member_entry(actual, s) not in after["members"]
     ):
         raise ProjectError("Staged member differs from its publication journal")
+    with _validation_scope():
+        read_project(actual)
+        if kind == "bases":
+            read_base_mask(actual)
     if actual == stage:
         for directory, _, _ in os.walk(stage, topdown=False):
             _sync_directory(Path(directory))
         check_available(target.parent, name)
         _exclusive_rename(stage, target)
-        _sync_directory(target.parent)
-        _sync_directory(photo)
+    _sync_directory(target.parent)
+    _sync_directory(photo)
     if before != _json_bytes(after):
         _atomic_json(photo / REGISTRY, after, replace_existing=before is not None)
     # Only a completed, generated transaction marker is removed.
@@ -354,14 +376,24 @@ def _complete_publication(photo: Path) -> Path:
     return target
 
 
-def resume_member(photo: Path) -> Path:
+def resume_member(photo: Path, config: StorageConfig | None = None) -> Path:
+    from .library import StorageConfig
+
     photo = _root(photo)
+    if config is None and photo.parent.name == "Photos":
+        config = StorageConfig(photo.parent.parent)
+    if config is None or photo.parent != config.destination / "Photos":
+        raise ProjectError("Select a photo in the configured Library to resume its member")
     with _file_lock(photo / ".members.lock", "Photo members"):
-        return _complete_publication(photo)
+        return _complete_publication(photo, config)
 
 
 def publish_staged(
-    photo: Path, stage: Path, source: dict[str, Any], previous: dict[str, Any] | None
+    config: StorageConfig,
+    photo: Path,
+    stage: Path,
+    source: dict[str, Any],
+    previous: tuple[dict[str, Any], bytes] | None,
 ) -> Path:
     """Caller holds the photo lock. Registry publication makes this exact member visible."""
     if stage.parent != photo:
@@ -371,11 +403,13 @@ def publish_staged(
     with _directory(photo / kind, create=True):
         pass
     check_available(photo / kind, name)
-    after = (
-        initial_registry(source, entry)
-        if previous is None
-        else {**previous, "members": [*previous["members"], entry]}
-    )
+    if previous is None:
+        after = initial_registry(source, entry)
+        before_digest = None
+    else:
+        registry, raw = previous
+        after = {**registry, "members": [*registry["members"], entry]}
+        before_digest = digest(raw)
     _check_registry(after, photo.name)
     _atomic_json(
         photo / PUBLICATION,
@@ -383,12 +417,12 @@ def publish_staged(
             "schema_version": 1,
             "member": source["member"],
             "stage": stage.name,
-            "before": digest(_json_bytes(previous)) if previous is not None else None,
+            "before": before_digest,
             "registry": after,
         },
         replace_existing=False,
     )
-    return _complete_publication(photo)
+    return _complete_publication(photo, config)
 
 
 def _seed_revision(stage: Path, revision: str, manifest_hash: str) -> None:
@@ -461,6 +495,8 @@ def fork_member(
     from .base_mask import BASE_MASK, describe_base_mask, ensure_base_previews, read_base_mask
 
     member_key({"kind": kind, "name": name})
+    if (revision is None) != (manifest_sha256 is None):
+        raise ProjectError("Select both a saved revision and its exact manifest SHA-256")
     if centered and kind != "bases":
         raise ProjectError("Center a named base before branching from it")
     project = _root(project)
@@ -475,7 +511,7 @@ def fork_member(
     ):
         if os.path.lexists(photo / PUBLICATION):
             raise ProjectError("A member publication needs resume before another branch")
-        registry = photo_registry(photo)
+        registry, registry_bytes = _registry_snapshot(photo)
         source_pin = None
         if origin_kind == "bases":
             source_pin = read_base_mask(project)
@@ -546,7 +582,7 @@ def fork_member(
             read_base_mask(stage)
             ensure_base_previews(stage, pin)
         read_project(stage)
-        return publish_staged(photo, stage, target_source, registry)
+        return publish_staged(config, photo, stage, target_source, (registry, registry_bytes))
 
 
 def set_featured(config: StorageConfig, project: Path) -> dict[str, Any]:

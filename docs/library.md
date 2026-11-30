@@ -41,8 +41,9 @@ Use the installed `blackmask` command, or `.venv/bin/blackmask` from the reposit
 | Center the mask at native scale | Add `--center` when saving a new base |
 | Fork a project from a verified base | `branch BASE NAME` |
 | Fork from a particular complete revision | `branch MEMBER NAME --revision REV --manifest-sha256 HASH` |
+| Finish an interrupted member publication | `member-resume PHOTO` |
 | Select the photo's featured result | `feature MEMBER` |
-| Repair that project's final PNG previews | `preview finals-repair PROJECT` |
+| Repair that project's final PNG previews | `--config FILE preview finals-repair PROJECT` |
 | Check the layout and optional old working folders | `library-audit [--scan OLD_FOLDER]` |
 | Save a focused comparison | `--config FILE review PROJECT --comparison --crops CROPS.json` |
 | Inspect expendable processing predictions | `cache inspect PROJECT` |
@@ -95,9 +96,11 @@ to keep equal margins. **Preview saved placement** shows its output separately f
 the native coordinates used to edit the mask.
 
 Accepting a revision and exporting its ordinary native Result registers the final
-in that project's Results folder. To register an explicitly reviewed framed, series
-or saved-placement presentation, use `export PROJECT --accept-presentation` and
-optionally `--presentation-name NAME` or the corresponding export checkbox.
+in that project's Results folder. Use `export PROJECT --accept-presentation` or the
+corresponding export checkbox to register an explicitly reviewed presentation.
+That choice uses the member's saved placement when available. A supplied framing
+or series setting takes precedence. Use `--presentation-name NAME` to keep another
+named presentation of the same revision.
 Different projects and named presentations can each keep a final. Draft exports
 stay under their project. A gallery error leaves the native delivery available for repair.
 
@@ -204,9 +207,12 @@ Use a separate destination and a file map reviewed against its SHA-256.
 `--experiment --config REHEARSAL layout-inspect MAP --inputs INPUTS --sha256 HASH`
 checks the files and paths without creating a photo. Replacing `layout-inspect` with
 `layout-stage` verifies the copied files and publishes one complete photo to that
-separate Library. A retry checks the existing destination. Interrupted or conflicting
-staging remains available for inspection. The photo also keeps the exact file map,
-including the historical source locations of its migrated bases and projects.
+separate Library. A retry verifies the published photo or reuses verified files
+in the matching private stage and copies any missing files. Each retained revision
+must declare its files in the map and pass native validation before publication.
+Changed or unrecognized files in a retained stage are held for inspection. The
+photo keeps the exact file map, including the historical source locations of its
+migrated bases and projects.
 Keep the working collection, verification
 copies and any live cutover or deletion decisions separate. A rehearsal copy on the
 same physical drive shares its failure domain.

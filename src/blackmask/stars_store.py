@@ -689,12 +689,14 @@ def _effects_request(
 
 
 def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) -> None:
+    from .legacy_checkpoint import has_checkpoint_history, validate_checkpoint_root
     from .rim_light_store import validate_rim_bindings, validate_rim_parent
 
     source = _read_json(project, "source.json")
     size = (source["metadata"]["width"], source["metadata"]["height"])
     checks = _HistoryVerification(project, size, manifest["assets"].get(PROTECTION_ROLE))
     seen: set[str] = set()
+    checkpoint_ancestry: bool | None = None
     while True:
         revision = manifest["revision"]
         if revision in seen:
@@ -716,10 +718,10 @@ def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) 
         parent = manifest.get("parent")
         if parent is None:
             if kind == "effects" and current is None and "checkpoint.json" in manifest["files"]:
-                from .legacy_checkpoint import validate_checkpoint_root
-
                 validate_checkpoint_root(project, directory, manifest)
                 break
+            if checkpoint_ancestry:
+                raise ProjectError("Missing bound pre-Stars checkpoint root")
             if (
                 current is not None
                 or "rim_light" in manifest
@@ -755,7 +757,8 @@ def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) 
                     != inherited.get("settings_sha256")
                 ),
             )
-        # A legacy completed edge with no Stars on either side needs no Stars history.
+        # Ordinary legacy effects can end this walk. Checkpoint descendants must
+        # also bind every intervening edge back to the historical evidence.
         if (
             current is None
             and change is None
@@ -765,7 +768,10 @@ def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) 
             and kind != "prepare"
             and donor.get("kind") != "prepare"
         ):
-            break
+            if checkpoint_ancestry is None:
+                checkpoint_ancestry = has_checkpoint_history(project)
+            if not checkpoint_ancestry:
+                break
         if (
             donor.get("revision") != parent
             or donor.get("developed_id") != source["developed_id"]

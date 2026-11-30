@@ -112,6 +112,7 @@ class ReviewServer(ThreadingHTTPServer):
         self.launch = launch or self
         self.member_windows: dict[Path, ReviewServer] = {}
         self.member_windows_lock = threading.Lock()
+        self.member_windows_closed = False
         self.member_handoffs: dict[str, tuple[str, float]] = {}
 
     def open_member(self, key: Any) -> str:
@@ -126,6 +127,8 @@ class ReviewServer(ThreadingHTTPServer):
             raise ProjectError("Selected member does not belong to this photo")
         launch = self.launch
         with launch.member_windows_lock:
+            if launch.member_windows_closed:
+                raise ProjectError("This Library review window is closed")
             window = launch if target == launch.project else launch.member_windows.get(target)
             if window is None:
                 window = ReviewServer(
@@ -135,8 +138,12 @@ class ReviewServer(ThreadingHTTPServer):
                     storage_config=self.storage_config,
                     launch=launch,
                 )
+                try:
+                    threading.Thread(target=window.serve_forever, daemon=True).start()
+                except (OSError, RuntimeError) as error:
+                    window.server_close()
+                    raise ProjectError(f"Could not start the member window: {error}") from error
                 launch.member_windows[target] = window
-                threading.Thread(target=window.serve_forever, daemon=True).start()
             now = time.monotonic()
             window.member_handoffs = {
                 ticket: details
@@ -164,10 +171,12 @@ class ReviewServer(ThreadingHTTPServer):
     def server_close(self) -> None:
         if getattr(self, "launch", None) is self:
             with self.member_windows_lock:
-                for window in self.member_windows.values():
-                    window.shutdown()
-                    window.server_close()
+                self.member_windows_closed = True
+                windows = tuple(self.member_windows.values())
                 self.member_windows.clear()
+            for window in windows:
+                window.shutdown()
+                window.server_close()
         super().server_close()
 
     @_validation_scope()
@@ -193,7 +202,12 @@ class ReviewServer(ThreadingHTTPServer):
 
             photo, kind, name = registered_member
             registry = members.photo_registry(photo)
-            placement = read_member_placement(self.project)
+            placement = None
+            placement_error = None
+            try:
+                placement = read_member_placement(self.project)
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                placement_error = str(error)
             state["library_members"] = {
                 "current": {"kind": kind, "name": name},
                 "featured": registry["featured"],
@@ -202,6 +216,7 @@ class ReviewServer(ThreadingHTTPServer):
                 if (self.project / BASE_MASK).exists()
                 else None,
                 "placement": placement.record() if placement else None,
+                "placement_error": placement_error,
             }
         state.update(framing=None, framing_digest=None, framing_error=None)
         try:

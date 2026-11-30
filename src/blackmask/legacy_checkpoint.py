@@ -113,6 +113,32 @@ def _revision(value: Any) -> bool:
     return isinstance(value, str) and re.fullmatch(r"rev-[0-9]{3,}", value) is not None
 
 
+def has_checkpoint_history(project: Path) -> bool:
+    if os.path.lexists(project / _HISTORY):
+        return True
+    revisions = project / "revisions"
+    # Checkpoint import moves all older revisions into history and starts above
+    # rev-001. Its oldest native manifest still identifies the bound proof if
+    # the historical directory and local proof file have both disappeared.
+    if (revisions / "rev-001").is_dir():
+        return False
+    oldest = min(
+        (path for path in revisions.iterdir() if _revision(path.name)),
+        key=lambda path: int(path.name[4:]),
+        default=None,
+    )
+    if oldest is None:
+        return False
+    if os.path.lexists(oldest / _PROOF):
+        return True
+    try:
+        files = _json(_asset(oldest, "manifest.json")).get("files")
+    except (OSError, ProjectError):
+        # A trimmed ordinary project can lack an identifiable checkpoint root.
+        return False
+    return isinstance(files, dict) and _PROOF in files
+
+
 def _reject_stars(value: Any) -> None:
     if isinstance(value, dict):
         for key, item in value.items():
@@ -125,7 +151,10 @@ def _reject_stars(value: Any) -> None:
 
 
 def _bound_document(directory: Path, name: str, hashes: dict[str, str]) -> dict[str, Any]:
-    raw = _asset(directory, name).read_bytes()
+    try:
+        raw = _asset(directory, name).read_bytes()
+    except OSError as error:
+        raise ProjectError(f"Historical checkpoint evidence is unreadable: {name}") from error
     if digest(raw) != hashes.get(name):
         raise ProjectError(f"Historical checkpoint evidence differs: {name}")
     return parse_stars_json(raw, bounded=False)
@@ -215,30 +244,46 @@ def _historical_inputs(directory: Path, original: dict[str, Any], source: dict[s
 def _delivery(directory: Path, old: dict[str, Any], receipt_sha256: str) -> dict[str, Any]:
     """Bind the independent acceptance receipt to native revision and unit-scale registration."""
     receipt = _bound_document(directory, _RECEIPT, {_RECEIPT: receipt_sha256})
+    placement_hash = receipt.get("placement_sha256")
+    files = receipt.get("files_sha256")
+    approval_time = receipt.get("approval_recorded_at")
+    look = receipt.get("look")
+    size = receipt.get("output_dimensions_wh")
+    if (
+        receipt.get("kind") != "local presentation approval"
+        or receipt.get("status") != "accepted"
+        or not isinstance(approval_time, str)
+        or not approval_time
+        or receipt.get("placement_file") != _PLACEMENT
+        or receipt.get("source_revision") != old["revision"]
+        or not _hash(receipt.get("source_revision_manifest_sha256"))
+        or not _hash(placement_hash)
+        or not isinstance(files, dict)
+        or set(files) != {_TIFF, _PNG}
+        or not all(map(_hash, files.values()))
+        or not isinstance(look, str)
+        or not look
+        or not isinstance(size, list)
+        or len(size) != 2
+        or any(type(v) != int or v <= 0 for v in size)
+    ):
+        raise ProjectError("Invalid historical acceptance receipt")
     placement = _bound_document(directory, _PLACEMENT, {_PLACEMENT: receipt["placement_sha256"]})
     xy = placement.get("source_to_output_translation_xy_px")
-    size = placement.get("output_dimensions_wh")
+    scale = placement.get("scale")
     if (
-        receipt["kind"] != "local presentation approval"
-        or receipt["status"] != "accepted"
-        or not receipt.get("approval_recorded_at")
-        or receipt["placement_file"] != _PLACEMENT
-        or receipt["source_revision"] != old["revision"]
-        or placement["draft_revision"] != old["revision"]
-        or placement["source_revision"] != old["parent"]
-        or placement["look"] != receipt["look"]
-        or placement["revision_manifest_sha256"] != receipt["source_revision_manifest_sha256"]
-        or set(receipt["files_sha256"]) != {_TIFF, _PNG}
-        or placement["files_sha256"] != receipt["files_sha256"]
-        or type(placement["scale"]) not in (int, float)
-        or placement["scale"] != 1
+        placement.get("draft_revision") != old["revision"]
+        or placement.get("source_revision") != old["parent"]
+        or placement.get("look") != look
+        or placement.get("revision_manifest_sha256") != receipt["source_revision_manifest_sha256"]
+        or placement.get("files_sha256") != files
+        or type(scale) not in (int, float)
+        or scale != 1
         or not isinstance(xy, list)
         or len(xy) != 2
         or any(type(v) not in (int, float) or not math.isfinite(v) for v in xy)
-        or not isinstance(size, list)
-        or len(size) != 2
-        or any(type(v) != int for v in size)
-        or size != receipt["output_dimensions_wh"]
+        or placement.get("output_dimensions_wh") != size
+        or any(type(v) != int for v in placement["output_dimensions_wh"])
     ):
         raise ProjectError("Unsupported or conflicting historical presentation registration")
     return placement
@@ -283,6 +328,17 @@ def _native_manifest(
         effects_reuse=None,
         files={**old["files"], **{name: digest(raw) for name, raw in documents.items()}},
     )
+
+
+def _trial_control(manifest: dict[str, Any]) -> tuple[str, str, float, float]:
+    if "background_light" in manifest:
+        effect, setting = "background_light", "brightness"
+    elif "cloud" in manifest:
+        effect, setting = "cloud", "amount"
+    else:
+        raise ProjectError("Historical checkpoint has no supported editable control")
+    before = manifest[effect]["settings"][setting]
+    return effect, setting, before, 0.0 if before else 0.5
 
 
 def validate_checkpoint_root(project: Path, directory: Path, manifest: dict[str, Any]) -> None:
@@ -352,14 +408,17 @@ def validate_checkpoint_root(project: Path, directory: Path, manifest: dict[str,
         # exact candidate that passed the disposable edit and restore.
         verification = _json(_asset(history, "verification.json"))
         trial = verification.pop("edit_trial", None)
+        effect, setting, before, after = _trial_control(manifest)
         if (
             verification
             != dict(proof, checkpoint_manifest_sha256=_checksum(directory / "manifest.json"))
             or not isinstance(trial, dict)
             or set(trial) != {"control", "before", "after", "trial_revision", "trial_native_rgb16"}
-            or trial["control"] != "background_light.brightness"
-            or trial["before"] != manifest["background_light"]["settings"]["brightness"]
-            or trial["after"] != (0.0 if trial["before"] else 0.5)
+            or trial["control"] != f"{effect}.{setting}"
+            or type(trial["before"]) not in (int, float)
+            or trial["before"] != before
+            or type(trial["after"]) not in (int, float)
+            or trial["after"] != after
             or trial["trial_revision"] != f"rev-{int(manifest['revision'][4:]) + 1:03d}"
             or not _hash(trial["trial_native_rgb16"])
             or trial["trial_native_rgb16"] == proof["pixels"]["native_rgb16"]
@@ -372,7 +431,11 @@ def checkpoint_mapping(project: Path, revision: str) -> dict[str, Any]:
     project = _root(project)
     manifest = read_revision(project, revision, _json(project / "source.json")["developed_id"])
     directory = project / "revisions" / revision
-    if manifest.get("parent") is not None or _PROOF not in manifest["files"]:
+    if (
+        manifest.get("kind") != "effects"
+        or manifest.get("parent") is not None
+        or _PROOF not in manifest["files"]
+    ):
         raise ProjectError("Revision is not a verified pre-Stars checkpoint")
     proof = _bound_document(directory, _PROOF, manifest["files"])
     delivery = project / _HISTORY / "delivery"
@@ -496,6 +559,7 @@ def _exercise_checkpoint(project: Path, scratch: Path, expected: dict[str, str])
     """Save a changed native control, reopen, restore the original and reproduce both products."""
     import numpy as np
 
+    from .cloud_store import read_cloud_area
     from .export import render_saved_result
     from .operations import apply_operation, draft_digest, restore_revision
 
@@ -505,8 +569,17 @@ def _exercise_checkpoint(project: Path, scratch: Path, expected: dict[str, str])
         state = read_project(trial)
         revision, developed = state["working_revision"], state["developed_id"]
         manifest = read_revision(trial, revision, developed)
-        settings = manifest["background_light"]["settings"]
-        brightness = 0.0 if settings["brightness"] else 0.5
+        effect, setting, before, after = _trial_control(manifest)
+        updated = {**manifest[effect]["settings"], setting: after}
+        control = (
+            {
+                "action": "apply",
+                "settings": updated,
+                "area": read_cloud_area(trial, trial / "revisions" / revision, manifest),
+            }
+            if effect == "cloud"
+            else updated
+        )
         changed = apply_operation(
             trial,
             {
@@ -517,18 +590,18 @@ def _exercise_checkpoint(project: Path, scratch: Path, expected: dict[str, str])
                 "inputs_digest": draft_digest(trial),
                 "scope_xyxy": manifest["scope_xyxy"],
                 "candidate_comparison": True,
-                "background_light": dict(settings, brightness=brightness),
+                effect: control,
             },
         )
     with _validation_scope():
-        after = read_project(trial)
-        child = after["working_revision"]
+        edited_state = read_project(trial)
+        child = edited_state["working_revision"]
         edited = read_revision(trial, child, developed)
         if (
             child == revision
             or changed["revision"] != child
-            or after["accepted_revision"] != revision
-            or edited["background_light"]["settings"]["brightness"] != brightness
+            or edited_state["accepted_revision"] != revision
+            or edited.get(effect, {}).get("settings", {}).get(setting) != after
             or any(
                 edited["assets"][key] != manifest["assets"][key]
                 for key in (
@@ -549,9 +622,9 @@ def _exercise_checkpoint(project: Path, scratch: Path, expected: dict[str, str])
     if _replay_pixels(trial, trial / _HISTORY / "delivery") != expected:
         raise ProjectError("Restored editable checkpoint differs from historical rendering")
     return {
-        "control": "background_light.brightness",
-        "before": settings["brightness"],
-        "after": brightness,
+        "control": f"{effect}.{setting}",
+        "before": before,
+        "after": after,
         "trial_revision": child,
         "trial_native_rgb16": changed_hash,
     }

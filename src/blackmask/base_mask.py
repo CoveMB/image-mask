@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import stat
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -154,7 +155,9 @@ def read_base_mask(project: Path) -> dict[str, Any]:
     return {**_validate_base_bytes(project, data), "record_sha256": digest(data)}
 
 
-def ensure_base_previews(project: Path, selected: dict[str, Any]) -> Path:
+def ensure_base_previews(
+    project: Path, selected: dict[str, Any], *, temporary_parent: Path | None = None
+) -> Path:
     """Keep the source, neutral mask-on-black and same-scale pair together for the selected base."""
     from PIL import Image, ImageDraw
 
@@ -185,9 +188,11 @@ def ensure_base_previews(project: Path, selected: dict[str, Any]) -> Path:
         if os.path.lexists(candidate / "pair.json"):
             receipt = _read_json(candidate, "pair.json")
             if receipt.get("binding") == binding and receipt.get("placement") == transform:
-                if set(receipt["files"]) != set(names) or any(
-                    _regular_file_details(candidate, n)["sha256"] != receipt["files"][n]
-                    for n in names
+                files = receipt.get("files")
+                if (
+                    not isinstance(files, dict)
+                    or set(files) != set(names)
+                    or any(_regular_file_details(candidate, n)["sha256"] != files[n] for n in names)
                 ):
                     raise ProjectError("Selected base preview files disagree with their receipt")
                 return candidate
@@ -223,31 +228,43 @@ def ensure_base_previews(project: Path, selected: dict[str, Any]) -> Path:
     ):
         sheet.paste(panel, (x, 32))
         labels.text((x + 3, 8), label, fill="white")
-    stage = _private_temporary_directory(views, ".pair-")
-    for name, image in zip(names, (*panels, sheet), strict=True):
-        with (stage / name).open("xb") as stream:
-            image.save(stream, format="PNG", icc_profile=srgb_profile())
-            stream.flush()
-            os.fsync(stream.fileno())
-    _atomic_json(
-        stage / "pair.json",
-        {
-            "binding": binding,
-            "placement": transform,
-            "native_wh": selected["dimensions_wh"],
-            "preview_wh": [width, height],
-            "photo_rectangles": [
-                [0, 32, width, 32 + height],
-                [width + 12, 32, 2 * width + 12, 32 + height],
-            ],
-            "effect_view": "mask on black with appearance effects off",
-            "files": {n: _regular_file_details(stage, n)["sha256"] for n in names},
-        },
-        replace_existing=False,
-    )
-    _sync_directory(stage)
-    _publish_new_directory(stage, target)
+    scratch = views if temporary_parent is None else _root(temporary_parent)
+    stage = _private_temporary_directory(scratch, ".pair-")
+    try:
+        for name, image in zip(names, (*panels, sheet), strict=True):
+            with (stage / name).open("xb") as stream:
+                image.save(stream, format="PNG", icc_profile=srgb_profile())
+                stream.flush()
+                os.fsync(stream.fileno())
+        _atomic_json(
+            stage / "pair.json",
+            {
+                "binding": binding,
+                "placement": transform,
+                "native_wh": selected["dimensions_wh"],
+                "preview_wh": [width, height],
+                "photo_rectangles": [
+                    [0, 32, width, 32 + height],
+                    [width + 12, 32, 2 * width + 12, 32 + height],
+                ],
+                "effect_view": "mask on black with appearance effects off",
+                "files": {n: _regular_file_details(stage, n)["sha256"] for n in names},
+            },
+            replace_existing=False,
+        )
+        _sync_directory(stage)
+        _publish_new_directory(stage, target)
+    except BaseException as error:
+        try:
+            shutil.rmtree(stage)
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup_error:
+            error.add_note(f"Unpublished preview stage retained at {stage}: {cleanup_error}")
+        raise
     _sync_directory(views)
+    if scratch != views:
+        _sync_directory(scratch)
     return target
 
 

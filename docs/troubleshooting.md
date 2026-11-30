@@ -83,8 +83,9 @@ A publication collision means another tool/editor created a project asset while 
   result. Named photos use a per-photo `current.jpg`. A reviewed copy can be tested
   in a separate Library using the [migration workflow](library.md#rehearsing-a-collection-migration).
 - **A named final is missing from Results Preview.** Open its project and use
-  `preview finals-repair PROJECT` to republish its registered PNG from the
-  verified delivery. The photo's featured JPEG has its own repair command.
+  `blackmask --config FILE preview finals-repair PROJECT` with the project's Library
+  configuration to republish its registered PNG from the verified delivery. The
+  photo's featured JPEG has its own repair command.
 - **Gallery acceptance warning:** conservative Draft can remain after uncertain state
   sync or failed promotion. Inspect actual pointers and repair explicitly; a receipt
   or filename never grants photographic acceptance.

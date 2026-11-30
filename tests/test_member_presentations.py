@@ -4,7 +4,10 @@ import json
 import os
 import subprocess
 import sys
+import threading
+from http.client import HTTPConnection
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import numpy as np
 import pytest
@@ -15,7 +18,7 @@ from test_library_adoption import adoption_fixture
 from test_previews import generate, jpeg, managed, marker
 from test_stars_lifecycle import stars_request
 
-from blackmask import adoption, library, members, operations
+from blackmask import adoption, library, members, operations, presentations
 from blackmask.export import export_project, read_rgb16, saved_layers
 from blackmask.ingest import write_developed
 from blackmask.pixel_math import result_rgb8
@@ -36,6 +39,25 @@ from blackmask.previews import (
 )
 from blackmask.project import ProjectError, _json_bytes, digest, read_project
 from blackmask.review import review_project
+from blackmask.viewer import ReviewServer
+
+
+def write_placement(project, revision, developed_id, revision_digest, *, translation_xy=(2, 1)):
+    (project / "member-placement.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "kind": "member-placement",
+                "output_dimensions_wh": [9, 7],
+                "translation_xy": translation_xy,
+                "scale": 1.0,
+                "rgb8_encoding": "ordinary",
+                "developed_id": developed_id,
+                "source_revision": revision,
+                "revision_manifest_sha256": revision_digest,
+            }
+        )
+    )
 
 
 def test_same_number_finals_and_comparisons_remain_scoped_and_repairable(tmp_path):
@@ -113,6 +135,143 @@ def test_same_number_finals_and_comparisons_remain_scoped_and_repairable(tmp_pat
     assert outputs[0].read_bytes() == kept
 
 
+def test_final_registration_read_failure_preserves_completed_export(tmp_path, monkeypatch):
+    _, config, project = managed(tmp_path)
+    revision = generate(project, config)["revision"]
+    operations.accept_revision(project, revision, storage_config=config)
+
+    def unreadable(*args):
+        raise OSError("final registration read failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(presentations, "_final_record", unreadable)
+        delivery = export_project(project, storage_config=config)
+    assert delivery["final_preview"] == {
+        "status": "pending",
+        "directory": delivery["directory"],
+        "error": "final registration read failed",
+    }
+    assert (Path(delivery["directory"]) / TIFF).is_file()
+    assert export_project(project, storage_config=config)["final_preview"]["status"] == "current"
+
+
+def test_final_preview_repair_continues_after_collision(tmp_path):
+    _, config, project = managed(tmp_path)
+    revision = generate(project, config)["revision"]
+    operations.accept_revision(project, revision, storage_config=config)
+    native = export_project(project, storage_config=config)
+    named = export_project(
+        project,
+        storage_config=config,
+        framing={"left_px": 1, "top_px": 0, "right_px": 0, "bottom_px": 0},
+        accept_presentation=True,
+        presentation_name="wide",
+    )
+    collision = Path(named["final_preview"]["path"])
+    retry = Path(native["final_preview"]["path"])
+    # Keep the candidate that sorts last missing, so the first error must be isolated.
+    collision, retry = sorted((collision, retry))
+    expected = retry.read_bytes()
+    retry.unlink()
+    collision.write_bytes(b"keep this collision")
+    pending, repaired = repair_final_previews(project, config)
+    assert pending["status"] == "pending"
+    assert pending["final"] == collision.stem
+    assert "collision" in pending["error"]
+    assert repaired["path"] == str(retry)
+    assert retry.read_bytes() == expected
+    assert collision.read_bytes() == b"keep this collision"
+
+
+def test_featured_jpeg_switch_survives_previous_owners_invalid_placement(tmp_path):
+    _, config, first = managed(tmp_path)
+    revision = generate(first, config)["revision"]
+    developed_id = read_project(first)["developed_id"]
+    manifest_digest = digest((first / "revisions" / revision / "manifest.json").read_bytes())
+    second = members.fork_member(
+        config, first, "projects", "Second", revision=revision, manifest_sha256=manifest_digest
+    )
+    write_placement(first, revision, developed_id, manifest_digest)
+    assert refresh_result_preview(first, config)["status"] == "current"
+    gallery = jpeg(config, first)
+    assert marker(gallery)["member"]["name"] == first.name
+    assert marker(gallery)["placement_sha256"]
+    receipt = (first / "preview.json").read_bytes()
+    write_placement(first, revision, developed_id, "0" * 64)
+
+    assert members.set_featured(config, second)["status"] == "current"
+    assert marker(gallery)["member"]["name"] == second.name
+    assert (first / "preview.json").read_bytes() == receipt
+
+
+@pytest.mark.parametrize("placement_error", ["revision changed", "Invalid saved member placement"])
+def test_review_snapshot_keeps_native_state_when_placement_is_invalid(tmp_path, placement_error):
+    _, config, project = managed(tmp_path)
+    revision = generate(project, config)["revision"]
+    developed_id = read_project(project)["developed_id"]
+    if placement_error == "revision changed":
+        write_placement(project, revision, developed_id, "0" * 64)
+    else:
+        (project / "member-placement.json").write_text("{")
+    with ReviewServer(project, storage_config=config) as server:
+        snapshot = server.snapshot()
+        assert snapshot["working_revision"] == revision
+        assert snapshot["source_url"].startswith(f"/image/source/{developed_id}/")
+        assert snapshot["library_members"]["placement"] is None
+        assert placement_error in snapshot["library_members"]["placement_error"]
+        assert snapshot["preview"]["status"] == "pending"
+
+
+def test_member_window_start_failure_can_be_retried(tmp_path, monkeypatch):
+    _, config, first = managed(tmp_path)
+    revision = generate(first, config)["revision"]
+    manifest_digest = digest((first / "revisions" / revision / "manifest.json").read_bytes())
+    second = members.fork_member(
+        config, first, "projects", "Second", revision=revision, manifest_sha256=manifest_digest
+    )
+    key = {"kind": "projects", "name": second.name}
+
+    def start_failure(self):
+        raise RuntimeError("cannot start thread")
+
+    with ReviewServer(first, storage_config=config) as server:
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", start_failure)
+            try:
+                with pytest.raises(ProjectError, match="cannot start thread"):
+                    server.open_member(key)
+            finally:
+                # On the original code, shutdown would block forever on an unstarted server.
+                child = server.member_windows.get(second)
+                if child is not None:
+                    server.member_windows.pop(second)
+                    child.server_close()
+                    pytest.fail("Unstarted member window was published")
+        url = urlsplit(server.open_member(key))
+        connection = HTTPConnection(url.hostname, url.port, timeout=3)
+        try:
+            connection.request(
+                "GET",
+                url.path,
+                headers={
+                    "Sec-Fetch-Dest": "document",
+                    "Sec-Fetch-Mode": "navigate",
+                    "Sec-Fetch-Site": "same-site",
+                },
+            )
+            assert connection.getresponse().status == 200
+        finally:
+            connection.close()
+
+
+def test_closed_launch_cannot_open_member_window(tmp_path):
+    _, config, project = managed(tmp_path)
+    with ReviewServer(project, storage_config=config) as server:
+        server.server_close()
+        with pytest.raises(ProjectError, match="closed"):
+            server.open_member({"kind": "projects", "name": project.name})
+
+
 def test_frozen_placement_reopens_without_historical_source_and_refuses_changed_pixels(tmp_path):
     config_path, config, project = managed(tmp_path)
     generate(project, config)
@@ -173,9 +332,12 @@ def test_frozen_placement_reopens_without_historical_source_and_refuses_changed_
     (frozen / PNG).write_bytes(b"changed")
     with pytest.raises(ProjectError, match="differ from the accepted receipt"):
         register()
+    wrong_pixels = expected.copy()
+    wrong_pixels[0, 0, 0] ^= 1
+    Image.fromarray(wrong_pixels).save(frozen / PNG)
     accepted["files_sha256"][PNG] = digest((frozen / PNG).read_bytes())
     approval.write_text(json.dumps(accepted))
-    with pytest.raises((ProjectError, OSError)):
+    with pytest.raises(ProjectError, match="do not reproduce the accepted RGB8 PNG"):
         register()
     frozen.rename(tmp_path / "unavailable")
     reopened = subprocess.run(
@@ -206,18 +368,7 @@ print(json.dumps(replay_frozen_presentation(Path(project), load_storage_config(P
     replayed = json.loads(reopened.stdout)
     assert replayed["verified_rgb8"] and replayed["verified_rgb16"]
     assert read_project(project) == state
-    member_placement = {
-        "schema_version": 1,
-        "kind": "member-placement",
-        "output_dimensions_wh": [9, 7],
-        "translation_xy": [2, 1],
-        "scale": 1.0,
-        "rgb8_encoding": "ordinary",
-        "developed_id": state["developed_id"],
-        "source_revision": revision,
-        "revision_manifest_sha256": rhash,
-    }
-    (project / "member-placement.json").write_text(json.dumps(member_placement))
+    write_placement(project, revision, state["developed_id"], rhash)
     assert read_member_placement(project) == Placement((9, 7), (2, 1), "ordinary")
     operations.accept_revision(project, revision, storage_config=config)
     exported = export_project(
@@ -228,10 +379,31 @@ print(json.dumps(replay_frozen_presentation(Path(project), load_storage_config(P
     np.testing.assert_array_equal(
         np.asarray(Image.open(exported["final_preview"]["path"])), result_rgb8(canvas)
     )
-    member_placement["revision_manifest_sha256"] = "0" * 64
-    (project / "member-placement.json").write_text(json.dumps(member_placement))
+    native = export_project(project, storage_config=config)
+    assert native["mode"] == "native"
+    assert read_rgb16(Path(native["directory"]) / TIFF).shape == foreground.shape
+    write_placement(project, revision, state["developed_id"], rhash, translation_xy=(9, 1))
+    assert export_project(project, storage_config=config)["directory"] == native["directory"]
+    with pytest.raises(ProjectError, match="clips nonzero native alpha"):
+        export_project(project, storage_config=config, accept_presentation=True)
+    write_placement(project, revision, state["developed_id"], "0" * 64)
+    assert export_project(project, storage_config=config)["directory"] == native["directory"]
     with pytest.raises(ProjectError, match="revision changed"):
-        export_project(project, storage_config=config)
+        export_project(project, storage_config=config, accept_presentation=True)
+
+
+def test_placed_render_does_not_require_publication_disk_space(tmp_path, monkeypatch):
+    _, config, project = managed(tmp_path)
+    revision = generate(project, config)["revision"]
+
+    def disk_full(*args):
+        raise OSError("publication reserve not available")
+
+    monkeypatch.setattr(presentations, "check_space", disk_full)
+    native, display = presentations.render_placed_result(
+        project, revision, Placement((9, 7), (2, 1), "ordinary")
+    )
+    assert native.shape == display.shape == (7, 9, 3)
 
 
 def test_adopted_stars_export_uses_only_its_digest_bound_historical_source(tmp_path):

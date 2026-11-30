@@ -476,6 +476,7 @@ def import_photo(
         if len({(item["device"], item["inode"]) for item in details}) != len(details):
             raise ProjectError("Original and sidecars must be distinct regular files")
         source_hash = details[0]["sha256"]
+        check_capture_destination(config, source_hash)
         owner = _existing_owner(config, source_hash)
         if owner is not None:
             return owner
@@ -573,9 +574,12 @@ def _resume_locked(config: StorageConfig, directory: Path) -> Path:
             _atomic_json(attempt / "source.json", source)
         read_project(attempt)
         _exclusive_rename(attempt, project)
-        _sync_directory(bundle)
-        _sync_directory(directory)
     _validate_prepared_project(project, record)
+    if record["phase"] == "preparing":
+        _sync_directory(project.parent)
+        if project.parent != bundle:
+            _sync_directory(bundle)
+        _sync_directory(directory)
     _record_registry(bundle, project, record)
     validate_staged_adoption(directory, project)
     with _directory(inbox) as inbox_descriptor, _directory(bundle / "original") as originals:

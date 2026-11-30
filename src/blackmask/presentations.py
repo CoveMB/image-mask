@@ -115,7 +115,10 @@ def read_member_placement(project: Path) -> Placement | None:
         raw = _read_regular(project, "member-placement.json", 16384)
     except FileNotFoundError:
         return None
-    record = json.loads(raw)
+    try:
+        record = json.loads(raw)
+    except (ValueError, RecursionError) as error:
+        raise ProjectError(f"Invalid saved member placement: {error}") from error
     if (
         not isinstance(record, dict)
         or set(record)
@@ -184,7 +187,8 @@ def _render_placed(
         validate_series_cloud_work(
             sampling, (alpha.shape[1], alpha.shape[0]), manifest["cloud"]["settings"]
         )
-    resources = estimate_series_resources(
+    # In-memory renders still validate the allocation estimate.
+    estimate_series_resources(
         sampling,
         retained_native_bytes=foreground.nbytes + alpha.nbytes,
         transparent=False,
@@ -198,7 +202,6 @@ def _render_placed(
             manifest.get("stars", {}).get("settings", {}).get("relief", {}).get("enabled")
         ),
     )
-    check_space(project, resources["estimated_peak_bytes"] + 12 * w * h)
     weight, opacity = saved_shading(project, revision, alpha, manifest)
     backdrop = np.empty((h, w), bool) if dither else None
     pixels = render_series(
@@ -345,9 +348,9 @@ def register_delivery_preview(
     name: str | None,
 ) -> dict[str, Any]:
     """Record one completed delivery under the caller's member writer lock, then project it."""
-    record = _final_record(project, config, directory, name)
-    key = _final_key(record["revision"], name)
     try:
+        record = _final_record(project, config, directory, name)
+        key = _final_key(record["revision"], name)
         finals = saved_asset(project, "finals")
         with _directory(finals, create=True):
             pass
@@ -392,8 +395,12 @@ def repair_final_previews(project: Path, config: StorageConfig) -> list[dict[str
                 continue  # Initial publication aliases and interrupted state diagnostics.
             if not filename.endswith(".json"):
                 raise ProjectError("Unexpected file in final registrations")
-            record = json.loads(_read_regular(directory, filename, 16384))
-            results.append(_project_final(project, config, record, filename[:-5]))
+            key = filename[:-5]
+            try:
+                record = json.loads(_read_regular(directory, filename, 16384))
+                results.append(_project_final(project, config, record, key))
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                results.append({"status": "pending", "final": key, "error": str(error)})
         return results
 
 

@@ -40,6 +40,22 @@ def known_capture(config: StorageConfig, sha256: str) -> Path | None:
     return member
 
 
+def _bound_claim(config: StorageConfig, source_hash: str) -> Path | None:
+    from .library import _check_import_locations, _read_import
+
+    owner = known_capture(config, source_hash)
+    if owner is not None:
+        return owner
+    directory = config.destination / "Inbox/.imports" / ("P" + source_hash[:12])
+    if not os.path.lexists(directory):
+        return None
+    record = _read_import(directory)
+    if record["source_sha256"] != source_hash:
+        raise ProjectError("Bound Library import ID prefix collision; originals preserved")
+    _check_import_locations(config, directory, record)
+    return directory / "import.json"
+
+
 def selected_config(
     path: Path | None, *, experiment: bool, target: Path | None, collection_command: bool
 ) -> StorageConfig | None:
@@ -79,10 +95,11 @@ def check_standalone(project: Path, source_hash: str, *, experiment: bool) -> No
         raise ProjectError("An unregistered standalone cannot occupy the collection Library")
     if experiment:
         return
-    owner = known_capture(bound, source_hash)
-    if owner is not None:
+    claim = _bound_claim(bound, source_hash)
+    if claim is not None:
         raise ProjectError(
-            f"Collection capture already has a managed owner: {owner}. Open it or explicitly choose --experiment"
+            f"The bound Library already owns or has reserved this capture: {claim}. "
+            "Open or resume it there, or choose --experiment for an isolated copy"
         )
     if project.is_relative_to(checkout):
         raise ProjectError(
@@ -109,11 +126,12 @@ def check_capture_destination(config: StorageConfig, capture_hash: str) -> None:
         and config.destination != binding[1].destination
         and (
             config.destination.is_relative_to(binding[0])
-            or known_capture(binding[1], capture_hash) is not None
+            or _bound_claim(binding[1], capture_hash) is not None
         )
     ):
         raise ProjectError(
-            "This capture belongs to the bound Library. Open its registered member or choose --experiment for an isolated copy"
+            "The bound Library already owns or has reserved this capture. "
+            "Open or resume it there, or choose --experiment for an isolated copy"
         )
 
 

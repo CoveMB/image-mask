@@ -146,7 +146,6 @@ def audit_layout(config: StorageConfig, roots: list[Path]) -> dict[str, Any]:
                         children.clear()
                 if k == "projects":
                     for registration in (member / "finals").glob("*.json"):
-                        record = _read_json(registration.parent, registration.name)
                         target = (
                             config.destination
                             / "Results Preview"
@@ -156,6 +155,17 @@ def audit_layout(config: StorageConfig, roots: list[Path]) -> dict[str, Any]:
                             / (registration.stem + ".png")
                         )
                         final_views.add(target)
+                        try:
+                            record = _read_json(registration.parent, registration.name)
+                        except ProjectError as exc:
+                            issues.append(
+                                {
+                                    "path": str(registration),
+                                    "reason": "invalid_final_registration",
+                                    "detail": str(exc),
+                                }
+                            )
+                            continue
                         try:
                             if (
                                 record.get("kind") != "accepted-project-final"
@@ -189,7 +199,9 @@ def audit_layout(config: StorageConfig, roots: list[Path]) -> dict[str, Any]:
             issues.append({"path": str(photo), "reason": str(exc)})
     binding = workspace_binding()
     if not roots and binding and binding[1].destination == config.destination:
-        roots = [binding[0] / "local"]
+        local = binding[0] / "local"
+        if os.path.lexists(local):
+            roots = [local]
     for root in roots:
         root = _root(root)
         for directory, children, files in os.walk(root, followlinks=False):
@@ -239,7 +251,7 @@ def run(a: argparse.Namespace, config: StorageConfig | None) -> dict[str, Any]:
     if a.command == "members":
         return members.photo_registry(_selected_photo(config, a.photo))
     if a.command == "member-resume":
-        return {"project": str(members.resume_member(_selected_photo(config, a.photo)))}
+        return {"project": str(members.resume_member(_selected_photo(config, a.photo), config))}
     if a.command == "library-audit":
         return audit_layout(config, a.scan)
     if a.command.startswith("layout-"):

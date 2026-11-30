@@ -220,7 +220,10 @@ def main() -> int:
     exported.add_argument(
         "--accept-presentation",
         action="store_true",
-        help="Register the selected presentation as a final for this member",
+        help=(
+            "Register the selected presentation as a final. Use the member's saved placement "
+            "when present and no margins or series preset is selected"
+        ),
     )
     exported.add_argument("--presentation-name", help="Name for a distinct approved presentation")
     exported.add_argument(

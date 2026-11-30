@@ -2460,8 +2460,10 @@ Each named project's `finals/<revision>[--<presentation>].json` binds its delive
 and full-size viewing PNG. The PNG is also published at
 `Results Preview/<photo>/projects/<project>/<revision>[--<presentation>].png`.
 Separate accepted presentations can coexist. Framing, Match series and a saved member
-placement have their own photographic acceptance flag at export. A missing projection
-can be repaired from its verified delivery. A conflicting file is preserved.
+placement have their own photographic acceptance flag at export. With
+`--accept-presentation`, the exporter uses saved placement when present and gives
+explicit margins or Match series priority. A missing projection can be repaired
+from its verified delivery. A conflicting file is preserved.
 
 A migrated frozen presentation keeps the original approved TIFF, PNG, acceptance
 record and integer placement. Verification compares RGB16 samples and the exact
@@ -2469,7 +2471,11 @@ ordinary or backdrop-dithered RGB8 view against native reconstruction. A trimmed
 pre-Stars history can use an explicitly verified current-engine checkpoint. The
 old revision and manifest, approval and operands remain bound to the distinct new
 native identity under `history/pre-stars/`. Checkpoint creation also requires
-earlier-reader replay and an editable-source test. See the [Library workflow](library.md).
+earlier-reader replay and an editable-source test. The test saves, reopens and
+restores a disposable Background light brightness change, or a Cloud amount
+change for a Cloud-only checkpoint. Native descendants validate the hash-bound
+ancestry back to the checkpoint, including through intervening revisions without
+Stars. See the [Library workflow](library.md).
 
 Default export is exactly five regular files: `result_rgb16.tif`,
 `result_RGB8_VIEW.png`, `recipe.toml`, `manifest.json`, `README.txt`. Native output
@@ -2486,10 +2492,10 @@ remain exact and carry no ICC/gamma. A larger file container adds no captured de
 
 Repeatable `--variant` choices are independent: `black` adds `black_rgb16.tif`
 and `black_RGB8_VIEW.png`; `transparent` adds `transparent_RGBA8_VIEW.png`.
-Both follow the selected native, Add margins or Match series output geometry.
+Both follow the selected native, Add margins, Match series or saved placement geometry.
 `editable` does not imply either viewing alternative. In native mode it adds
-native operands to that folder. With Add margins (including zeros) or Match series,
-it adds a separate native editable sibling, not resampled layers in the primary.
+native operands to that folder. With Add margins (including zeros), Match series or
+saved placement, it adds a separate native editable sibling.
 Manual defaults remain compact, including saved spatial OFF/ON records. Final
 Codex-assisted exports explicitly request editable in the chosen presentation mode;
 intermediate edits remain in the project and do not imply photographic acceptance.

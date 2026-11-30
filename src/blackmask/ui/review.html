@@ -202,6 +202,7 @@
       <label><input id="libraryUseRevision" type="checkbox"> Start project from the viewed revision</label>
       <button id="libraryBranch">Start a named project</button>
       <button id="libraryPlaced" hidden>Preview saved placement</button>
+      <span id="libraryPlacementStatus" class="small" role="status"></span>
       <img id="libraryPlacedImage" hidden style="max-width:100%;max-height:55vh" alt="Result with the member’s saved placement">
     </details>
   </header>
@@ -990,6 +991,7 @@
         </fieldset>
         <fieldset id="libraryFinals" hidden><legend>Member final presentations</legend>
           <label><input id="registerPresentation" type="checkbox"> Accept this export’s placement or framing as a final</label>
+          <p class="small">Selecting this for an ordinary accepted Result export uses the member’s saved placement, when available.</p>
           <label>Presentation name <input id="presentationName" type="text"></label>
           <button id="libraryFinalsRepair">Repair this project’s final previews</button>
         </fieldset>
@@ -1134,6 +1136,7 @@
       imageKey = "",
       actionWasRunning = false,
       actionSubmitting = false,
+      presentationSubmission = null,
       imageLoading = false;
     const canvas = $("canvas"),
       ctx = canvas.getContext("2d");
@@ -2123,6 +2126,8 @@
       const library = state.library_members;
       $("libraryMembers").hidden = !library;
       $("libraryFinals").hidden = library?.current.kind !== "projects";
+      $("libraryPlacementStatus").textContent = library?.placement_error
+        ? "Saved placement unavailable · " + library.placement_error : "";
       if (library) {
         $("libraryMemberTitle").textContent = "Library · " + library.current.kind + " / " + library.current.name;
         const choices = $("libraryChoices"), previous = choices.value;
@@ -2213,12 +2218,21 @@
           r.record_file ? "Authoring saved; prepare to apply" : "",
           r.member ? "Saved " + r.member.kind + " / " + r.member.name : "",
           r.final_preview ? "Final preview · " + (r.final_preview.path || r.final_preview.error || r.final_preview.status) : "",
-          ...(Array.isArray(r.previews) ? r.previews.length ? r.previews.map(item => "Final preview · " + (item.path || item.error || item.status)) : ["This project has no registered finals."] : []),
+          ...(Array.isArray(r.previews) ? r.previews.length ? r.previews.map(item => "Final preview · " +
+            (item.final ? item.final + " · " : "") + (item.path || item.error || item.status)) : ["This project has no registered finals."] : []),
         ]
           .filter(Boolean)
           .join("\n");
       }
       const completed = !actionSubmitting && actionWasRunning && !a.running;
+      if (completed && presentationSubmission) {
+        if (!a.error && a.name === presentationSubmission.action &&
+            a.result?.revision === presentationSubmission.revision &&
+            a.result.final_preview?.status === "current") {
+          $("registerPresentation").checked = false;
+        }
+        presentationSubmission = null;
+      }
       const rimSettled = rimSubmissionSettled(a, completed);
       const retainedEffect = mistSubmission || cloudSubmission || starsSubmission || rimSubmission;
       const retainedEffectView = (completed || rimSettled) && retainedEffect && viewedBeforeRefresh !== retainedEffect.base.base_revision
@@ -2397,6 +2411,7 @@
           ? state.working_revision
           : undefined),
       );
+      if (placedViewKey && placedViewKey !== selectedPlacedView()) clearPlacedView();
       select("restoreRevision", revisions);
       if (completed && a.name === "framing-save" && framingSubmitted) {
         if (a.result?.framing_reload_required) framingNeedsReload = true;
@@ -2462,6 +2477,7 @@
         "previewRepair",
         "exportAccepted",
         "exportDraft",
+        "registerPresentation", "presentationName",
         "comparisonSave", "comparisonNative", "comparisonPresentation",
         "shadingApply",
         "shadingOpacityApply",
@@ -5350,7 +5366,7 @@
       invalidateAppearanceLayout();
       if ((name === "export" || name === "series-export") && !extra.draft && $("registerPresentation").checked && !$("libraryFinals").hidden) {
         extra = {...extra, accept_presentation:true, presentation_name:$("presentationName").value.trim() || null};
-        $("registerPresentation").checked = false;
+        presentationSubmission = {action:name, revision:extra.revision};
       }
       const section = name === "effects" && Object.keys(appearanceLabels).find(key => key !== "spatial_fade" && key in extra);
       const scalarDraft = section && appearanceScalarState(section);
@@ -5367,6 +5383,7 @@
         actionWasRunning = true;
         if (refreshInFlight) await refreshInFlight;
       } catch (error) {
+        presentationSubmission = null;
         if (appearanceScalarSubmitted === scalarSubmission) appearanceScalarSubmitted = null;
         throw error;
       } finally {
@@ -5384,6 +5401,7 @@
       const target=await (await api("/api/open-member",JSON.parse($("libraryChoices").value))).json();
       const next=new URL(target.url);
       if (next.protocol !== "http:" || next.hostname !== "127.0.0.1" || !next.port || !next.hash) throw Error("Invalid local member window");
+      if (authoringBusy() || dirty) throw Error("Finish the active action and save your guides before switching");
       location.assign(next.href);
     });
     $("libraryBase").onclick = guarded(() => {
@@ -5397,14 +5415,27 @@
     });
     $("libraryFeature").onclick = guarded(() => action("member-feature"));
     $("libraryFinalsRepair").onclick = guarded(() => action("finals-repair"));
-    let placedViewUrl=null;
-    $("libraryPlaced").onclick = guarded(async () => {
-      const revision=$("viewRevision").value, response=await api("/placed/"+encodeURIComponent(revision));
-      if (revision!==$("viewRevision").value) return;
+    let placedViewUrl = null, placedViewKey = null, placedViewRequest = 0;
+    function selectedPlacedView() {
+      const placement = state?.library_members?.placement, revision = $("viewRevision").value;
+      return placement && revision ? JSON.stringify([revision, placement]) : null;
+    }
+    function clearPlacedView() {
       if (placedViewUrl) URL.revokeObjectURL(placedViewUrl);
-      placedViewUrl=URL.createObjectURL(await response.blob());
-      $("libraryPlacedImage").src=placedViewUrl;
-      $("libraryPlacedImage").hidden=false;
+      placedViewUrl = placedViewKey = null;
+      $("libraryPlacedImage").hidden = true;
+    }
+    $("libraryPlaced").onclick = guarded(async () => {
+      const key = selectedPlacedView();
+      if (!key) return;
+      const request = ++placedViewRequest, revision = $("viewRevision").value;
+      const blob = await (await api("/placed/" + encodeURIComponent(revision))).blob();
+      if (request !== placedViewRequest || key !== selectedPlacedView()) return;
+      clearPlacedView();
+      placedViewKey = key;
+      placedViewUrl = URL.createObjectURL(blob);
+      $("libraryPlacedImage").src = placedViewUrl;
+      $("libraryPlacedImage").hidden = false;
     });
     function wholePixels(id) {
       const text = String($(id).value).trim(), value = Number(text);
@@ -5888,7 +5919,8 @@
     $("previewRepair").onclick = guarded(() => action("preview-repair", {}));
     $("panel").onchange = guarded(loadImage);
     $("viewRevision").onchange = guarded(async () => {
-      $("libraryPlacedImage").hidden = true;
+      placedViewRequest++;
+      clearPlacedView();
       await loadImage();
     });
     $("overlay").onchange = guarded(() => {

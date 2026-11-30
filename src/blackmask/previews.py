@@ -43,13 +43,7 @@ from .project import (
 JPEG_LIMIT = 16 * 1024**2
 GALLERY_ENCODING = "native-result-jpeg-v1"
 DITHERED_GALLERY_ENCODING = "native-result-jpeg-backdrop-dither-v2"
-IDENTITY_FIELDS = {
-    "schema_version",
-    "kind",
-    "photo_id",
-    "folder_basename",
-    "source_sha256",
-    "developed_id",
+REVISION_FIELDS = {
     "revision",
     "revision_manifest_sha256",
     "status",
@@ -80,6 +74,17 @@ def _read_regular(parent: Path, name: str, limit: int, *, jpeg: bool = False) ->
             return data
 
 
+def _preview_owner(source: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "kind": "result-preview",
+        "photo_id": source["library"]["photo_id"],
+        "folder_basename": source["library"]["folder_basename"],
+        "source_sha256": capture_sha256(source),
+        "developed_id": source["developed_id"],
+    }
+
+
 def _identity(project: Path, state: dict[str, Any]) -> dict[str, Any]:
     source = _read_json(project, "source.json")
     revision = state["latest_result_revision"]
@@ -89,12 +94,7 @@ def _identity(project: Path, state: dict[str, Any]) -> dict[str, Any]:
     if effects_stale(manifest) or not manifest["final_acceptable"]:
         raise ProjectError("Latest result cannot use a stale or prepared appearance")
     record = {
-        "schema_version": 1,
-        "kind": "result-preview",
-        "photo_id": source["library"]["photo_id"],
-        "folder_basename": source["library"]["folder_basename"],
-        "source_sha256": capture_sha256(source),
-        "developed_id": state["developed_id"],
+        **_preview_owner(source),
         "revision": revision,
         "revision_manifest_sha256": digest(
             saved_asset(project, f"revisions/{revision}/manifest.json").read_bytes()
@@ -121,11 +121,10 @@ def _identity(project: Path, state: dict[str, Any]) -> dict[str, Any]:
 
 
 def _validate_record(project: Path, value: Any, identity: dict[str, Any]) -> dict[str, Any]:
-    identity_fields = set(identity)
+    owner_fields = set(identity) - REVISION_FIELDS - {"placement_sha256"}
     if (
         not isinstance(value, dict)
-        or set(value) - {"placement_sha256"}
-        != (identity_fields - {"placement_sha256"}) | LAYOUT_FIELDS
+        or set(value) - {"placement_sha256"} != owner_fields | REVISION_FIELDS | LAYOUT_FIELDS
     ):
         raise ProjectError("Unrecognized result preview ownership record; preserved")
     if "placement_sha256" in value and (
@@ -137,13 +136,7 @@ def _validate_record(project: Path, value: Any, identity: dict[str, Any]) -> dic
         raise ProjectError("Invalid result preview placement digest")
     if value["encoding"] not in (GALLERY_ENCODING, DITHERED_GALLERY_ENCODING):
         raise ProjectError("Unrecognized result preview encoding; preserved")
-    for key in identity_fields - {
-        "revision",
-        "revision_manifest_sha256",
-        "status",
-        "encoding",
-        "placement_sha256",
-    }:
+    for key in owner_fields:
         if value[key] != identity[key] or type(value[key]) is not type(identity[key]):
             raise ProjectError("Foreign result preview identity; preserved")
     if value["status"] not in {"Draft", "Accepted"}:
@@ -215,8 +208,7 @@ def _owned_jpeg(
                             "Legacy featured JPEG needs one matching registered native receipt"
                         )
                     project = keepers[0]
-                    prior = _identity(project, read_project(project, validate_drafts=False))
-                    identity = {k: v for k, v in prior.items() if k in IDENTITY_FIELDS}
+                    identity = _preview_owner(_read_json(project, "source.json"))
                 elif member != identity["member"]:
                     # A featured-member change may legitimately replace the previous member's
                     # JPEG. Verify its own registered history before authorizing replacement.
@@ -238,8 +230,11 @@ def _owned_jpeg(
                     project = photo / member["kind"] / name_value
                     if validate_library_project(project, config) != photo:
                         raise ProjectError("Foreign featured gallery member")
-                    other = read_project(project, validate_drafts=False)
-                    identity = dict(_identity(project, other), schema_version=2, member=member)
+                    identity = dict(
+                        _preview_owner(_read_json(project, "source.json")),
+                        schema_version=2,
+                        member=member,
+                    )
             record = _validate_record(project, record, identity)
             if (
                 image.info.get("icc_profile") != srgb_profile()
