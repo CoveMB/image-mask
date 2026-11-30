@@ -1,7 +1,7 @@
 """Canonical native-coordinate typed guides, categorical labels and saved-value locks."""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any
@@ -146,11 +146,10 @@ def edit_guides(guides: dict[str, Any], edits: Any) -> dict[str, Any]:
 
 type NativeBox = tuple[int, int, int, int]
 type StrokeSegment = tuple[int, int, int, int, int]
+type RegionPart = tuple[NativeBox, StrokeSegment | None]
 
 
-def _region_parts(
-    region: dict[str, Any], width: int, height: int
-) -> Iterator[tuple[NativeBox, StrokeSegment | None]]:
+def _region_parts(region: Mapping[str, Any], width: int, height: int) -> Iterator[RegionPart]:
     """Yield native bounding boxes with the exact brush segment, if applicable."""
     if region["shape"] in {"rectangle", "box"}:
         x0, y0, x1, y1 = region["xyxy"]
@@ -177,10 +176,19 @@ def _region_mask(
     out: NDArray[np.bool_] | None = None,
 ) -> NDArray[np.bool_]:
     """Union a guide into an optional tile, keeping brush arithmetic in native coordinates."""
-    left, top, right, bottom = bounds or (0, 0, width, height)
+    return rasterize_region_parts(
+        _region_parts(region, width, height), bounds or (0, 0, width, height), out=out
+    )
+
+
+def rasterize_region_parts(
+    parts: Iterable[RegionPart], bounds: NativeBox, *, out: NDArray[np.bool_] | None = None
+) -> NDArray[np.bool_]:
+    """Rasterize native parts clipped to a half-open window using the registered brush."""
+    left, top, right, bottom = bounds
     shape = (bottom - top, right - left)
     mask = np.zeros(shape, dtype=bool) if out is None else out
-    for (x0, y0, x1, y1), segment in _region_parts(region, width, height):
+    for (x0, y0, x1, y1), segment in parts:
         x0, y0, x1, y1 = max(x0, left), max(y0, top), min(x1, right), min(y1, bottom)
         if x1 <= x0 or y1 <= y0:
             continue
@@ -201,6 +209,16 @@ def _region_mask(
             ) ** 2
             area |= distance2 <= radius**2
     return mask
+
+
+def feathered_support16(mask: NDArray[np.bool_], feather_px: int) -> NDArray[np.uint16]:
+    """Encode one guide's inward feather against a zero-padded support mask."""
+    weight = (
+        np.minimum(distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1] / feather_px, 1)
+        if feather_px
+        else mask
+    )
+    return np.rint(weight * 65535).astype(np.uint16)
 
 
 @dataclass(frozen=True)
@@ -240,13 +258,7 @@ def rasterize_regions(
         mask = _region_mask(region, width, height)
         if role == "support":
             mask &= scope
-            feather = region["feather_px"]
-            weight = (
-                np.minimum(distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1] / feather, 1)
-                if feather
-                else mask
-            )
-            support = np.maximum(support, np.rint(weight * 65535).astype(np.uint16))
+            np.maximum(support, feathered_support16(mask, region["feather_px"]), out=support)
         elif role == "lock":
             values = saved_alpha.get(region["revision"])
             if values is None or values.shape != shape or values.dtype != np.uint16:

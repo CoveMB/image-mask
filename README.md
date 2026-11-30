@@ -86,6 +86,11 @@ area. Strength, Detail scale, Grain guard and Protect highlights control the
 adjustment. It runs after Local tone curve and preserves the saved matte and
 protected RGB16. [Local texture](docs/workflow.md#local-texture)
 
+**Rim Light** brightens selected, light-facing silhouette segments. Trace short
+strokes on Source, set the native band width, and point the arrow toward the
+photographed light. The effect runs after Local texture and before Shadow fade.
+The matte, source and categorical locks are preserved. [Rim Light](docs/workflow.md#rim-light)
+
 **Fade into background** blends subject colour toward the chosen background using
 an editable oval, independently directed arcs, or both. It preserves alpha and
 keeps Shadow fade independent. **Fade target** defaults to **Base backdrop**.
@@ -286,6 +291,7 @@ The skill applies no photo edits.
 | Independent native area and linear-sRGB local exposure | `src/blackmask/exposure.py` |
 | Saved local tone curve and feathered linear-luminance RGB16 adjustment | `src/blackmask/tone_curve.py` |
 | Alpha-aware band-pass contrast and saved Local texture operands | `src/blackmask/texture.py` |
+| Selective native Rim Light geometry, gain and frozen operands | `src/blackmask/rim_light.py`, `src/blackmask/rim_light_store.py` |
 | Independent linear-sRGB Shadow fade and saved operands | `src/blackmask/shadow_fade.py` |
 | Native oval/arc fields and background-targeted colour blend | `src/blackmask/spatial_fade.py` |
 | Bounded, editable local fade reduction geometry | `src/blackmask/fade_reduction.py` |

@@ -7,6 +7,7 @@ from .guidance import identifier
 
 if TYPE_CHECKING:
     from .background_pattern import PatternSettings
+    from .rim_light import RimSettings
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class Recipe:
     background_pattern: "PatternSettings | None" = None
     cloud: dict[str, Any] | None = None
     stars: dict[str, Any] | None = None
+    rim_light: "RimSettings | None" = None
 
     def to_dict(self) -> dict[str, Any]:
         stars = {}
@@ -79,6 +81,7 @@ class Recipe:
             **({"mist": self.mist} if self.mist is not None else {}),
             **({"cloud": self.cloud} if self.cloud is not None else {}),
             **stars,
+            **({"rim_light": self.rim_light} if self.rim_light is not None else {}),
             **(
                 {"background_pattern": self.background_pattern}
                 if self.background_pattern is not None
@@ -110,6 +113,7 @@ class Recipe:
                 "mist",
                 "cloud",
                 "stars",
+                "rim_light",
                 "background_pattern",
             }
             != set(expected)
@@ -177,6 +181,13 @@ class Recipe:
             if dimensions_wh is None:
                 raise ValueError("Native dimensions required to validate Stars recipe")
             stars = stars_settings_from_recipe(value["stars"], dimensions_wh)
+        rim_light = None
+        if "rim_light" in value:
+            from .rim_light import validate_rim_settings
+
+            if dimensions_wh is None:
+                raise ValueError("Native dimensions required to validate Rim Light recipe")
+            rim_light = validate_rim_settings(value["rim_light"], dimensions_wh)
         cloud = None
         if "cloud" in value:
             from .cloud import validate_cloud_settings
@@ -264,4 +275,5 @@ class Recipe:
             background_pattern,
             cloud,
             stars,
+            rim_light,
         )

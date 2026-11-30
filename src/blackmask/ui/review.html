@@ -75,6 +75,7 @@
     button:focus-visible,
     input:focus-visible,
     select:focus-visible,
+    textarea:focus-visible,
     canvas:focus-visible {
       outline: 3px solid #73c5ff;
       outline-offset: 2px;
@@ -468,7 +469,7 @@
       <fieldset>
         <legend>Local exposure</legend>
         <p class="small">One reversible adjustment. Brighten or darken existing detail; alpha stays unchanged. An area replacement replaces this adjustment, including its previous area. No model or internet needed.</p>
-        <label>Canvas authoring mode <select id="authorMode"><option value="guides">Matting guides</option><option value="edge">Refine edge</option><option value="sharpening">Local sharpening area</option><option value="exposure">Local exposure area</option><option value="toneCurve">Tone curve area</option><option value="texture">Local texture area</option><option value="fade">Shadow fade area</option><option value="spatial">Fade shapes</option><option value="reduction">Fade reduction</option><option value="background-light">Background light</option><option value="background-pattern">Background pattern</option><option value="stars-relief">Stars relief</option><option value="cloud-placement">Cloud placement</option><option value="cloud-focus">Cloud clear focus</option><option value="cloud-coverage">Cloud coverage</option><option value="cloud-clear">Clear Cloud</option><option value="mist-placement">Mist coverage</option><option value="mist">Clear mist</option></select></label>
+        <label>Canvas authoring mode <select id="authorMode"><option value="guides">Matting guides</option><option value="edge">Refine edge</option><option value="sharpening">Local sharpening area</option><option value="exposure">Local exposure area</option><option value="toneCurve">Tone curve area</option><option value="texture">Local texture area</option><option value="rim">Rim Light strokes</option><option value="fade">Shadow fade area</option><option value="spatial">Fade shapes</option><option value="reduction">Fade reduction</option><option value="background-light">Background light</option><option value="background-pattern">Background pattern</option><option value="stars-relief">Stars relief</option><option value="cloud-placement">Cloud placement</option><option value="cloud-focus">Cloud clear focus</option><option value="cloud-coverage">Cloud coverage</option><option value="cloud-clear">Clear Cloud</option><option value="mist-placement">Mist coverage</option><option value="mist">Clear mist</option></select></label>
         <label>Exposure drawing <select id="exposureRole"><option value="regions">Apply area</option><option value="protection">Protect area</option></select></label>
         <label>Exposure shape <select id="exposureShape"><option value="stroke">Brush</option><option value="rectangle">Rectangle</option></select></label>
         <label>Brush radius (native pixels) <input id="exposureRadius" type="number" min="1" step="1" value="10" /></label>
@@ -817,6 +818,31 @@
         <p id="textureStatus" role="status" class="small"></p>
         <p id="textureDraftStatus" role="status" class="small"></p>
       </fieldset>
+      <fieldset id="rimControls" disabled>
+        <legend>Rim Light</legend>
+        <p class="small">Trace short sections of the silhouette and point the arrow toward the existing light. Zero degrees points right and 90° points down.</p>
+        <label><input id="rimEnabled" type="checkbox" /> Rim Light ON</label>
+        <label>Amount (%) <input id="rimAmount" type="number" min="0" max="100" step="any" /></label>
+        <label>Width (native pixels) <input id="rimWidth" type="number" min="1" max="64" step="any" /></label>
+        <label>Light direction (clockwise degrees, 0 to below 360) <input id="rimDirection" type="number" min="0" step="any" /></label>
+        <button id="rimTrace">Trace on Source</button>
+        <label>Draft strokes <select id="rimStrokes"></select></label>
+        <label>Native points (x,y pairs separated by spaces or line breaks)
+          <textarea id="rimPoints" class="wide" rows="3" spellcheck="false" aria-describedby="rimValidation"></textarea>
+        </label>
+        <button id="rimAddStroke">Add typed stroke</button>
+        <button id="rimRemove">Remove selected stroke</button>
+        <button id="rimClear">Clear draft strokes</button>
+        <label><input id="rimCandidate" type="checkbox" /> Explicitly compare Rim Light on this unaccepted candidate</label>
+        <button id="rimApply">Apply Rim Light</button>
+        <button id="rimDisable">Turn Rim Light OFF</button>
+        <button id="rimReload">Reload saved Rim Light</button>
+        <button id="rimRebind">Rebind pending Rim Light</button>
+        <label><input id="rimCompare" type="checkbox" /> Compare Rim Light OFF</label>
+        <p id="rimSavedStatus" role="status" class="small"></p>
+        <p id="rimDraftStatus" role="status" class="small"></p>
+        <p id="rimValidation" role="status" class="small"></p>
+      </fieldset>
       <fieldset>
         <legend>Shadow fade</legend>
         <p class="small">One independent, reversible soft-area fade. Darkens existing subject RGB by up to six stops in linear light; alpha is unchanged. Highlight preservation is tonal, not detail recognition. Protect dim hairs, saturated petals and translucent detail explicitly.</p>
@@ -1037,8 +1063,8 @@
       starsReliefCompare: ["/stars-relief-off", "Relief OFF comparison"],
       starsDepthCompare: ["/stars-depth-off", "Depth OFF comparison"],
     };
-    let starsDraft = null, starsSubmission = null;
-    const comparisonIds = ["cleanupBase", "exposureCompare", "fadeCompare", "sharpeningCompare", "toneCurveCompare", "textureCompare", "spatialCompare", "backgroundLightCompare", "patternCompare", "mistCompare", "cloudCompare", ...Object.keys(starsComparisons)];
+    let starsDraft = null, starsSubmission = null, rimDraft = null, rimSubmission = null;
+    const comparisonIds = ["cleanupBase", "exposureCompare", "fadeCompare", "sharpeningCompare", "toneCurveCompare", "textureCompare", "rimCompare", "spatialCompare", "backgroundLightCompare", "patternCompare", "mistCompare", "cloudCompare", ...Object.keys(starsComparisons)];
     const mistSettingsIds = ["mistEnabled", "mistDensityRange", "mistDensity", "mistColor", "mistHex", "mistSize", "mistCenterX", "mistCenterY", "mistRadiusX", "mistRadiusY", "mistSoftness", "mistStretch", "mistRotation", "mistSeed"];
     let mistDraft = null, mistSubmission = null, mistVersion = 0, loadedNativeView = null;
     let cloudDraft = null, cloudSubmission = null, cloudVersion = 0;
@@ -1105,7 +1131,7 @@
       });
       if (!response.ok) {
         let error = await response.json();
-        throw Error(error.error || "Local request failed");
+        throw Object.assign(Error(error.error || "Local request failed"), {rejectedPath:path});
       }
       return response;
     }
@@ -2154,8 +2180,9 @@
           .join("\n");
       }
       const completed = !actionSubmitting && actionWasRunning && !a.running;
-      const retainedEffect = mistSubmission || cloudSubmission || starsSubmission;
-      const retainedEffectView = completed && retainedEffect && viewedBeforeRefresh !== retainedEffect.base.base_revision
+      const rimSettled = rimSubmissionSettled(a, completed);
+      const retainedEffect = mistSubmission || cloudSubmission || starsSubmission || rimSubmission;
+      const retainedEffectView = (completed || rimSettled) && retainedEffect && viewedBeforeRefresh !== retainedEffect.base.base_revision
         && state.revisions.some(row => row.revision === viewedBeforeRefresh) ? viewedBeforeRefresh : undefined;
       syncToneCurve(current, a, completed);
       syncTexture(current, a, completed);
@@ -2163,6 +2190,7 @@
       syncCloud(current, a, completed);
       const submittedStarsCompleted = completed && !!starsSubmission;
       syncStars(current, a, completed);
+      const rimPublished = syncRim(current, a, rimSettled);
       syncPattern(current, a, completed, reload);
       const reductionSubmission = fadeReductionSubmitted;
       const reductionCompleted = completed && !a.error && reductionSubmission && a.name === "effects"
@@ -2271,7 +2299,7 @@
       const backgroundCompleted = scalarCompletedSection === "background";
       // A background submission never owns pending subject controls, even when a
       // newer scalar edit prevents that submission from clearing its own draft.
-      const preserveSubjectDrafts = (completed && backgroundPublished) || !!spatialCompleted || !!reductionCompleted || !!lightCompleted || submittedStarsCompleted;
+      const preserveSubjectDrafts = (completed && backgroundPublished) || !!spatialCompleted || !!reductionCompleted || !!lightCompleted || submittedStarsCompleted || rimSettled;
       if (reload || backgroundCompleted) backgroundDirty = false;
       if (completed) backgroundPublished = false;
       const savedBackground = current?.background?.settings || {color_srgb: "#000000", variation: 0};
@@ -2326,7 +2354,7 @@
       select(
         "viewRevision",
         revisions,
-        retainedEffectView || (state.working_revision && !$("viewRevision").value
+        retainedEffectView || (state.working_revision && (rimPublished || !$("viewRevision").value)
           ? state.working_revision
           : undefined),
       );
@@ -2440,6 +2468,7 @@
       updateMistControls();
       updateCloudControls();
       updateStarsControls();
+      updateRimControls();
       updatePatternControls();
       updateEdgeControls();
       $("previewRepair").disabled = authoringBusy() || !state?.preview || ["not_applicable","no_result"].includes(state.preview.status) || state.preview.reason === "configuration_required";
@@ -2473,7 +2502,7 @@
       return decoded;
     }
     function hasStaleEffects(record) {
-      return ["color_cleanup", "shading", "local_sharpening", "local_exposure", "local_tone_curve", "local_texture", "shadow_fade", "spatial_fade"]
+      return !!(record?.rim_light?.settings.enabled && record.rim_light.stale) || ["color_cleanup", "shading", "local_sharpening", "local_exposure", "local_tone_curve", "local_texture", "shadow_fade", "spatial_fade"]
         .some(name => record?.[name]?.enabled && record[name].stale);
     }
     function previewLabel(panel, revision, base, comparison) {
@@ -2482,11 +2511,12 @@
       const viewed = state.revisions.find(r => r.revision === revision),
         working = state.revisions.find(r => r.revision === state.working_revision);
       const isStale = hasStaleEffects(viewed) || hasStaleEffects(working);
-      if (base || isStale) return "Viewed " + revision + (isStale ? " · STALE appearance" : "") + " · BASE on pure black · cleanup OFF · Local sharpening OFF · local exposure OFF · Local tone curve OFF · Local texture OFF · Shadow fade OFF · shading OFF; rebuild or disable each stale enabled effect before appearance acceptance/export";
+      if (base || isStale) return "Viewed " + revision + (isStale ? " · STALE appearance" : "") + " · BASE on pure black · cleanup OFF · Local sharpening OFF · local exposure OFF · Local tone curve OFF · Local texture OFF · Rim Light OFF · Shadow fade OFF · shading OFF; rebuild or disable each stale enabled effect before appearance acceptance/export";
       const exposure = $("exposureCompare").checked || !viewed?.local_exposure?.enabled ? "OFF" : "ON " + viewed.local_exposure.settings.ev + " EV";
       const sharpening = $("sharpeningCompare").checked ? "OFF comparison" : viewed?.local_sharpening?.enabled ? "ON" : "OFF";
       const toneCurve = $("toneCurveCompare").checked ? "OFF comparison" : viewed?.local_tone_curve?.enabled ? "ON" : "OFF";
       const texture = $("textureCompare").checked ? "OFF comparison" : viewed?.local_texture?.enabled ? "ON" : "OFF";
+      const rimLabel = viewed?.rim_light ? " · Rim Light " + ($("rimCompare").checked ? "OFF comparison" : viewed.rim_light.settings.enabled ? "ON" : "OFF") : "";
       const fade = $("fadeCompare").checked ? "OFF comparison" : viewed?.shadow_fade?.enabled ? "ON" : "OFF";
       const lightLabel = " · Background light " + (["black", "gray", "white"].includes(panel) ? "excluded from diagnostic" : $("backgroundLightCompare").checked ? "OFF comparison" : viewed?.background_light?.settings?.enabled ? "ON" : "OFF");
       const mistLabel = panel === "result" && viewed?.mist ? " · Mist " + ($("mistCompare").checked ? "OFF comparison" : viewed.mist.settings.enabled ? "ON" : "OFF") : "";
@@ -2496,7 +2526,8 @@
       const patternLabel = panel === "result" && viewed?.background_pattern
         ? " · Background pattern " + ($("patternCompare").checked ? "OFF comparison" : viewed.background_pattern.settings.enabled ? "ON" : "OFF") : "";
       const spatialTarget = spatialTargetLabel(panel === "result" && !$("backgroundLightCompare").checked ? viewed?.spatial_fade?.settings : null);
-      const cleanup = (viewed?.color_cleanup?.enabled ? "ON" : "OFF") + " · Local sharpening " + sharpening + " · local exposure " + exposure + " · Local tone curve " + toneCurve + " · Local texture " + texture + " · Shadow fade " + fade + " · Fade into background " + ($("spatialCompare").checked ? "OFF comparison" : viewed?.spatial_fade?.enabled ? "ON · " + spatialTarget : "OFF") + ($("exposureCompare").checked ? " · curve, texture and fade recalculated from exposure-OFF RGB" : "");
+      const exposureDownstream = viewed?.rim_light?.settings.enabled ? "curve, texture, Rim Light and fade" : "curve, texture and fade";
+      const cleanup = (viewed?.color_cleanup?.enabled ? "ON" : "OFF") + " · Local sharpening " + sharpening + " · local exposure " + exposure + " · Local tone curve " + toneCurve + " · Local texture " + texture + rimLabel + " · Shadow fade " + fade + " · Fade into background " + ($("spatialCompare").checked ? "OFF comparison" : viewed?.spatial_fade?.enabled ? "ON · " + spatialTarget : "OFF") + ($("exposureCompare").checked ? " · " + exposureDownstream + " recalculated from exposure-OFF RGB" : "");
       if (!viewed?.shading?.enabled) return "Viewed " + revision + " · RGB8 preview · cleanup " + cleanup + " · shading OFF" + lightLabel + cloudLabel + mistLabel + patternLabel + starsLabel;
       const shading = viewed.shading,
         opacity = comparison === "" || $("exposureCompare").checked ? shading.opacity : Number(comparison);
@@ -2515,6 +2546,8 @@
       const edgePanel = panel === "result" ? "black" : panel;
       const spatialMap=$("spatialMap").value || "none", viewed=state.revisions.find(r=>r.revision===revision);
       if (!viewed?.stars?.settings.enabled || !viewed.final_acceptable) for (const id of Object.keys(starsComparisons)) $(id).checked = false;
+      if (!rimComparisonAvailable(viewed)) $("rimCompare").checked = false;
+      const rimComparison = $("rimCompare").checked && rimComparisonPanels.includes(panel);
       if (!viewed?.mist?.settings.enabled) $("mistCompare").checked = false;
       if (!viewed?.cloud?.settings.enabled) $("cloudCompare").checked = false;
       const reductionView = $("reductionView").value || "none";
@@ -2535,6 +2568,7 @@
         $("sharpeningCompare").checked,
         $("toneCurveCompare").checked,
         $("textureCompare").checked,
+        rimComparison,
         $("fadeCompare").checked,
         $("spatialCompare").checked,
         $("backgroundLightCompare").checked,
@@ -2547,6 +2581,7 @@
         reductionTarget(),
         spatialMap==="selected" ? selectedSpatialId : "",
         viewed?.revision_manifest_sha256,
+        selectedMaster,
         panel,
         revision,
         requestedCrop.join(","),
@@ -2566,6 +2601,7 @@
       updateMistControls();
       updateCloudControls();
       updateStarsControls();
+      updateRimControls();
       $("coordinate").textContent = "Loading native view…";
       $("shadingStatus").textContent = "Loading selected native view…";
       draw();
@@ -2576,7 +2612,7 @@
         const path =
           panel === "source"
             ? `/image/source/${state.developed_id}/${requestedCrop.join(",")}`
-            : `/image/${panel}/${revision}/${requestedCrop.join(",")}${$("cleanupBase").checked ? "/base" : selectedStarsComparison() && panel === "result" ? selectedStarsComparison()[0] : $("patternCompare").checked && panel === "result" ? "/background-pattern-off" : $("mistCompare").checked && panel === "result" ? "/mist-off" : $("cloudCompare").checked && panel === "result" ? "/cloud-off" : $("backgroundLightCompare").checked ? "/background-light-off": $("sharpeningCompare").checked ? "/sharpening-off" : $("exposureCompare").checked ? "/exposure-off" : $("toneCurveCompare").checked ? "/tone-curve-off" : $("textureCompare").checked ? "/texture-off" : $("fadeCompare").checked ? "/shadow-fade-off" : $("shadingPreview").value ? "/p" + $("shadingPreview").value : ""}`;
+            : `/image/${panel}/${revision}/${requestedCrop.join(",")}${$("cleanupBase").checked ? "/base" : rimComparison ? "/rim-off" : selectedStarsComparison() && panel === "result" ? selectedStarsComparison()[0] : $("patternCompare").checked && panel === "result" ? "/background-pattern-off" : $("mistCompare").checked && panel === "result" ? "/mist-off" : $("cloudCompare").checked && panel === "result" ? "/cloud-off" : $("backgroundLightCompare").checked ? "/background-light-off": $("sharpeningCompare").checked ? "/sharpening-off" : $("exposureCompare").checked ? "/exposure-off" : $("toneCurveCompare").checked ? "/tone-curve-off" : $("textureCompare").checked ? "/texture-off" : $("fadeCompare").checked ? "/shadow-fade-off" : $("shadingPreview").value ? "/p" + $("shadingPreview").value : ""}`;
         next = edgePath ? await bitmap(`${edgePath}/${edgePanel}`)
           : reductionView === "off" && !["source", "alpha"].includes(panel)
           ? await spatialBitmap("off", revision, requestedCrop, panel, true)
@@ -2604,7 +2640,7 @@
         next = null;
         nextOverlay = null;
         imageLoading = false;
-        if (!edge) loadedNativeView = {developed_id: selectedMaster, revision, sha256: viewed?.revision_manifest_sha256};
+        if (!edge) loadedNativeView = {developed_id: selectedMaster, revision, panel, sha256: viewed?.revision_manifest_sha256};
         if (edge && edgeSide === "candidate" && edgePanel !== "source") edgeSeen = edge.preview_id;
         $("shadingStatus").textContent = label;
         $("coordinate").textContent = "";
@@ -2628,6 +2664,7 @@
         updateMistControls();
         updateCloudControls();
         updateStarsControls();
+        updateRimControls();
       }
     }
     function draw() {
@@ -2668,8 +2705,10 @@
       const area = nativeAreaModes.includes(mode) && showMist ? effectArea(mode) : null;
       const cloudRole = cloudShapeRole(mode);
       const cloudRegions = cloudRole && cloudOutlinesReady() ? cloudDraft.area[cloudRole] : null;
-      if (mode === "edge" || $("overlay").value === "guides" || area || cloudRegions || mode === "reduction") {
-        const drawnRegions = cloudRegions || (mode === "edge" ? edgeOutlines() : mode === "reduction"
+      const rimReady = mode === "rim" && rimCanvasReady();
+      const rimRegions = mode === "rim" ? (rimReady ? rimOutlines() : []) : null;
+      if (mode === "edge" || $("overlay").value === "guides" || area || cloudRegions || rimRegions || mode === "reduction") {
+        const drawnRegions = rimRegions || cloudRegions || (mode === "edge" ? edgeOutlines() : mode === "reduction"
           ? (reductionDraft()?.area.regions || []).map(region => region.shape)
           : area
           ? [...area.regions.map(r => ({...r, role: "support"})), ...area.protection.map(r => ({...r, role: "lock"}))] : regions);
@@ -2684,6 +2723,7 @@
             lock: "#f6f",
           }[region.role];
           if (mode === "mist" && $("mistRegions").value === "regions:" + region.id) ctx.strokeStyle = "#ffcb72";
+          if (rimRegions && (region.id === $("rimStrokes").value || region === gesture)) ctx.strokeStyle = "#ffcb72";
           if (cloudRegions && $("cloudRegions").value === cloudRole + ":" + region.id) ctx.strokeStyle = "#ffcb72";
           else if (cloudRegions && cloudRole === "clear") ctx.strokeStyle = "#f6f";
           ctx.fillStyle = ctx.strokeStyle;
@@ -2703,7 +2743,7 @@
             ctx.strokeRect(x0 - crop[0], y0 - crop[1], x1 - x0, y1 - y0);
           } else {
             ctx.lineWidth = region.radius_px * 2;
-            if (mode === "edge") ctx.lineCap = "round";
+            if (mode === "edge" || rimRegions) ctx.lineCap = "round";
             ctx.globalAlpha = 0.5;
             region.points.forEach((p, i) =>
               i
@@ -2735,6 +2775,7 @@
         if (appearanceLayoutProposal) drawSpatialShapes(scale, appearanceLayoutProposal.settings, true);
       }
       ctx.restore();
+      if (rimReady) drawRimDirection();
     }
     function nativePosition(event, edge = false) {
       if (imageLoading || !image || !transform) return null;
@@ -3881,12 +3922,12 @@
     function starsStale(target) {
       return starsDraft?.dirty && fadeReductionAreaIdentity(starsDraft.base) !== fadeReductionAreaIdentity(target);
     }
-    function starsSameOperands(base, target) {
+    function sameNativeAlphaAndProtection(base, target) {
       return sameNativeSource(base, target) && !!base.alpha && base.alpha === target.alpha
         && !!base.protection && base.protection === target.protection;
     }
     function starsCanRebind(target) {
-      return starsSameOperands(starsDraft.base, target)
+      return sameNativeAlphaAndProtection(starsDraft.base, target)
         && (starsDraft.publishedRecord ?? starsDraft.base.record) === target.record;
     }
     function requireStarsView(draft = false) {
@@ -3978,7 +4019,7 @@
         && result.revision_manifest_sha256 === target.revision_manifest_sha256
         && result.base_manifest_sha256 === base.revision_manifest_sha256
         && (result.reused === true ? result.revision : result.parent) === base.base_revision
-        && starsSameOperands(base, target) && target.record === starsJSON(result.stars ?? null)
+        && sameNativeAlphaAndProtection(base, target) && target.record === starsJSON(result.stars ?? null)
         && submission.settings === starsJSON(row.stars.settings);
       const bound = verified && fadeReductionAreaIdentity(starsDraft.base) === fadeReductionAreaIdentity(base);
       const matchingRoot = bound && target.inputs_digest === result.inputs_digest
@@ -4081,6 +4122,309 @@
     for (const id of Object.keys(starsComparisons)) $(id).onchange = guarded(() => {
       if ($(id).checked) $("panel").value = "result";
       return compareChanged(id);
+    });
+
+    const rimComparisonPanels = ["result", "black", "gray", "white"];
+    const rimMaxStrokes = 8, rimMaxPoints = 1024;
+    const rimSettingIds = ["rimEnabled", "rimAmount", "rimWidth", "rimDirection"];
+    function rimBinding(row) {
+      return {...effectCurrentIdentity(), dimensions_wh: [...state.dimensions_wh],
+        revision_manifest_sha256: row?.revision_manifest_sha256 ?? null,
+        alpha: row?.alpha_sha256 ?? null, protection: row?.hard_protection_sha256 ?? null,
+        record: fadeReductionAreaIdentity(row?.rim_light ?? null), area: fadeReductionAreaIdentity(row?.rim_area ?? null)};
+    }
+    function rimStale(target) {
+      return rimDraft?.dirty && fadeReductionAreaIdentity(rimDraft.base) !== fadeReductionAreaIdentity(target);
+    }
+    function rimCanRebind(target) {
+      const saved = rimDraft.published ?? rimDraft.base;
+      return sameNativeAlphaAndProtection(rimDraft.base, target) && saved.record === target.record && saved.area === target.area;
+    }
+    function requireRimView({draft = false, edit = false} = {}) {
+      const row = workingEffectRevision();
+      if (!rimDraft || !matchingWorkingView(row) || authoringBusy() && !(edit && rimSubmission))
+        throw Error("Load the complete working view before editing Rim Light");
+      if (draft && rimStale(rimBinding(row))) throw Error("Rebind pending Rim Light or reload saved Rim Light first");
+      return row;
+    }
+    function rimComparisonAvailable(viewed) {
+      return !!(viewed?.final_acceptable && viewed.rim_light?.settings.enabled
+        && !hasStaleEffects(viewed) && !hasStaleEffects(workingEffectRevision()) && !activeEdgePreview());
+    }
+    function rimWidth() {
+      return effectNumber("rimWidth", "Rim Light width (native pixels)", 1, Math.min(64, ...state.dimensions_wh));
+    }
+    function rimDirection() {
+      return effectNumber("rimDirection", "Light direction (degrees)", 0, 360, {exclusiveMax:true});
+    }
+    function rimFormSettings() {
+      return {enabled:$("rimEnabled").checked, amount:effectNumber("rimAmount", "Rim Light amount (%)", 0, 100, {percent:true}),
+        width_px:rimWidth(), light_direction_degrees:rimDirection()};
+    }
+    function rimPointsText(points) { return points.map(point => point.join(",")).join("\n"); }
+    function rimStrokePoints(text) {
+      const pairs = text.trim().split(/\s+/, rimMaxPoints + 1), [width, height] = state.dimensions_wh;
+      if (pairs.length > rimMaxPoints) throw Error("Rim Light allows up to 1024 stroke points in total");
+      return pairs.map(pair => {
+        if (!/^\d+,\d+$/.test(pair)) throw Error("Enter each Rim Light point as native integer x,y coordinates");
+        const [x, y] = pair.split(",").map(Number);
+        if (x >= width || y >= height) throw Error("Rim Light points must be inside the native image");
+        return [x, y];
+      });
+    }
+    function rimFormRegions() {
+      const regions = rimDraft.regions.map(({pointsText, ...region}) => ({...region, points:rimStrokePoints(pointsText)}));
+      if (regions.reduce((total, region) => total + region.points.length, 0) > rimMaxPoints)
+        throw Error("Rim Light allows up to 1024 stroke points in total");
+      return regions;
+    }
+    function rimFormArea(enabled) {
+      const regions = rimFormRegions();
+      if (rimDraft.newPoints.trim()) throw Error("Add the typed stroke or clear its points before applying");
+      if (enabled && !regions.length) throw Error("Add a stroke to enable Rim Light");
+      return {regions};
+    }
+    function rimStrokeCapacity() {
+      if (rimDraft.regions.length >= rimMaxStrokes) throw Error("Rim Light allows up to eight strokes");
+      return rimMaxPoints - rimFormRegions().reduce((total, region) => total + region.points.length, 0);
+    }
+    function rimStrokeRadius() {
+      return Math.min(128, Math.max(...state.dimensions_wh), Math.ceil(2 * rimWidth()));
+    }
+    function selectedRimStroke() { return rimDraft?.regions.find(region => region.id === $("rimStrokes").value); }
+    function renderRimPoints() {
+      $("rimPoints").value = selectedRimStroke()?.pointsText ?? rimDraft.newPoints;
+    }
+    function renderRimStrokes(id) {
+      select("rimStrokes", [["", "New stroke"], ...rimDraft.regions.map((region, index) => [region.id, `Stroke ${index + 1}`])], id);
+      renderRimPoints();
+    }
+    function loadSavedRim(row) {
+      const settings = row?.rim_light?.settings ?? state.rim_defaults;
+      const regions = (row?.rim_area?.regions ?? []).map(({points, ...region}) => ({...region, pointsText:rimPointsText(points)}));
+      const selected = $("rimStrokes").value;
+      rimDraft = {base:rimBinding(row), dirty:false, version:(rimDraft?.version ?? 0) + 1, regions, newPoints:""};
+      $("rimControls").disabled = false;
+      $("rimEnabled").checked = settings.enabled;
+      $("rimAmount").value = backgroundPercentage(settings.amount);
+      $("rimWidth").max = Math.min(64, ...state.dimensions_wh);
+      $("rimWidth").value = String(settings.width_px);
+      $("rimDirection").value = String(settings.light_direction_degrees);
+      $("rimCandidate").checked = false;
+      renderRimStrokes(regions.find(region => region.id === selected)?.id ?? regions[0]?.id ?? "");
+    }
+    function updateRimControls() {
+      if (!rimDraft) return;
+      const row = workingEffectRevision(), target = rimBinding(row), stale = rimStale(target);
+      const matching = matchingWorkingView(row), writable = matching && !authoringBusy();
+      const editing = matching && !stale && (writable || !!rimSubmission), selected = selectedRimStroke();
+      const candidate = row?.revision !== state.accepted_revision, canRebind = stale && rimCanRebind(target);
+      const viewed = state.revisions.find(record => record.revision === $("viewRevision").value);
+      let invalid = "", canAdd = false;
+      if (!stale) {
+        try {
+          if (rimDraft.newPoints.trim()) {
+            if (rimStrokePoints(rimDraft.newPoints).length > rimStrokeCapacity()) throw Error("Rim Light allows up to 1024 stroke points in total");
+            rimStrokeRadius();
+            canAdd = true;
+          }
+          rimFormArea(rimFormSettings().enabled);
+        } catch (error) { invalid = error.message; }
+      }
+      for (const id of [...rimSettingIds, "rimStrokes", "rimPoints"]) $(id).disabled = !editing;
+      $("rimTrace").disabled = !writable || stale;
+      $("rimAddStroke").disabled = !editing || !!selected || !canAdd;
+      $("rimRemove").disabled = !editing || !selected;
+      $("rimClear").disabled = !editing || !rimDraft.regions.length && !rimDraft.newPoints;
+      if (!candidate) $("rimCandidate").checked = false;
+      $("rimCandidate").disabled = !writable || stale || !candidate;
+      $("rimApply").disabled = !writable || stale || !!invalid || candidate && !$("rimCandidate").checked;
+      $("rimDisable").disabled = !writable || !row?.rim_light?.settings.enabled;
+      $("rimReload").disabled = !writable || !rimDraft.dirty;
+      $("rimRebind").disabled = !writable || !canRebind;
+      $("rimCompare").disabled = !rimComparisonPanels.includes($("panel").value) || !rimComparisonAvailable(viewed);
+      const saved = viewed?.rim_light;
+      const savedLabel = saved?.settings.enabled
+        ? saved.stale ? "Saved Rim Light STALE · Rebuild or turn OFF" : "Saved Rim Light ON"
+        : saved ? "Saved Rim Light OFF" : "No saved Rim Light";
+      const savedStatus = (viewed ? (viewed === row ? "Working view" : "Historical view") + " · " + viewed.revision + " · " : "") + savedLabel;
+      const draftStatus = stale ? "Stale · Unapplied changes · " + (canRebind ? "Rebind pending Rim Light on the working view." : "Reload saved Rim Light before applying.")
+        : rimDraft.dirty ? "Unapplied changes · Preview shows the selected saved revision" : "";
+      for (const [id, value] of Object.entries({rimSavedStatus:savedStatus, rimDraftStatus:draftStatus, rimValidation:invalid}))
+        if ($(id).textContent !== value) $(id).textContent = value;
+    }
+    function markRimDirty() {
+      rimDraft.dirty = true;
+      rimDraft.version++;
+      updateRimControls();
+      draw();
+    }
+    function addRimStroke(points, radius, typed = false) {
+      if (!points.length || points.length > rimStrokeCapacity()) throw Error("Rim Light allows up to 1024 stroke points in total");
+      const id = "rim-" + crypto.randomUUID();
+      rimDraft.regions.push({id, role:"support", shape:"stroke", pointsText:rimPointsText(points), radius_px:radius,
+        feather_px:Math.max(1, Math.floor(radius / 2))});
+      if (typed) rimDraft.newPoints = "";
+      renderRimStrokes(id);
+      markRimDirty();
+    }
+    function rimSubmissionSettled(actionState, completed) {
+      return !!(rimSubmission && !actionSubmitting && !actionState.running && (completed
+        || rimSubmission.uncertain && rimSubmission.previousAction !== fadeReductionAreaIdentity(actionState)));
+    }
+    function syncRim(row, actionState, settled) {
+      if (!state.rim_defaults) return false;
+      const target = rimBinding(row), submission = rimSubmission, base = submission?.base, result = actionState.result;
+      const verified = !!(settled && !actionState.error && actionState.name === "effects" && row?.rim_light
+        && state.developed_id === result?.developed_id && result.revision === row.revision
+        && result.revision_manifest_sha256 === target.revision_manifest_sha256
+        && result.base_manifest_sha256 === base.revision_manifest_sha256
+        && (result.reused === true ? result.revision : result.parent) === base.base_revision
+        && sameNativeAlphaAndProtection(base, target) && target.record === fadeReductionAreaIdentity(result.rim_light)
+        && target.area === fadeReductionAreaIdentity(result.rim_area) && target.area === submission.area
+        && submission.settings === fadeReductionAreaIdentity(row.rim_light.settings));
+      const bound = verified && fadeReductionAreaIdentity(rimDraft.base) === fadeReductionAreaIdentity(base);
+      const matchingRoot = bound && target.inputs_digest === result.inputs_digest && target.authoring_digest === base.authoring_digest;
+      const clean = matchingRoot && submission.apply && rimDraft.version === submission.version;
+      if (bound && !clean && rimDraft.dirty) {
+        if (matchingRoot) {
+          rimDraft.base = target;
+          rimDraft.published = null;
+        } else rimDraft.published = {record:target.record, area:target.area};
+      }
+      if (settled) {
+        submission.verified = verified;
+        submission.failed = actionState.name === "effects" && !!actionState.error;
+        if (verified && submission.notice && $("message").textContent === submission.notice) message("");
+        if (target.base_revision !== base.base_revision) $("rimCandidate").checked = false;
+        rimSubmission = null;
+      }
+      if (clean || !rimDraft || !rimDraft.dirty && !rimSubmission
+        && fadeReductionAreaIdentity(rimDraft.base) !== fadeReductionAreaIdentity(target)) loadSavedRim(row);
+      return verified;
+    }
+    async function submitRim(apply) {
+      const row = requireRimView({draft:apply});
+      requireSaved();
+      if (!apply && !row.rim_light?.settings.enabled) return;
+      const unaccepted = row.revision !== state.accepted_revision;
+      if (apply && unaccepted && !$("rimCandidate").checked)
+        throw Error("Choose an accepted base or explicitly compare Rim Light on this candidate");
+      const base = rimBinding(row), settings = apply ? rimFormSettings() : {...row.rim_light.settings, enabled:false};
+      const area = apply ? rimFormArea(settings.enabled) : row.rim_area;
+      if (apply && !rimDraft.dirty) markRimDirty();
+      const submission = {apply, base, version:rimDraft.version, settings:fadeReductionAreaIdentity(settings),
+        area:fadeReductionAreaIdentity(area), previousAction:fadeReductionAreaIdentity(state.action)};
+      rimSubmission = submission;
+      try {
+        await action("effects", {...effectCurrentIdentity(), revision_manifest_sha256:base.revision_manifest_sha256,
+          scope_xyxy:[0, 0, ...state.dimensions_wh], candidate_comparison:apply && unaccepted,
+          rim_light:apply ? {action:"apply", settings, area} : {action:"disable"}});
+      } catch (error) {
+        // A failed response can still mean the server published the edit. Keep the draft and
+        // verify any later receipt against the submitted revision, record and area.
+        if (error.rejectedPath === "/api/action") {
+          if (rimSubmission === submission) rimSubmission = null;
+          updateRimControls();
+          throw error;
+        }
+        if (rimSubmission === submission) {
+          submission.uncertain = true;
+          await refresh().catch(() => null);
+        }
+        if (!submission.verified && !submission.failed) {
+          submission.notice = error.message + " · Rim Light response unconfirmed. Pending changes kept.";
+          message(submission.notice);
+        }
+      }
+    }
+    function rimCanvasReady() {
+      const row = workingEffectRevision();
+      return !!(rimDraft && $("authorMode").value === "rim" && $("panel").value === "source"
+        && loadedNativeView?.panel === "source" && matchingWorkingView(row) && !rimStale(rimBinding(row)));
+    }
+    function rimOutlines() {
+      const outlines = [];
+      for (const region of rimDraft.regions) {
+        try { outlines.push({...region, points:rimStrokePoints(region.pointsText)}); }
+        catch { /* Preserve invalid typed points until corrected. */ }
+      }
+      if (gesture?.rim) outlines.push(gesture);
+      return outlines;
+    }
+    function drawRimDirection() {
+      let angle;
+      try { angle = rimDirection(); } catch { return; }
+      ctx.save();
+      ctx.translate(32, 32);
+      ctx.rotate(angle * Math.PI / 180);
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(-18, 0); ctx.lineTo(18, 0);
+      ctx.moveTo(10, -7); ctx.lineTo(18, 0); ctx.lineTo(10, 7);
+      ctx.lineWidth = 5; ctx.strokeStyle = "#16191d"; ctx.stroke();
+      ctx.lineWidth = 2; ctx.strokeStyle = "#ffcb72"; ctx.stroke();
+      ctx.restore();
+    }
+    function appendRimPoint(stroke, point) {
+      if (!point) throw Error("Stroke left the source crop. Draw it again inside the crop.");
+      const pixel = point.map(Math.floor), last = stroke.points.at(-1);
+      if (pixel.every((value, axis) => value === last[axis])) return;
+      if (stroke.points.length >= stroke.capacity) throw Error("Rim Light allows up to 1024 stroke points in total");
+      stroke.points.push(pixel);
+    }
+    for (const id of rimSettingIds) $(id).oninput = markRimDirty;
+    $("rimTrace").onclick = guarded(async () => {
+      requireRimView({draft:true});
+      gesture = null;
+      $("authorMode").value = "rim";
+      $("panel").value = "source";
+      $("overlay").value = "none";
+      $("candidate").value = "";
+      await loadImage();
+      draw();
+    });
+    $("rimStrokes").onchange = () => { renderRimPoints(); updateRimControls(); draw(); };
+    $("rimPoints").oninput = () => {
+      const selected = selectedRimStroke();
+      if (selected) selected.pointsText = $("rimPoints").value;
+      else rimDraft.newPoints = $("rimPoints").value;
+      markRimDirty();
+    };
+    $("rimAddStroke").onclick = guarded(() => {
+      requireRimView({draft:true, edit:true});
+      if (!selectedRimStroke()) addRimStroke(rimStrokePoints(rimDraft.newPoints), rimStrokeRadius(), true);
+    });
+    $("rimRemove").onclick = guarded(() => {
+      requireRimView({draft:true, edit:true});
+      const selected = selectedRimStroke();
+      rimDraft.regions = rimDraft.regions.filter(region => region !== selected);
+      renderRimStrokes("");
+      markRimDirty();
+    });
+    $("rimClear").onclick = guarded(() => {
+      requireRimView({draft:true, edit:true});
+      rimDraft.regions = []; rimDraft.newPoints = "";
+      renderRimStrokes("");
+      markRimDirty();
+    });
+    $("rimCandidate").onchange = updateRimControls;
+    $("rimApply").onclick = guarded(() => submitRim(true));
+    $("rimDisable").onclick = guarded(() => submitRim(false));
+    $("rimCompare").onchange = guarded(() => compareChanged("rimCompare"));
+    $("rimReload").onclick = guarded(() => {
+      const row = requireRimView();
+      if (rimDraft.dirty && !confirm("Replace pending Rim Light settings and strokes with saved Rim Light?")) return;
+      rimSubmission = null;
+      loadSavedRim(row); updateRimControls(); draw();
+    });
+    $("rimRebind").onclick = guarded(() => {
+      const target = rimBinding(requireRimView());
+      if (!rimStale(target) || !rimCanRebind(target)) throw Error("Saved Rim Light or its native dependencies changed. Reload saved Rim Light first.");
+      rimDraft.base = target; rimDraft.published = null;
+      $("rimCandidate").checked = false;
+      markRimDirty();
     });
 
     function backgroundLightIdentity() {
@@ -5520,12 +5864,14 @@
       const patternMode = $("authorMode").value === "background-pattern";
       const mode = $("authorMode").value;
       const edgeMode = mode === "edge";
+      const rimMode = mode === "rim";
+      if (gesture?.rim && gesture.pointerId !== event.pointerId) return;
       const mistPlacement = mode === "mist-placement";
       const cloudPlacement = mode === "cloud-placement", cloudFocus = mode === "cloud-focus", cloudRole = cloudShapeRole(mode);
       const cloudMode = cloudPlacement || cloudFocus || cloudRole;
       const cloudShape = cloudRole ? $("cloudShape").value : null;
       const effectMode = nativeAreaModes.includes(mode) || mode === "reduction" ? mode : null;
-      const panMode = event.shiftKey || (!effectMode && !spatialMode && !lightMode && !patternMode && !edgeMode && !mistPlacement && !cloudMode && $("shape").value === "pan");
+      const panMode = event.shiftKey || (!effectMode && !spatialMode && !lightMode && !patternMode && !edgeMode && !rimMode && !mistPlacement && !cloudMode && $("shape").value === "pan");
       const point = nativePosition(event, spatialMode || lightMode || patternMode || mistPlacement || cloudPlacement || cloudFocus || cloudShape === "rectangle");
       if (!panMode && (authoringBusy() || imageLoading)) {
         message(
@@ -5534,6 +5880,17 @@
         return;
       }
       if (!panMode && !point) return;
+      if (rimMode && !panMode) {
+        try {
+          if (!rimCanvasReady()) throw Error("Use Trace on Source to draw on the matching working view");
+          const capacity = rimStrokeCapacity();
+          if (capacity < 1) throw Error("Rim Light allows up to 1024 stroke points in total");
+          gesture = {rim:true, role:"support", points:[point.map(Math.floor)], radius_px:rimStrokeRadius(),
+            capacity, view:loadedNativeView, pointerId:event.pointerId};
+          canvas.setPointerCapture(event.pointerId); draw();
+        } catch (error) { message(error.message); }
+        return;
+      }
       if (patternMode && !panMode) {
         try { beginPatternPlacement(event, point); }
         catch (error) { message(error.message); }
@@ -5619,6 +5976,10 @@
           gesture.pan[1] + event.clientY - gesture.start[1],
         ];
         draw();
+      } else if (gesture.rim && gesture.pointerId === event.pointerId) {
+        try { appendRimPoint(gesture, point); }
+        catch (error) { gesture = null; message(error.message); }
+        draw();
       } else if (gesture.edgeRole && gesture.edgeRadius > 0) {
         if (!point) {
           gesture = null; draw(); message("Stroke left the source crop. Draw it again inside the crop.");
@@ -5651,7 +6012,17 @@
     canvas.onpointerup = (event) => {
       if (!gesture) return;
       const g = gesture;
+      if (g.rim && g.pointerId !== event.pointerId) return;
       gesture = null;
+      if (g.rim) {
+        try {
+          if (authoringBusy() || !rimCanvasReady() || g.view !== loadedNativeView)
+            throw Error("Rim Light stroke cancelled because its native view changed");
+          appendRimPoint(g, nativePosition(event));
+          addRimStroke(g.points, g.radius_px);
+        } catch (error) { message(error.message); draw(); }
+        return;
+      }
       if (g.panMode) return;
       if(g.spatialId || g.lightHandle || g.patternRotation) return;
       if (authoringBusy() || imageLoading) {
@@ -5705,9 +6076,15 @@
         message(error.message);
       }
     };
-    canvas.onpointercancel = () => { const edge = gesture?.edgeRole; gesture = null; if (edge) draw(); };
+    canvas.onpointercancel = (event) => {
+      if (gesture?.rim && event && gesture.pointerId !== event.pointerId) return;
+      const outlined = gesture?.edgeRole || gesture?.rim;
+      gesture = null;
+      if (outlined) draw();
+    };
     canvas.onkeydown = (event) => {
       if (editStarsOvalKey(event)) return;
+      if (event.key === "Escape" && gesture?.rim) { event.preventDefault(); gesture = null; draw(); return; }
       if (event.key === "Escape" && (["mist", "mist-placement"].includes($("authorMode").value) || $("authorMode").value.startsWith("cloud-"))) { event.preventDefault(); gesture = null; draw(); return; }
       if (event.key === "Escape" && $("authorMode").value === "background-light" && !authoringBusy()) {event.preventDefault(); gesture = null; reloadBackgroundLight(); return;}
       if (event.key === "Escape" && $("authorMode").value === "reduction") {event.preventDefault(); gesture = null; reloadFadeReduction(); return;}

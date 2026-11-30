@@ -46,6 +46,15 @@ from .project import (
     read_project,
     read_revision,
 )
+from .rim_light_store import (
+    RIM_ALPHA_ROLE,
+    RIM_AREA_ROLE,
+    RIM_PROTECTION_ROLE,
+    RIM_SETTINGS_ROLE,
+    RIM_WEIGHT_ROLE,
+    rim_enabled,
+    rim_selection_bytes,
+)
 from .shadow_fade import shadow_fade_files
 from .spatial_fade import (
     SpatialFadeOperands,
@@ -331,6 +340,7 @@ def saved_layers(
     exposure_off: bool = False,
     tone_curve_off: bool = False,
     texture_off: bool = False,
+    rim_off: bool = False,
     shadow_fade_off: bool = False,
     shadow_reduction_off: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
@@ -348,6 +358,7 @@ def saved_layers(
         exposure_off=exposure_off,
         tone_curve_off=tone_curve_off,
         texture_off=texture_off,
+        rim_off=rim_off,
         shadow_fade_off=shadow_fade_off,
         shadow_reduction_off=shadow_reduction_off,
     )
@@ -937,6 +948,14 @@ VAPOR_EXPORT_VERSION = "requested-result-v8"
 WISPY_VAPOR_EXPORT_VERSION = "requested-result-v9"
 CLOUD_EXPORT_VERSION = "requested-result-v10"
 STARS_EXPORT_VERSION = "requested-result-v11"
+RIM_EXPORT_VERSION = "requested-result-v12"
+_RIM_DELIVERY_ROLES = {
+    "rim_settings.json": (RIM_SETTINGS_ROLE, "settings_sha256"),
+    "rim_area.json": (RIM_AREA_ROLE, "area_sha256"),
+    "rim_weight16.png": (RIM_WEIGHT_ROLE, "weight_sha256"),
+    "rim_alpha16.png": (RIM_ALPHA_ROLE, "alpha_sha256"),
+    "rim_hard_protection.png": (RIM_PROTECTION_ROLE, "protection_sha256"),
+}
 _STARS_DELIVERY_ROLES = {
     "stars_settings.json": ("stars/settings.json", "settings_sha256"),
     "stars_hard_protection.png": ("supports/protection.png", "protection_sha256"),
@@ -1114,6 +1133,7 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
     lit_fade_target = uses_lit_fade_target(record.get("spatial_fade"))
     has_curve = "local_tone_curve" in record["effects"]
     has_texture = "local_texture" in record["effects"]
+    has_rim = "rim_light" in record
     foreground_effects = (
         "Local sharpening, local exposure, Local tone curve and Shadow fade"
         if has_curve
@@ -1122,6 +1142,10 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
     if has_texture:
         foreground_effects = foreground_effects.replace(
             " and Shadow fade", ", Local texture and Shadow fade"
+        )
+    if has_rim:
+        foreground_effects = foreground_effects.replace(
+            " and Shadow fade", ", Rim Light and Shadow fade"
         )
     text = record["label"] + "\nProcessed sRGB RGB16 TIFF; PNGs are reduced-precision views. "
     text += f"Selected foreground already includes {foreground_effects}; apply none again. "
@@ -1214,6 +1238,10 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
             post_exposure = post_exposure.replace("Shadow fade", "Local texture, Shadow fade")
             unfaded_effects = "sharpening, exposure, the curve if saved, and texture"
             selected_effects = foreground_effects
+        if has_rim:
+            post_exposure = post_exposure.replace("Shadow fade", "Rim Light, Shadow fade")
+            unfaded_effects += ", then Rim Light"
+            selected_effects = foreground_effects
         text += (
             "Replay Local sharpening from unsharpened_foreground_rgb16.tif (cleanup-selected RGB), "
             "sharpening_support16.png/protection16.png/alpha16.png and sharpening_settings.json. "
@@ -1226,6 +1254,8 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
         )
     if "local_tone_curve" in record:
         next_stage = "Local texture, then Shadow fade" if has_texture else "Shadow fade"
+        if has_rim:
+            next_stage = next_stage.replace("Shadow fade", "Rim Light, then Shadow fade")
         text += (
             "For Local tone curve replay, start with uncurved_foreground_rgb16.tif after Exposure. "
             "Apply linear-srgb-local-tone-curve-v1 with tone_curve_support16.png, "
@@ -1236,13 +1266,18 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
             "alpha/background composition. Curve-bearing revisions require the updated reader.\n"
         )
     if "local_texture" in record:
+        after_texture = "Rim Light, then Shadow fade" if has_rim else "Shadow fade next"
+        starting_layers = (
+            "Rim Light and Texture. Use selected foreground to start after Shadow fade. "
+            if has_rim
+            else "Texture. Starting from selected foreground skips both Texture and Shadow fade. "
+        )
         text += (
             "For Local texture replay, start with untextured_foreground_rgb16.tif after the tone curve. "
             "Apply linear-srgb-local-texture-v1 with texture_support16.png, texture_protection16.png, "
             "texture_alpha16.png and texture_settings.json. Retain texture_area.json for editing. "
-            "OFF copies untextured RGB exactly. Apply saved Shadow fade next, then shading or spatial "
-            "fade and composition using the delivered alpha16.png. Starting from unfaded RGB skips "
-            "Texture. Starting from selected foreground skips both Texture and Shadow fade. "
+            f"OFF copies untextured RGB exactly. Apply saved {after_texture}, then shading or spatial "
+            f"fade and composition using the delivered alpha16.png. Starting from unfaded RGB skips {starting_layers}"
             "Use the recorded numerical runtime for exact Texture replay.\n"
         )
     if "result_compositing" in record:
@@ -1276,7 +1311,44 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
         text += _STARS_NOTES
         if mode == "native" and "editable" in record["requested_variants"]:
             text += _STARS_NATIVE_REPLAY
+    if has_rim:
+        text += (
+            "\nRim Light uses linear-srgb-selective-rim-v1. The selected native foreground "
+            "already includes saved Rim Light followed by Shadow fade.\n"
+        )
+        if "editable" in record["requested_variants"]:
+            text += (
+                "Run this from the native editable directory using the recorded runtime. "
+                "Start from rim_rgb16, apply saved Shadow fade if enabled, then continue "
+                "with the selected render chain. rim_area.json retains the authored "
+                "strokes. The rim alpha and protection are frozen build-time dependencies. "
+                "Use alpha16.png as current alpha for composition. OFF can retain older geometry.\n"
+                "\n"
+                "    import json\n"
+                "    from pathlib import Path\n"
+                "    import numpy as np\n"
+                "    from PIL import Image\n"
+                "    from blackmask.export import read_rgb16\n"
+                "    from blackmask.repair import scalar16\n"
+                "    from blackmask.rim_light import apply_rim\n"
+                "    with Image.open('rim_hard_protection.png') as image:\n"
+                "        protection = np.asarray(image) != 0\n"
+                "    rim_rgb16 = apply_rim(\n"
+                "        read_rgb16(Path('pre_rim_foreground_rgb16.tif')),\n"
+                "        scalar16(Path('rim_alpha16.png')), protection,\n"
+                "        scalar16(Path('rim_weight16.png')),\n"
+                "        json.loads(Path('rim_settings.json').read_bytes()),\n"
+                "    )\n"
+            )
     return text.encode()
+
+
+def _stored_categorical_precision(path: Path) -> int:
+    with path.open("rb") as stream:
+        header = stream.read(26)
+    if len(header) != 26 or header[24] not in (2, 4, 8) or header[25] != 0:
+        raise ProjectError("Invalid stored categorical protection precision")
+    return header[24]
 
 
 def _delivery_members(
@@ -1371,22 +1443,31 @@ def _delivery_members(
                 "mode": "L",
                 "icc_profile_sha256": None,
             }
+        if "rim_light" in manifest:
+            if project is None:
+                raise ProjectError("Rim Light editable inventory requires the saved project")
+            names.add("pre_rim_foreground_rgb16.tif")
+            names.update(_RIM_DELIVERY_ROLES.keys() - {"rim_hard_protection.png"})
+            lock = saved_asset(project, f"revisions/{manifest['revision']}/{RIM_PROTECTION_ROLE}")
+            members["rim_hard_protection.png"] = {
+                "dimensions_wh": [width, height],
+                "precision_bits": _stored_categorical_precision(lock),
+                "mode": "L",
+                "icc_profile_sha256": None,
+            }
         if "stars" in manifest:
             if project is None:
                 raise ProjectError("Stars editable inventory requires the saved project")
             # The categorical role was validated in decoded L (0/255). Preserve
             # its physical grayscale precision when copying the exact PNG.
             lock = saved_asset(project, f"revisions/{manifest['revision']}/supports/protection.png")
-            with lock.open("rb") as stream:
-                header = stream.read(26)
-            if len(header) != 26 or header[24] not in (2, 4, 8) or header[25] != 0:
-                raise ProjectError("Invalid stored categorical protection precision")
+            precision = _stored_categorical_precision(lock)
             if "cloud_hard_protection.png" in members:
-                members["cloud_hard_protection.png"]["precision_bits"] = header[24]
+                members["cloud_hard_protection.png"]["precision_bits"] = precision
             names.add("stars_settings.json")
             members["stars_hard_protection.png"] = {
                 "dimensions_wh": [width, height],
-                "precision_bits": header[24],
+                "precision_bits": precision,
                 "mode": "L",
                 "icc_profile_sha256": None,
             }
@@ -1428,7 +1509,7 @@ def _delivery_members(
     return members
 
 
-def _validate_bound_stars_png(path: Path, size: list[int]) -> None:
+def _validate_bound_native_png(path: Path, size: list[int]) -> None:
     """The authoritative hash already verifies pixels (including categorical locks).
     Check dimensions and scalar metadata without opening unbounded PNG text chunks.
     """
@@ -1438,11 +1519,11 @@ def _validate_bound_stars_png(path: Path, size: list[int]) -> None:
             len(header) != 33
             or [int.from_bytes(header[16:20], "big"), int.from_bytes(header[20:24], "big")] != size
         ):
-            raise ValueError("Invalid Stars operand dimensions")
+            raise ValueError("Invalid bound native operand dimensions")
         while True:
             chunk = stream.read(8)
             if len(chunk) != 8:
-                raise ValueError("Invalid Stars scalar PNG chunk header")
+                raise ValueError("Invalid bound native scalar PNG chunk header")
             length, kind = int.from_bytes(chunk[:4], "big"), chunk[4:]
             if kind in (b"iCCP", b"gAMA"):
                 raise ValueError("Scalar PNG must not carry ICC/gamma")
@@ -1557,6 +1638,20 @@ def _validate_delivery(
             for name, checksum in stars_hashes.items()
         ):
             raise ValueError("Stars operand binding differs from native editable companion")
+        rim_record = request_record.get("rim_light")
+        rim_hashes = (
+            {
+                **{name: rim_record[key] for name, (_, key) in _RIM_DELIVERY_ROLES.items()},
+                "alpha16.png": request_record["current_alpha_sha256"],
+            }
+            if rim_record is not None
+            else {}
+        )
+        if companion_binding is not None and any(
+            companion_binding["files_sha256"].get(name) != checksum
+            for name, checksum in rim_hashes.items()
+        ):
+            raise ValueError("Rim Light operand binding differs from native editable companion")
         lit_fade_hashes = _lit_fade_operand_hashes(request_record)
         if companion_binding is not None and any(
             companion_binding["files_sha256"].get(name) != checksum
@@ -1618,6 +1713,8 @@ def _validate_delivery(
                 raise ValueError("Notes binding mismatch")
             if name in stars_hashes and metadata["sha256"] != stars_hashes[name]:
                 raise ValueError("Stars operand binding mismatch")
+            if name in rim_hashes and metadata["sha256"] != rim_hashes[name]:
+                raise ValueError("Rim Light operand binding mismatch")
             if name in curve_hashes and metadata["sha256"] != curve_hashes[name]:
                 raise ValueError("Local tone curve operand binding mismatch")
             if name in texture_hashes and metadata["sha256"] != texture_hashes[name]:
@@ -1670,6 +1767,21 @@ def _validate_delivery(
                         )
                     ):
                         raise ValueError("Stars pre-relief pixels differ from the saved revision")
+                    if name == "pre_rim_foreground_rgb16.tif" and (
+                        _tiff_pixel_digest(path, tuple(expected["dimensions_wh"]))
+                        != request_record["pre_rim_pixel_sha256"]
+                    ):
+                        raise ValueError("Rim Light pre-Rim pixels differ from the saved revision")
+                    if (
+                        name == "foreground_rgb16.tif"
+                        and rim_record is not None
+                        and stars_record is None
+                        and _tiff_pixel_digest(path, tuple(expected["dimensions_wh"]))
+                        != request_record["selected_foreground_pixel_sha256"]
+                    ):
+                        raise ValueError(
+                            "Rim Light selected foreground differs from the saved revision"
+                        )
                     if name == "untextured_foreground_rgb16.tif" and (
                         _tiff_pixel_digest(path, tuple(expected["dimensions_wh"]))
                         != request_record["untextured_pixel_sha256"]
@@ -1689,12 +1801,17 @@ def _validate_delivery(
                     or header[25] != {"RGB": 2, "RGBA": 6, "I;16": 0, "L": 0}[expected["mode"]]
                 ):
                     raise ValueError("Invalid delivery PNG file precision/channel header")
-                if stars_record is not None and name in {
-                    "alpha16.png",
-                    "stars_hard_protection.png",
-                    "cloud_hard_protection.png",
-                }:
-                    _validate_bound_stars_png(path, expected["dimensions_wh"])
+                if (
+                    name in rim_hashes
+                    or stars_record is not None
+                    and name
+                    in {
+                        "alpha16.png",
+                        "stars_hard_protection.png",
+                        "cloud_hard_protection.png",
+                    }
+                ):
+                    _validate_bound_native_png(path, expected["dimensions_wh"])
                     continue
                 with Image.open(path, formats=["PNG"]) as image:
                     if list(image.size) != expected["dimensions_wh"] or (
@@ -1817,6 +1934,8 @@ def export_project(
 
 
 def _delivery_version(manifest: dict[str, Any]) -> str:
+    if "rim_light" in manifest:
+        return RIM_EXPORT_VERSION
     from .mist import VAPOR_ALGORITHM, WISPY_VAPOR_ALGORITHM
 
     if "stars" in manifest:
@@ -1848,7 +1967,8 @@ def _delivery_request_record(
     settings: dict[str, Any] | None = None,
     companion_request: dict[str, Any] | None = None,
     untextured_digest: str | None = None,
-    pre_relief_digest: str | None = None,
+    selected_digest: str | None = None,
+    pre_rim_digest: str | None = None,
 ) -> dict[str, Any]:
     """Build lookup identity entirely from validated request facts, never delivery bytes."""
     from .framing import framed_geometry
@@ -2102,8 +2222,27 @@ def _delivery_request_record(
                 " Apply the saved linear-sRGB Cloud to the composed Result before any Mist or Vapor."
             )
     record["export_version"] = record["encoding"]["version"] = _delivery_version(manifest)
+    if "rim_light" in manifest:
+        if pre_rim_digest is None or selected_digest is None:
+            raise ProjectError("Missing verified pre-Rim foreground selection")
+        rim = manifest["rim_light"]
+        record["rim_light"] = rim
+        record["effects"]["rim_light"] = {
+            "enabled": rim_enabled(rim),
+            "record_sha256": digest(_json_bytes(rim)),
+        }
+        record["pre_rim_pixel_sha256"] = pre_rim_digest
+        record["selected_foreground_pixel_sha256"] = selected_digest
+        record["current_alpha_sha256"] = revision_hashes(manifest)["base_alpha16.png"]
+        record["encoding"]["rim_light"] = rim["algorithm"]
+        record["encoding"]["packages"]["scipy"] = importlib.metadata.version("scipy")
+        for field in ("views", "result_compositing"):
+            if field in record:
+                record[field] = record[field].replace(
+                    " and Shadow fade", ", Rim Light and Shadow fade"
+                )
     if "stars" in manifest:
-        if pre_relief_digest is None:
+        if selected_digest is None:
             raise ProjectError("Missing verified Stars foreground selection")
         stars = manifest["stars"]
         record["stars"] = stars
@@ -2111,7 +2250,7 @@ def _delivery_request_record(
             "enabled": stars["settings"]["enabled"],
             "record_sha256": digest(_json_bytes(stars)),
         }
-        record["pre_relief_pixel_sha256"] = pre_relief_digest
+        record["pre_relief_pixel_sha256"] = selected_digest
         record["stars_compositing_chain"] = list(_STARS_CHAIN)
         record["encoding"]["packages"]["scipy"] = importlib.metadata.version("scipy")
         if mode == "native":
@@ -2135,25 +2274,41 @@ def _delivery_selection(
     base: np.ndarray,
     alpha: np.ndarray,
     variants: tuple[str, ...],
-) -> tuple[np.ndarray | None, str | None]:
+) -> tuple[np.ndarray | None, str | None, str | None]:
     from .effects import selected_foreground
 
     revision = manifest["revision"]
     untextured = (
         _pixel_digest(
             selected_foreground(
-                project, revision, base, alpha, manifest, texture_off=True, shadow_fade_off=True
+                project,
+                revision,
+                base,
+                alpha,
+                manifest,
+                texture_off=True,
+                rim_off=True,
+                shadow_fade_off=True,
             )
         )
         if "local_texture" in manifest and "editable" in variants
         else None
     )
-    foreground = (
-        selected_foreground(project, revision, base, alpha, manifest)
-        if "stars" in manifest
+    pre_rim = (
+        _pixel_digest(
+            selected_foreground(
+                project, revision, base, alpha, manifest, rim_off=True, shadow_fade_off=True
+            )
+        )
+        if "rim_light" in manifest
         else None
     )
-    return foreground, untextured
+    foreground = (
+        selected_foreground(project, revision, base, alpha, manifest)
+        if "stars" in manifest or "rim_light" in manifest
+        else None
+    )
+    return foreground, untextured, pre_rim
 
 
 def _delivery_requests(
@@ -2170,7 +2325,8 @@ def _delivery_requests(
     sampling: SeriesSamplingPlan | None,
     margins: Margins | None,
     settings: dict[str, Any],
-    pre_relief: str | None,
+    selected_digest: str | None,
+    pre_rim: str | None,
     untextured_digest: str | None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     native = None
@@ -2186,7 +2342,8 @@ def _delivery_requests(
             variants=("editable",),
             native_dimensions_wh=size,
             untextured_digest=untextured_digest,
-            pre_relief_digest=pre_relief,
+            selected_digest=selected_digest,
+            pre_rim_digest=pre_rim,
         )
         companion = {
             "directory_name": _delivery_destination(project, native).name,
@@ -2206,7 +2363,8 @@ def _delivery_requests(
         settings=settings,
         companion_request=companion,
         untextured_digest=untextured_digest,
-        pre_relief_digest=pre_relief,
+        selected_digest=selected_digest,
+        pre_rim_digest=pre_rim,
     )
     return primary, native
 
@@ -2323,7 +2481,9 @@ def _export_delivery(
         settings = margins_settings.to_dict()
         mode = "add-margins"
     recipe = saved_asset(project, f"revisions/{revision}/recipe.toml").read_bytes()
-    foreground, untextured_digest = _delivery_selection(project, manifest, base, alpha, variants)
+    foreground, untextured_digest, pre_rim_digest = _delivery_selection(
+        project, manifest, base, alpha, variants
+    )
     if foreground is not None:
         # After deriving the authoritative selection, reuse its RGB storage
         # as the retained native layer for the remaining validation/writer.
@@ -2341,7 +2501,8 @@ def _export_delivery(
         sampling=sampling,
         margins=margins_settings,
         settings=settings,
-        pre_relief=_pixel_digest(foreground) if foreground is not None else None,
+        selected_digest=_pixel_digest(foreground) if foreground is not None else None,
+        pre_rim=pre_rim_digest,
         untextured_digest=untextured_digest,
     )
     native_directory = (
@@ -2453,6 +2614,17 @@ def _export_delivery(
             saved_asset(project, f"revisions/{revision}/{role}").stat().st_size
             for role, _ in _STARS_DELIVERY_ROLES.values()
         )
+    rim_editable_bytes = 0
+    if "rim_light" in manifest and "editable" in variants and (mode == "native" or binding is None):
+        rim_editable_bytes = (
+            base.nbytes
+            + 2**20
+            + sum(
+                saved_asset(project, f"revisions/{revision}/{role}").stat().st_size
+                for role, _ in _RIM_DELIVERY_ROLES.values()
+            )
+        )
+        pending += rim_editable_bytes
     check_space(project, pending)
     if sampling is not None:
         from .series_framing import estimate_series_resources, validate_series_cloud_work
@@ -2469,7 +2641,7 @@ def _export_delivery(
             if manifest.get("spatial_fade", {}).get("enabled")
             else 0,
             black_background="black" in variants,
-            native_export_peak_bytes=base.nbytes * 22 + tone_editable_bytes
+            native_export_peak_bytes=base.nbytes * 22 + tone_editable_bytes + rim_editable_bytes
             if native_record is not None
             else 0,
             background_light=bool(
@@ -2551,16 +2723,19 @@ def _editable_companion_binding(
 _CACHE_STARS_REPLAY_BUDGET = 512 * 2**20
 
 
-def _cache_stars_selection(
+def _cache_foreground_selection(
     project: Path, manifest: dict[str, Any], variants: tuple[str, ...], *, series: bool
-) -> tuple[str, str | None, np.ndarray | None]:
+) -> tuple[str, str | None, str | None, np.ndarray | None]:
     """The cache has no retained render inputs. Stream stored selections and admit analytic replay."""
     from PIL.PngImagePlugin import MAX_TEXT_MEMORY
 
     from .assets import open_mask_pixels
 
     revision = manifest["revision"]
-    size = (manifest["stars"]["width"], manifest["stars"]["height"])
+    rim = manifest.get("rim_light")
+    record = rim if rim is not None else manifest["stars"]
+    size = (record["width"], record["height"])
+    rim_active = rim is not None and rim_enabled(rim) and bool(rim["settings"]["amount"])
     active = any(
         manifest.get(effect, {}).get("enabled") and not manifest[effect]["stale"]
         for effect in (
@@ -2572,7 +2747,7 @@ def _cache_stars_selection(
         )
     )
     alpha = None
-    if active or series:
+    if active or rim_active or series:
         pixels = size[0] * size[1]
         peak = pillow_mask_decode_bytes(size, "I;16") + 2 * pixels
         if active:
@@ -2599,8 +2774,13 @@ def _cache_stars_selection(
                 + 2 * largest_operand
                 + MAX_TEXT_MEMORY
             )
+        if rim_active:
+            peak += 6 * pixels + rim_selection_bytes(size)
         if peak > _CACHE_STARS_REPLAY_BUDGET:
-            raise ProjectError("Stars cache selection replay exceeds its 512 MiB memory budget")
+            feature = "Rim Light" if rim is not None else "Stars"
+            raise ProjectError(
+                f"{feature} cache selection replay exceeds its 512 MiB memory budget"
+            )
         with open_mask_pixels(
             saved_asset(project, f"revisions/{revision}/base_alpha16.png")
         ) as image:
@@ -2608,12 +2788,14 @@ def _cache_stars_selection(
         if alpha.shape != size[::-1]:
             raise ProjectError("Invalid Stars cache selection dimensions")
 
-    if active:
+    if active or rim_active:
         assert alpha is not None
         base = read_rgb16(saved_asset(project, f"revisions/{revision}/foreground_rgb16.tif"))
-        foreground, untextured = _delivery_selection(project, manifest, base, alpha, variants)
+        foreground, untextured, pre_rim = _delivery_selection(
+            project, manifest, base, alpha, variants
+        )
         assert foreground is not None
-        return _pixel_digest(foreground), untextured, alpha if series else None
+        return _pixel_digest(foreground), untextured, pre_rim, alpha if series else None
     cleanup = manifest.get("color_cleanup", {})
     role = (
         "corrected_rgb16.tif"
@@ -2622,7 +2804,7 @@ def _cache_stars_selection(
     )
     selected = _tiff_pixel_digest(saved_asset(project, f"revisions/{revision}/{role}"), size)
     untextured = selected if "local_texture" in manifest and "editable" in variants else None
-    return selected, untextured, alpha
+    return selected, untextured, selected if rim is not None else None, alpha
 
 
 def validate_permanent_delivery(
@@ -2640,13 +2822,25 @@ def validate_permanent_delivery(
         or claimed["encoding"].get("version") != version
     ):
         raise ProjectError("Permanent delivery version differs from the saved revision")
-    if "stars" not in manifest:
+    if "stars" not in manifest and "rim_light" not in manifest:
         if {
             "stars",
             "stars_compositing_chain",
             "pre_relief_pixel_sha256",
         } & claimed.keys() or "stars" in claimed["effects"]:
             raise ProjectError("Unexpected Stars in permanent delivery")
+        if (
+            {
+                "rim_light",
+                "pre_rim_pixel_sha256",
+                "selected_foreground_pixel_sha256",
+                "current_alpha_sha256",
+            }
+            & claimed.keys()
+            or "rim_light" in claimed["effects"]
+            or "rim_light" in claimed["encoding"]
+        ):
+            raise ProjectError("Unexpected Rim Light in permanent delivery")
         legacy = {k: v for k, v in claimed.items() if k not in {"files", "editable_companion"}}
         _validate_delivery(
             directory,
@@ -2673,8 +2867,9 @@ def validate_permanent_delivery(
         or variants != [name for name in ("black", "transparent", "editable") if name in variants]
     ):
         raise ProjectError("Invalid permanent delivery selection")
-    size = (manifest["stars"]["width"], manifest["stars"]["height"])
-    pre_relief, untextured, alpha = _cache_stars_selection(
+    feature = manifest.get("rim_light") or manifest["stars"]
+    size = (feature["width"], feature["height"])
+    selected_digest, untextured, pre_rim, alpha = _cache_foreground_selection(
         project,
         manifest,
         tuple(variants),
@@ -2711,7 +2906,8 @@ def validate_permanent_delivery(
         sampling=sampling,
         margins=margins,
         settings=settings,
-        pre_relief=pre_relief,
+        selected_digest=selected_digest,
+        pre_rim=pre_rim,
         untextured_digest=untextured,
     )
     if directory != _delivery_destination(project, expected):
@@ -3030,6 +3226,10 @@ def _write_editable(
     if "stars" in manifest:
         for name, (role, _) in _STARS_DELIVERY_ROLES.items():
             shutil.copyfile(saved_asset(project, f"revisions/{revision}/{role}"), stage / name)
+    elif "rim_light" in manifest:
+        shutil.copyfile(
+            saved_asset(project, f"revisions/{revision}/base_alpha16.png"), stage / "alpha16.png"
+        )
     else:
         Image.fromarray(alpha).save(stage / "alpha16.png")
     if "background" in manifest:
@@ -3062,6 +3262,14 @@ def _write_editable(
     if "cloud" in manifest:
         for name, (role, _) in _CLOUD_DELIVERY_ROLES.items():
             shutil.copyfile(saved_asset(project, f"revisions/{revision}/{role}"), stage / name)
+    if "rim_light" in manifest:
+        for name, (role, _) in _RIM_DELIVERY_ROLES.items():
+            shutil.copyfile(saved_asset(project, f"revisions/{revision}/{role}"), stage / name)
+        pre_rim, _, _ = saved_layers(
+            project, revision, state["developed_id"], rim_off=True, shadow_fade_off=True
+        )
+        write_developed(stage / "pre_rim_foreground_rgb16.tif", pre_rim)
+        del pre_rim
     write_developed(stage / "foreground_rgb16.tif", foreground)
     master = state["developed_id"]
     if any(name in manifest for name in ("local_sharpening", "local_exposure", "shadow_fade")):
@@ -3072,6 +3280,7 @@ def _write_editable(
             exposure_off=True,
             tone_curve_off=True,
             texture_off=True,
+            rim_off=True,
             shadow_fade_off=True,
         )
         write_developed(stage / "unexposed_foreground_rgb16.tif", unexposed)
@@ -3087,6 +3296,7 @@ def _write_editable(
             exposure_off=True,
             tone_curve_off=True,
             texture_off=True,
+            rim_off=True,
             shadow_fade_off=True,
         )
         write_developed(stage / "unsharpened_foreground_rgb16.tif", unsharpened)
@@ -3117,7 +3327,13 @@ def _write_editable(
                 )
     if "local_tone_curve" in manifest:
         uncurved, _, _ = saved_layers(
-            project, revision, master, tone_curve_off=True, texture_off=True, shadow_fade_off=True
+            project,
+            revision,
+            master,
+            tone_curve_off=True,
+            texture_off=True,
+            rim_off=True,
+            shadow_fade_off=True,
         )
         write_developed(stage / "uncurved_foreground_rgb16.tif", uncurved)
         hashes = revision_hashes(manifest)
@@ -3129,7 +3345,7 @@ def _write_editable(
                 )
     if "local_texture" in manifest:
         untextured, _, _ = saved_layers(
-            project, revision, master, texture_off=True, shadow_fade_off=True
+            project, revision, master, texture_off=True, rim_off=True, shadow_fade_off=True
         )
         write_developed(stage / "untextured_foreground_rgb16.tif", untextured)
         for name in (*TEXTURE_RASTERS, *TEXTURE_TEXT):

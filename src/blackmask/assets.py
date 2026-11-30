@@ -347,6 +347,7 @@ def _validate_role(
     opener = (
         open_mask_pixels(path)
         if name in {"base_alpha16.png", "supports/protection.png"}
+        or name.startswith("effects/rim-light/")
         else Image.open(path, formats=["PNG"])
     )
     with opener as image:

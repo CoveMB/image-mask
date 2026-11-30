@@ -1236,7 +1236,7 @@ Shadow fade run after the clipping count. These are warnings, not a quality
 score or a promise of highlight recovery. A current review also exposes
 `local_exposure_stale` and the effect record with clipping. The viewer reuses saved
 clipping metadata rather than reprocessing the photograph on every status poll.
-`/image/.../exposure-off` recomputes Local tone curve, Local texture and Shadow fade
+`/image/.../exposure-off` recomputes Local tone curve, Local texture, Rim Light and Shadow fade
 from exposure-OFF RGB, retaining saved cleanup and sharpening. `/base` disables
 all optional effects. Source and alpha panels remain unaffected. Comparison
 creates no revision.
@@ -1249,7 +1249,7 @@ When exposure is present, native exports with `--variant editable` retain select
 The unexposed export includes selected sharpening after cleanup, before exposure,
 the curve, texture and Shadow fade.
 To replay from the unexposed layer, apply exposure once. Apply the saved Local
-tone curve, Local texture and Shadow fade where enabled. Then apply inward
+tone curve, Local texture, Rim Light and Shadow fade where enabled. Then apply inward
 shading or spatial fade and alpha/background composition. Replay from the
 selected foreground starts at that final rendering step. Reduced-precision
 views remain explicitly labelled. Restore selects immutable saved inputs and
@@ -1316,12 +1316,12 @@ require the updated reader for reliable rendering. Keep earlier revisions and
 deliveries for older readers.
 
 Native editable deliveries retain `uncurved_foreground_rgb16.tif`, the stage
-after Exposure and before the curve, Texture and Shadow fade. They also retain
+after Exposure and before the curve, Texture, Rim Light and Shadow fade. They also retain
 `tone_curve_support16.png`, `tone_curve_protection16.png`,
 `tone_curve_alpha16.png`, `tone_curve_settings.json` and authored
 `tone_curve_area.json` when present. These members are included for a saved
 disabled curve. Use `uncurved` and the delivered operands to replay the curve,
-then continue through Local texture, Shadow fade, shading or spatial fade, and composition
+then continue through Local texture, Rim Light, Shadow fade, shading or spatial fade, and composition
 with the unchanged alpha. Saved `foreground_rgb16.tif` already includes the
 curve, Texture and Shadow fade. Replay RGB16 in a compatible runtime using the delivered
 data alone. RGB8/RGBA8 previews show reduced precision.
@@ -1365,7 +1365,7 @@ dependency differs. A stale working candidate uses labelled BASE review and need
 area replacement or Disable before acceptance/export. Viewer status also shows
 whether a disabled adjustment needs its alpha rebound before settings-only Apply.
 
-Texture runs after the tone curve and before Shadow fade. In float64 linear RGB,
+Texture runs after the tone curve and before Rim Light and Shadow fade. In float64 linear RGB,
 form luminance `Y = .2126 R + .7152 G + .0722 B`. The band is the difference of
 `G(Y*A)/G(A)` at sigmas `scale_px/2` and `scale_px`, where `A = alpha16/65535`.
 Reflect boundaries and radii `ceil(4*sigma)` apply. Zero denominator uses the input
@@ -1395,6 +1395,87 @@ the delivered `alpha16.png`. Unfaded RGB already includes Texture. Selected
 foreground already includes both Texture and Shadow fade. Add margins and Match
 series bind the verified native companion when editable layers are requested.
 Texture adds no compact delivery files. Replay uses the recorded numerical runtime.
+
+## Saved Rim Light
+
+Rim Light changes straight native foreground after Local texture and before
+Shadow fade. Result then follows its saved shading or spatial-fade and
+atmosphere chain, including optional Result-only Stars relief and particles.
+Result, Black, Gray, White and transparent deliveries receive the selected
+foreground. Compare Rim Light OFF bypasses this stage and recomputes downstream
+effects. Source and alpha are unchanged. Provisional edge-repair previews use
+base foreground and before/candidate alpha. A changed candidate alpha lists
+enabled Rim Light as potentially stale.
+
+The closed `rim_light` schema-2 effects field uses `{"action":"disable"}` or
+`{"action":"apply","settings":{…},"area":{…}}`. The request covers the full
+native image and uses the existing working and draft identities and candidate
+permission. Raw Rim requests are limited to 65,536 bytes, with unique JSON keys
+and finite numbers. The settings switch is boolean. Amount is in [0,1], width
+is from 1 through the smaller of 64 and the native short side, and clockwise
+direction is in [0,360). Initial settings are OFF, 0.35 amount, 315° and
+`min(short_side, max(2, min(12, round(short_side / 512))))` native pixels.
+The area has only a `regions` array. It holds at most eight guide support
+strokes and 1,024 total points. Each stroke has native integer points, radius
+1 through the smaller of 128 and the longest image dimension, and an inward
+integer feather from 1 through its radius.
+
+The algorithm is `linear-srgb-selective-rim-v1`. Use the matte threshold
+`alpha16 >= 32768`. Measure distance to real in-frame exterior and subtract
+0.5 native pixels. The inward band is `16t²(1−t)²` for `0 < t = distance/width < 1`.
+Smooth normalized alpha with a nearest-extended Gaussian of sigma
+`max(0.5, width/4)`, truncated at four sigma. Compute centered derivatives
+with a divisor of two, then take the negative normalized gradient as the
+outward normal. Gradients at or below `1e-5` contribute zero.
+The direction factor is smoothstep of the clamped outward-normal dot product
+with the unit vector toward the light. Multiply this factor and the inward
+band by the maximum per-stroke feathered support, zero hard locks, then
+quantize to W16 with ties to even. Gaussian context replicates native edges.
+The guide feather uses zero padding at the true photo border. A border alone
+supplies zero exterior to the matte distance. The native renderer uses
+256×256 core tiles with separate geometry and feather halos. Admission bounds
+geometry visits at 100 million and added memory at 512 MiB.
+
+Decode eligible straight RGB16 to linear F. Apply the common gain
+`1 + amount * (W16 / 65535) * (1 − max(F))`, then encode once. OFF, zero
+amount or weight, zero alpha, black, saturation and hard locks preserve the
+incoming values exactly. Composite using the saved alpha once. Add margins
+retains the native result inside the source rectangle. Match series resamples
+adjusted native foreground with the saved alpha. Exact lock preservation is
+a native guarantee. A resampled pixel can include changed native neighbors.
+
+A Rim record, including OFF, requires revision schema 5. State, request and
+effective recipe stay on schema 2. The closed record has schema version 1,
+algorithm, developed identity and dimensions, settings, stale flag, and
+SHA-256 bindings for settings, area, weight, build alpha and build protection.
+Under `effects/rim-light/`, canonical `settings.json` and `area.json` are
+revision files. `weight16.png`, `alpha16.png` and categorical `protection.png`
+are immutable asset roles. Build alpha and protection alias the native input
+assets. Validation reconstructs W16 from these bindings, even when OFF.
+Prepare may snapshot pending recipe values while inheriting the exact saved
+record and frozen roles from its immediate parent. Completed revisions bind
+the applied settings in the effective recipe. Rim is excluded from portable
+Appearance recipes.
+
+Changed current alpha or hard protection makes an enabled record stale and
+blocks acceptance and export until Apply rebuilds it or Disable retains it
+OFF. A later authored RGB lock can capture the donor's selected appearance.
+That captured value is part of the new base and stays protected in Rim ON,
+Rim OFF and BASE. The donor revision retains its historical pre-Rim values.
+
+Both delivery version fields use `requested-result-v12` whenever Rim is
+present. The record includes the verified Rim settings and bindings, the
+geometry algorithm and SciPy runtime identity. It binds the current alpha file
+and the decoded selected and pre-Rim RGB16 independently of the frozen geometry.
+Native editable deliveries add
+`pre_rim_foreground_rgb16.tif`, `rim_weight16.png`, `rim_settings.json`,
+`rim_area.json`, `rim_alpha16.png`, and `rim_hard_protection.png`.
+The Rim alpha and protection are build-time inputs. Compose with current
+`alpha16.png`. Replay with the delivered pre-Rim RGB and frozen operands,
+then apply saved Shadow fade if enabled. The selected foreground already
+contains both stages. Framed editable deliveries bind the validated native
+companion. Reuse and permanent cache checks derive expected metadata and the
+decoded pre-Rim digest from the saved revision.
 
 ## Optional Shadow fade
 
@@ -1982,7 +2063,7 @@ fully validated pair requires no new rendering. The memory limit applies to
 each render phase separately.
 
 Stars-bearing deliveries, including OFF, use `requested-result-v11` in both
-version fields. Native editable carries `stars_settings.json`, categorical
+version fields when Rim Light is absent. Native editable carries `stars_settings.json`, categorical
 `stars_hard_protection.png`, the exact authoritative alpha asset bytes in
 `alpha16.png`, and the selected **pre-relief** foreground in
 `foreground_rgb16.tif`. The decoded foreground pixel digest is bound to
@@ -2371,7 +2452,7 @@ Native editable includes selected pre-relief/pre-shading `foreground_rgb16.tif`,
 unlit background B0/settings, optional light L16/settings, and saved exposure/fade
 source, unexposed/uncurved/untextured/unfaded, support, protection, alpha, area and settings operands
 where present. F already contains
-Local sharpening, Local exposure, Local tone curve, Local texture and Shadow fade. Spatial F remains pre-spatial,
+Local sharpening, Local exposure, Local tone curve, Local texture, Rim Light and Shadow fade. Spatial F remains pre-spatial,
 with all four saved spatial operands retained even OFF; use the
 [active-mode reconstruction](#optional-fade-into-background). Delivered F/A/W/opacity/B0
 and optional L16 reproduce native Result without the project, original, models or
@@ -2386,13 +2467,14 @@ Recovery uses the saved opacity only when the delivered shading record is enable
 disabled or absent shading means effective opacity zero, regardless of retained
 nonzero W/opacity. A missing W means zero. Keep retained editing settings unchanged.
 
-Delivery manifests remain schema 2. Without Stars or Cloud, they identify
+Delivery manifests remain schema 2. Without Rim Light, Stars or Cloud, they identify
 `export_version=requested-result-v5`,
 `requested-result-v6` for Mist, `requested-result-v7` for a saved Lit backdrop
 target, `requested-result-v8` for the original Vapor pattern, or
-`requested-result-v9` for Vapor pattern 2. Without Stars, Cloud-bearing revisions
-use `requested-result-v10` in both version fields. Any Stars record, including
-OFF, takes precedence and uses `requested-result-v11` in both fields.
+`requested-result-v9` for Vapor pattern 2. Cloud uses `requested-result-v10`
+in both version fields. A Stars record takes precedence over Cloud and uses
+`requested-result-v11`. A [Rim Light record](#saved-rim-light), including OFF,
+takes precedence over all other versions and uses `requested-result-v12`.
 They also identify the selected revision,
 raw source/revision-manifest hashes, effective recipe hash, explicit draft status,
 mode/settings/geometry/algorithm, requested variants, native asset/effect identities,
@@ -2884,7 +2966,7 @@ float64 ties-to-even. Full-width strips retain the full kernel halo and write on
 core rows; previews crop the native result and use this same kernel.
 
 Selected-foreground order is cleanup → sharpening → exposure → Local tone curve →
-Local texture → Shadow fade. Result continues with optional Stars relief →
+Local texture → Rim Light → Shadow fade. Result continues with optional Stars relief →
 shading or spatial fade → alpha/background composition → Cloud → Mist/Vapor →
 Stars particles. Diagnostic and straight transparent variants bypass both Stars
 stages. New selected-RGB locks are protected from reapplication;
@@ -2898,7 +2980,7 @@ Editable native deliveries add `unsharpened_foreground_rgb16.tif` (cleanup-selec
 and `sharpening_support16.png`, `sharpening_protection16.png`,
 `sharpening_alpha16.png`, `sharpening_settings.json`, plus
 `sharpening_area.json` when authored. Unexposed RGB includes sharpening; unfaded RGB
-includes sharpening, exposure, curve and texture. Selected foreground also includes Shadow fade. Replay from
+includes sharpening, exposure, curve, texture and Rim Light. Selected foreground also includes Shadow fade. Replay from
 one appropriate starting layer; never sharpen selected RGB twice. Framed/series
 editable companions bind these same native operands. Export variants stay independent.
 

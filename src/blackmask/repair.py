@@ -346,6 +346,8 @@ def replay_directory(project: Path, directory: Path, manifest: dict[str, Any]) -
 
 def prepared_parent_layers(project: Path, revision: str, developed_id: str) -> dict[str, Any]:
     """Follow prepared ancestry and prove unchanged alpha/RGB carry-forward bindings."""
+    from .rim_light_store import require_prepared_rim
+
     manifest = read_revision(project, revision, developed_id)
     visited = set()
     while manifest.get("kind") == "prepare":
@@ -373,6 +375,7 @@ def prepared_parent_layers(project: Path, revision: str, developed_id: str) -> d
             if name.startswith("effects/spatial-fade/")
         ):
             raise ProjectError("Prepared repair must preserve parental spatial fade operands")
+        require_prepared_rim(manifest, previous)
         manifest = previous
     if manifest.get("kind") not in {"matte", "repair", "effects"} or not manifest.get(
         "final_acceptable"
