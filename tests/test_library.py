@@ -61,7 +61,7 @@ def test_sdr_primary_cli_import_and_resume_retain_original_and_decision(tmp_path
     project = Path(json.loads(result.stdout)["project"])
     record = json.loads((project / "source.json").read_text())
     assert record["metadata"]["development_options"]["jpeg_sdr_primary"] is True
-    assert (project.parent / "original/gain-map.jpg").read_bytes() == original
+    assert (project.parents[1] / "original/gain-map.jpg").read_bytes() == original
     pending = next((destination / "Inbox/.imports").glob("*/import.json"))
     assert storage.resume_import(config, pending) == project
     assert json.loads((project / "source.json").read_text()) == record
@@ -105,10 +105,10 @@ def test_dng_import_resume_and_duplicate_keep_saved_white_balance_and_originals(
         )
     assert not source.exists() and not sidecar.exists()
     for name, (data, mode) in originals.items():
-        moved = project.parent / "original" / name
+        moved = project.parents[1] / "original" / name
         assert moved.read_bytes() == data and stat.S_IMODE(moved.stat().st_mode) == mode
     record = json.loads((project / "source.json").read_bytes())
-    assert record["original_path"] == "../original/capture.dng"
+    assert record["original_path"] == "../../original/capture.dng"
     assert record["source_sha256"] == source_hash
     assert record["metadata"]["development_options"] == development
     assert record["library"]["photo_id"] == "P" + source_hash[:12]
@@ -132,7 +132,7 @@ def test_dng_import_resume_and_duplicate_keep_saved_white_balance_and_originals(
     duplicate = destination / "Inbox/duplicate.dng"
     duplicate.write_bytes(originals[source.name][0])
     pending = next((destination / "Inbox/.imports").glob("*/import.json"))
-    before = inventory(project.parent)
+    before = inventory(project.parents[1])
     different = {} if development else {"white_balance": "daylight"}
     with patch("blackmask.ingest.rawpy.imread", side_effect=AssertionError("must not redevelop")):
         assert (
@@ -142,7 +142,7 @@ def test_dng_import_resume_and_duplicate_keep_saved_white_balance_and_originals(
         assert storage.resume_import(config, pending) == project
         assert read_project(project) == state
         np.testing.assert_array_equal(load_developed(project, state["developed_id"])[0], ramp())
-    assert inventory(project.parent) == before
+    assert inventory(project.parents[1]) == before
     assert duplicate.read_bytes() == originals[source.name][0]
     assert len(list((destination / "Photos").iterdir())) == 1
     assert not list((destination / "Results Preview").iterdir())
@@ -252,6 +252,7 @@ def test_imported_spatial_project_cold_export_preserves_precise_layers_and_prote
     from blackmask.repair import scalar16
 
     project, source, original, parent, result, protection = imported_spatial_project(tmp_path)
+    config = storage.load_storage_config(tmp_path / "settings/storage.toml")
     state = read_project(project)
     assert state["development_approved"] is False
     assert state["accepted_revision"] == parent["revision"]
@@ -271,14 +272,18 @@ def test_imported_spatial_project_cold_export_preserves_precise_layers_and_prote
     faded = np.where(linear <= 0.0031308, 12.92 * linear, 1.055 * linear ** (1 / 2.4) - 0.055)
     expected = np.rint(faded * alpha[..., None]).astype(np.uint16)
     first = Path(
-        export_project(project, revision=result["revision"], draft=True, variants=("editable",))[
-            "directory"
-        ]
+        export_project(
+            project,
+            revision=result["revision"],
+            draft=True,
+            variants=("editable",),
+            storage_config=config,
+        )["directory"]
     )
     np.testing.assert_array_equal(tifffile.imread(first / "result_rgb16.tif"), expected)
     retained = tmp_path / "retained-first-export"
     first.rename(retained)
-    original_path = project.parent / "original/spatial.tif"
+    original_path = project.parents[1] / "original/spatial.tif"
     original_path.rename(tmp_path / "retained-original.tif")
     if (project / "cache").exists():
         (project / "cache").rename(tmp_path / "retained-cache")
@@ -288,7 +293,11 @@ def test_imported_spatial_project_cold_export_preserves_precise_layers_and_prote
         assert read_project(project) == state
         second = Path(
             export_project(
-                project, revision=result["revision"], draft=True, variants=("editable",)
+                project,
+                revision=result["revision"],
+                draft=True,
+                variants=("editable",),
+                storage_config=config,
             )["directory"]
         )
     assert retained.is_dir() and second.is_dir() and retained != second
@@ -319,7 +328,7 @@ def test_imported_spatial_shared_operand_corruption_fails_closed_even_off_and_wa
         with pytest.raises(ProjectError, match="shared asset.*hash|changed while reading"):
             read_project(project)
     assert (project / "state.json").read_bytes() == before_state
-    assert (project.parent / "original/spatial.tif").read_bytes() == original
+    assert (project.parents[1] / "original/spatial.tif").read_bytes() == original
 
 
 def test_explicit_config_initializes_same_private_library_from_two_working_directories(tmp_path):
@@ -361,15 +370,18 @@ def test_cli_import_moves_once_preserves_sidecars_and_reopens_precise_project(tm
     )
     assert imported.returncode == 0, imported.stderr
     project = Path(json.loads(imported.stdout)["project"])
-    assert project == library / "Photos" / f"P{source_hash[:12]}_undated_spider" / "project"
+    assert (
+        project
+        == library / "Photos" / f"P{source_hash[:12]}_undated_spider" / "projects/original_edits"
+    )
     assert not source.exists() and not sidecar.exists()
     assert other.read_bytes() == b"undeclared"
-    assert (project.parent / "original" / "CAMERA.tif").read_bytes() == before
+    assert (project.parents[1] / "original" / "CAMERA.tif").read_bytes() == before
     assert (
-        project.parent / "original" / "CAMERA.xmp"
+        project.parents[1] / "original" / "CAMERA.xmp"
     ).read_bytes() == b"preserved sidecar, not applied"
     record = json.loads((project / "source.json").read_bytes())
-    assert record["original_path"] == "../original/CAMERA.tif"
+    assert record["original_path"] == "../../original/CAMERA.tif"
     assert record["original_filename"] == "CAMERA.tif"
     assert record["source_sha256"] == source_hash
     state = read_project(project)
@@ -419,6 +431,65 @@ def library_fixture(tmp_path, *, sidecars=0):
     for index, path in enumerate(others):
         path.write_bytes(f"sidecar {index}".encode())
     return config_path, config, source, others
+
+
+@pytest.mark.parametrize("phase", ["preparing", "moving"])
+def test_legacy_v2_reservation_resumes_in_original_singular_project(tmp_path, phase):
+    """An old journal can predate any project, or follow an interrupted original move."""
+    config_path, config, source, sidecars = library_fixture(tmp_path, sidecars=1)
+    selected = (source, *sidecars)
+    originals = {path.name: path.read_bytes() for path in selected}
+    files = [
+        {"filename": name, "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
+        for name, data in originals.items()
+    ]
+    photo_id = "P" + files[0]["sha256"][:12]
+    folder = photo_id + "_undated_legacy"
+    reservation = config.destination / "Inbox/.imports" / photo_id
+    reservation.mkdir(mode=0o700)
+    journal = reservation / "import.json"
+    journal.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "kind": "photo-import",
+                "phase": phase,
+                "photo_id": photo_id,
+                "folder_basename": folder,
+                "source_sha256": files[0]["sha256"],
+                "development": {},
+                "files": files,
+            }
+        )
+    )
+    if phase == "moving":
+        bundle = reservation / "bundle"
+        (bundle / "original").mkdir(parents=True)
+        storage.create_project(
+            source,
+            bundle / "project",
+            {},
+            imported_photo={
+                "photo_id": photo_id,
+                "folder_basename": folder,
+                "original_filename": source.name,
+                "sidecars": [{k: item[k] for k in ("filename", "sha256")} for item in files[1:]],
+            },
+        )
+        source.rename(bundle / "original" / source.name)
+    resumed = command("--config", config_path, "import-resume", journal)
+    assert resumed.returncode == 0, resumed.stderr
+    photo = config.destination / "Photos" / folder
+    assert Path(json.loads(resumed.stdout)["project"]) == photo / "project"
+    assert not (photo / "photo.json").exists()
+    record = json.loads((photo / "project/source.json").read_bytes())
+    assert record["schema_version"] == 2 and record["original_path"] == "../original/" + source.name
+    assert json.loads(journal.read_bytes())["phase"] == "published"
+    assert {path.name: path.read_bytes() for path in (photo / "original").iterdir()} == originals
+    assert all(not item.exists() for item in selected)
+    first = inventory(photo)
+    assert storage.resume_import(config, journal) == photo / "project"
+    assert inventory(photo) == first
 
 
 @pytest.mark.parametrize(
@@ -575,14 +646,15 @@ def test_resume_after_each_exclusive_move_retains_exact_originals(tmp_path, boun
     duplicate.write_bytes(expected["CAMERA.tif"])
     owner = storage.import_photo(config, duplicate, subject="another", development={})
     if boundary == "bundle" and when == "after":
-        assert owner.name == "project"
+        folder = json.loads(pending.read_bytes())["folder_basename"]
+        assert owner == config.destination / "Photos" / folder / "projects/original_edits"
     else:
         assert owner == pending
     resumed = command("--config", config_path, "import-resume", pending)
     assert resumed.returncode == 0, resumed.stderr
     project = Path(json.loads(resumed.stdout)["project"])
     for name, value in expected.items():
-        assert (project.parent / "original" / name).read_bytes() == value
+        assert (project.parents[1] / "original" / name).read_bytes() == value
         assert not (config.destination / "Inbox" / name).exists()
     assert duplicate.read_bytes() == expected["CAMERA.tif"]
     assert len(list((config.destination / "Photos").iterdir())) == 1
@@ -814,7 +886,7 @@ storage.import_photo(config,Path(sys.argv[2]),subject='photo',development={})
     resumed = command("--config", config_path, "import-resume", pending)
     assert resumed.returncode == 0, resumed.stderr
     project = Path(json.loads(resumed.stdout)["project"])
-    assert (project.parent / "original/CAMERA.tif").read_bytes() == expected
+    assert (project.parents[1] / "original/CAMERA.tif").read_bytes() == expected
     assert duplicate.read_bytes() == expected
     assert len(list((config.destination / "Photos").iterdir())) == 2
 
@@ -829,6 +901,8 @@ def test_import_record_publication_faults_resume_without_source_loss(tmp_path, p
 
     def interrupted(path, value, **kwargs):
         nonlocal calls
+        if path.name != "import.json":
+            return original(path, value, **kwargs)
         calls += 1
         if calls == publication and when == "before":
             raise OSError("injected record failure")
@@ -844,7 +918,7 @@ def test_import_record_publication_faults_resume_without_source_loss(tmp_path, p
     pending = next((config.destination / "Inbox/.imports").glob("*/import.json"))
     project = storage.resume_import(config, pending)
     for name, value in expected.items():
-        assert (project.parent / "original" / name).read_bytes() == value
+        assert (project.parents[1] / "original" / name).read_bytes() == value
         assert not (config.destination / "Inbox" / name).exists()
     assert len(list((config.destination / "Photos").iterdir())) == 1
 
@@ -868,7 +942,7 @@ def assert_fresh_import_recovery(config_path, config, expected, pending):
     result = command("--config", config_path, "import-resume", pending)
     assert result.returncode == 0, result.stderr
     project = Path(json.loads(result.stdout)["project"])
-    assert project == final / "project"
+    assert project == final / "projects/original_edits"
     assert {path.name: path.read_bytes() for path in (final / "original").iterdir()} == expected
     for name in expected:
         assert not (config.destination / "Inbox" / name).exists()
@@ -987,7 +1061,8 @@ def test_internal_import_journal_faults_preserve_ownership_and_fresh_recovery(
 
     def journal(path, value, **kwargs):
         nonlocal calls, active, journal_parent
-        assert path.name == "import.json"
+        if path.name != "import.json":
+            return atomic(path, value, **kwargs)
         calls += 1
         active = calls == publication
         journal_parent = path.parent.stat()
@@ -1103,15 +1178,15 @@ def test_preparation_failure_is_preserved_and_retry_uses_same_reservation(tmp_pa
     before = inventory(old_attempt)
     project = storage.resume_import(config, pending)
     assert inventory(old_attempt) == before
-    assert (project.parent / "original" / source.name).read_bytes() == expected
+    assert (project.parents[1] / "original" / source.name).read_bytes() == expected
     assert len(list((config.destination / "Inbox/.imports").iterdir())) == 1
 
 
 def test_imported_project_still_reopens_without_original_locator(tmp_path):
     _, config, source, _ = library_fixture(tmp_path)
     project = storage.import_photo(config, source, subject="photo", development={})
-    original = project.parent / "original" / source.name
-    original.rename(project.parent / "retained-original.tif")
+    original = project.parents[1] / "original" / source.name
+    original.rename(project.parents[1] / "retained-original.tif")
     state = read_project(project)
     pixels, _ = load_developed(project, state["developed_id"])
     np.testing.assert_array_equal(pixels, ramp())
@@ -1320,15 +1395,15 @@ assert observed==mask, (observed,mask)
     assert stat.S_IMODE(lock.stat().st_mode) == 0o640
     for path, mode in existing_directories.items():
         if action == "resume" and path.is_relative_to(pending.parent / "bundle"):
-            path = project.parent / path.relative_to(pending.parent / "bundle")
+            path = project.parents[1] / path.relative_to(pending.parent / "bundle")
         assert stat.S_IMODE(path.stat().st_mode) == mode
     for path in config.destination.rglob("*"):
         if path.is_dir() and path not in existing_directories:
             assert stat.S_IMODE(path.stat().st_mode) == 0o700
     for name, value in expected.items():
-        assert (project.parent / "original" / name).read_bytes() == value
+        assert (project.parents[1] / "original" / name).read_bytes() == value
         assert not (config.destination / "Inbox" / name).exists()
-    assert stat.S_IMODE((project.parent / "original" / source.name).stat().st_mode) == 0o640
+    assert stat.S_IMODE((project.parents[1] / "original" / source.name).stat().st_mode) == 0o640
     journal = next((config.destination / "Inbox/.imports").glob("*/import.json"))
     assert stat.S_IMODE(journal.stat().st_mode) == (0o640 if action == "resume" else 0o600)
     for path in project.rglob("*"):
@@ -1363,7 +1438,7 @@ def test_contradictory_staged_and_published_owner_blocks_every_import_without_wr
     with pytest.raises(ProjectError, match="Both staged and final"):
         storage.resume_import(config, pending)
     assert inventory(tmp_path) == before
-    assert (project.parent / "original/CAMERA.tif").read_bytes() == original
+    assert (project.parents[1] / "original/CAMERA.tif").read_bytes() == original
 
 
 def ownership_command_fixture(tmp_path, action):
@@ -1402,13 +1477,15 @@ def test_regular_finder_metadata_preserves_successful_import_duplicate_and_resum
     assert result.returncode == 0, result.stderr
     outcome = json.loads(result.stdout)
     source_hash = hashlib.sha256(expected["CAMERA.tif"][0]).hexdigest()
-    project = config.destination / "Photos" / f"P{source_hash[:12]}_undated_photo/project"
+    project = (
+        config.destination / "Photos" / f"P{source_hash[:12]}_undated_photo/projects/original_edits"
+    )
     assert outcome["status"] == "ready" and Path(outcome["project"]) == project
     if action == "duplicate":
         assert outcome["input_preserved"] is True
         assert inventory(tmp_path) == before
     for name, (value, mode) in expected.items():
-        original = project.parent / "original" / name
+        original = project.parents[1] / "original" / name
         assert original.read_bytes() == value
         assert stat.S_IMODE(original.stat().st_mode) == mode
     assert metadata.read_bytes() == before[str(metadata.relative_to(tmp_path))][1]

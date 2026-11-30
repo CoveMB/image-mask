@@ -1643,6 +1643,121 @@ def test_export_keeps_complete_unsaved_guides_and_groups():
  """)
 
 
+LIBRARY_MEMBER_SETUP = r"""
+globalThis.Option=class {constructor(text,value){this.text=text;this.value=value;}};
+const current={kind:'projects',name:'First'}, other={kind:'projects',name:'Second'};
+servedState.library_members={current,featured:current,choices:[current,other],placement:{scale:1},placement_error:null};
+"""
+
+
+def test_named_export_selection_survives_failures_until_confirmed():
+    run_page(
+        LIBRARY_MEMBER_SETUP
+        + r"""
+ await ready();
+ const existingFetch=fetch;
+ let failPost=true;
+ globalThis.fetch=async(path,options)=>{
+   if(path==='/api/action') {
+     if(failPost)return {ok:false,json:async()=>({error:'writer unavailable'})};
+     const {action}=JSON.parse(options.body);
+     servedState.action={name:action,running:true,error:null,result:null};
+   }
+   return existingFetch(path,options);
+ };
+ $('registerPresentation').checked=true;
+ $('presentationName').value='wide';
+ await $('framingExportAccepted').onclick();
+ assert($('registerPresentation').checked,'Rejected submission lost selected final');
+ failPost=false;
+ await $('framingExportDraft').onclick();
+ assert.equal(posts.at(-1).accept_presentation,undefined,'Draft selected final registration');
+ servedState.action={name:'export',running:false,error:null,result:{revision:'rev-001'}};
+ await refresh();
+ assert($('registerPresentation').checked,'Draft changed final selection');
+ await $('framingExportAccepted').onclick();
+ assert.equal(posts.at(-1).presentation_name,'wide');
+ servedState.action={name:'export',running:false,error:'write failed',result:null};
+ await refresh();
+ assert($('registerPresentation').checked,'Failed export lost selected final');
+ await $('framingExportAccepted').onclick();
+ assert.equal(posts.at(-1).accept_presentation,true);
+ servedState.action={name:'export',running:false,error:null,result:{revision:'rev-001',
+  directory:'exports/wide',final_preview:{status:'pending',error:'projection unavailable'}}};
+ await refresh();
+ assert($('registerPresentation').checked,'Pending registration lost selected final');
+ await $('framingExportAccepted').onclick();
+ assert.equal(posts.at(-1).presentation_name,'wide');
+ servedState.action={name:'export',running:false,error:null,result:{revision:'rev-001',
+  directory:'exports/wide',final_preview:{status:'current',path:'results/wide.png'}}};
+ await refresh();
+ assert.equal($('registerPresentation').checked,false,'Successful registration kept final selected');
+ """
+    )
+
+
+def test_late_placement_preview_cannot_replace_the_current_revision_view():
+    run_page(
+        LIBRARY_MEMBER_SETUP
+        + r"""
+ servedState.revisions.push({...servedState.revisions[0],revision:'rev-002'});
+ await ready();
+ const existingFetch=fetch;
+ let respond;
+ globalThis.fetch=async(path,options)=>path.startsWith('/placed/')
+  ? {ok:true,blob:()=>new Promise(resolve=>{respond=resolve;})}
+  : existingFetch(path,options);
+ const preview=$('libraryPlaced').onclick();
+ while(!respond)await Promise.resolve();
+ $('viewRevision').value='rev-002';
+ await $('viewRevision').onchange();
+ respond(new Blob(['old image']));
+ await preview;
+ assert($('libraryPlacedImage').hidden,'Late placement showed another revision');
+
+ respond=null;
+ const selected=$('libraryPlaced').onclick();
+ while(!respond)await Promise.resolve();
+ respond(new Blob(['current image']));
+ await selected;
+ assert.equal($('libraryPlacedImage').hidden,false);
+ servedState.library_members.placement=null;
+ servedState.library_members.placement_error='Member placement source revision changed';
+ await refresh();
+ assert($('libraryPlacedImage').hidden,'Invalid placement left the previous image visible');
+ assert($('libraryPlaced').hidden);
+ assert.match($('libraryPlacementStatus').textContent,/revision changed/);
+ assert(image&&transform,'Placement failure discarded native review');
+ """
+    )
+
+
+def test_member_switch_keeps_guides_edited_while_handoff_is_pending():
+    run_page(
+        LIBRARY_MEMBER_SETUP
+        + r"""
+ await ready();
+ const existingFetch=fetch;
+ let respond;
+ const visits=[];
+ location.assign=target=>visits.push(target);
+ globalThis.fetch=async(path,options)=>path==='/api/open-member'
+  ? {ok:true,json:()=>new Promise(resolve=>{respond=resolve;})}
+  : existingFetch(path,options);
+ $('libraryChoices').value=JSON.stringify(other);
+ const opening=$('libraryOpen').onclick();
+ while(!respond)await Promise.resolve();
+ addRegion([15,15]);
+ const local=structuredClone(regions);
+ respond({url:'http://127.0.0.1:4321/open-member/ticket#token'});
+ await opening;
+ assert.deepEqual(visits,[],'Navigated away from guides edited during handoff');
+ assert(dirty);
+ assert.deepEqual(regions,local);
+ """
+    )
+
+
 def test_requested_exports_send_variants_and_preserve_independent_forms():
     run_page(r"""
  await ready();

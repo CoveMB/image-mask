@@ -1,8 +1,8 @@
 # Local photo library
 
-The optional library owns each imported original once, alongside its editable
-schema-2 project. Standalone projects remain supported. Processing stays local;
-model setup is separate and never runs during library initialization or import.
+The Library owns each capture once. Each photo can have several reusable bases
+and independently editable projects. A base can hold a selected mask and its placement.
+Each project keeps its revisions, settings, accepted presentations and exports.
 
 Copy `config/storage.example.toml` to the ignored `config/storage.local.toml` and
 choose a destination in `[storage]`. Replace the example's `/path/to/photo-library`
@@ -10,8 +10,10 @@ with your selected durable library location before initialization. The config ma
 also live outside the checkout when passed explicitly with `--config FILE`. Relative paths
 are resolved against the selected configuration file's parent, so the same explicit
 file selects the same library from another working directory or code checkout.
-There is no automatic config search or fallback destination. Changing the setting
-does not move an existing library or its pending imports.
+Collection commands in the checkout use its `config/storage.local.toml` by default.
+The installed application accepts an explicit config from any directory. Use the global
+`--experiment` flag for an intentional standalone copy of a collection capture or
+an isolated Library in the workspace. Changing the setting does not move photos or journals.
 
 The application environment, library and installed pinned model directories are
 independent locations. No existing repository `local/` directory is required;
@@ -30,9 +32,19 @@ Use the installed `blackmask` command, or `.venv/bin/blackmask` from the reposit
 | Adopt a saved project | `--config FILE adopt SOURCE --project STANDALONE --subject LABEL --capture-sha256 HASH --revision REV --manifest-sha256 HASH` |
 | Retain a distinct approved working source | Add `--working-source FILE` to adoption |
 | Open the returned project | `--config FILE open --project PROJECT` |
+| Find a managed capture or import and open a new Inbox capture | `--config FILE open SOURCE --subject LABEL` |
 | Read existing project status | `--config FILE status PROJECT` |
 | Repair the latest Result gallery image | `--config FILE preview repair PROJECT` |
 | Verify the chosen base mask | `--config FILE base-mask PROJECT` |
+| Show bases, projects and the featured member | `members PHOTO` |
+| Save the viewed mask in a named base | `base-save PROJECT NAME --revision REV --manifest-sha256 HASH` |
+| Center the mask at native scale | Add `--center` when saving a new base |
+| Fork a project from a verified base | `branch BASE NAME` |
+| Fork from a particular complete revision | `branch MEMBER NAME --revision REV --manifest-sha256 HASH` |
+| Finish an interrupted member publication | `member-resume PHOTO` |
+| Select the photo's featured result | `feature MEMBER` |
+| Repair that project's final PNG previews | `--config FILE preview finals-repair PROJECT` |
+| Check the layout and optional old working folders | `library-audit [--scan OLD_FOLDER]` |
 | Save a focused comparison | `--config FILE review PROJECT --comparison --crops CROPS.json` |
 | Inspect expendable processing predictions | `cache inspect PROJECT` |
 | Clear the exact inspected eligible set | `--config FILE cache clear PROJECT --confirm DIGEST` |
@@ -57,13 +69,40 @@ An imported folder is named `P<12-source-hash-characters>_<date-or-undated>_<sub
 Use one readable subject component, with no surrounding whitespace, path separators
 or control characters. Unicode and internal spaces are supported. The folder name
 is frozen at import; the camera filename stays unchanged. Its `original/` holds the
-capture and declared sidecars; `project/` holds the editable project. Import creates
-no Result, gallery image or acceptance event. Explicit [focused comparisons](file-contract.md#focused-comparisons)
-use `Comparisons/<photo_id>/`; this folder remains empty until requested.
-Complete native generation maintains one `<frozen-folder-name>.jpg` with a
-Draft/Accepted footer outside the photograph. It follows the latest generated Result
-after restoring older work. This reduced lossy viewing copy never replaces editable
-layers or native exports.
+capture and declared sidecars. `photo.json` lists the editable members. A new
+import starts in `projects/original_edits/`; use `import --project-name NAME`
+to choose another name. A matching adoption starts in `bases/mask/`.
+The featured member supplies `Results Preview/<photo>/current.jpg`, including its
+Draft/Accepted footer. [Focused comparisons](file-contract.md#focused-comparisons)
+are filed by photo and member.
+
+```text
+Photos/<photo>/original/
+Photos/<photo>/photo.json
+Photos/<photo>/bases/<base>/                  editable layers, selected mask, previews
+Photos/<photo>/projects/<project>/            independently editable history
+Photos/<photo>/projects/<project>/exports/    full-size TIFF, viewing PNG and delivery manifest
+Photos/<photo>/projects/<project>/finals/     accepted presentation receipts
+Results Preview/<photo>/current.jpg
+Results Preview/<photo>/projects/<project>/<revision>[--<presentation>].png
+```
+
+Open **Library bases and projects** in the review window to switch between members,
+save a base from the viewed revision, or start a project. A branch from a base uses
+its verified effects-free start. Choose **Start project from the viewed revision**
+when you explicitly want its appearance. A centered base keeps the native pixels,
+mask and integer placement editable. An odd canvas dimension can differ by one pixel
+to keep equal margins. **Preview saved placement** shows its output separately from
+the native coordinates used to edit the mask.
+
+Accepting a revision and exporting its ordinary native Result registers the final
+in that project's Results folder. Use `export PROJECT --accept-presentation` or the
+corresponding export checkbox to register an explicitly reviewed presentation.
+That choice uses the member's saved placement when available. A supplied framing
+or series setting takes precedence. Use `--presentation-name NAME` to keep another
+named presentation of the same revision.
+Different projects and named presentations can each keep a final. Draft exports
+stay under their project. A gallery error leaves the native delivery available for repair.
 
 Explicit export defaults to a full native-size Result RGB16 TIFF and same-size
 PNG8, with recipe, manifest and notes. Optional black/transparent views and the
@@ -79,12 +118,9 @@ assets without models or the original. Polling never repairs. Native completion
 survives gallery failure with `preview_pending`; resolve the reported cause and
 retry repair. Unknown collisions and failed temporaries remain preserved.
 
-New subject proposals must leave room for `.jpg` in the actual gallery parent's
-filename-byte limit, including the fixed photo/date prefix. Unicode bytes count.
-This check precedes duplicate lookup. Existing longer names and pending imports
-remain usable: generation reports `name_too_long` with required/available bytes,
-repair remains pending and acceptance changes are blocked. No alias or migration
-is available. See the [gallery contract](file-contract.md#current-result-gallery).
+The complete frozen name must fit as a single directory component. Legacy single-project
+photos that still use the flat JPEG also need room for the `.jpg` suffix. Both checks
+use byte lengths on the selected filesystem. See the [gallery contract](file-contract.md#current-result-gallery).
 
 Complete source hashes determine ownership. Reimporting identical bytes under a
 different name, subject or development selection returns the existing project;
@@ -124,7 +160,7 @@ differs from the camera capture, also supply the exact approved development inpu
 with `--working-source FILE`. The camera file owns the Library photo ID. The
 working file must have the recorded hash and reproduce the oriented RGB16 pixels
 and developed ID. Keep both files in backups and use an app version that supports
-source schema 3 when the library contains any two-source photo.
+source schema 4 for named members. Earlier single-project two-source photos use schema 3.
 
 Adoption validates a private copy of the standalone project and moves only the
 declared Inbox files. It preserves the master, guides, edit history and working,
@@ -148,8 +184,13 @@ or adoption. It must preserve the selected mask and foreground. Use that verifie
 starting revision for separate appearance work. A later accepted appearance or
 gallery update leaves the base selection intact.
 
-Saving a complete Result maintains `Results Preview/<frozen-folder>.jpg` and the
-project's `preview.json` receipt. If the app reports a pending preview, use
+Selection on a fresh working project creates `bases/mask/` and keeps the original
+working project. New base views live together under the base's `previews/` folder
+in a directory bound to the selection and placement. Migrated matching pairs keep their
+existing names and hashes. A failed member publication has an exact
+`member-resume PHOTO` recovery path when a publication journal exists.
+Saving a complete Result on the featured member maintains its `current.jpg` and
+`preview.json` receipt. If the app reports a pending preview, use
 `status PROJECT` to diagnose it and `preview repair PROJECT` to rebuild it.
 If the selected base is in question, `base-mask PROJECT` checks its saved layers.
 
@@ -159,6 +200,22 @@ view accordingly. If the gallery and selected base differ, name both revisions.
 Use the [focused comparison workflow](file-contract.md#focused-comparisons) for
 explicitly saved comparisons. Keep any supplemental two-panel chat view with
 private review evidence.
+
+## Rehearsing a collection migration
+
+Use a separate destination and a file map reviewed against its SHA-256.
+`--experiment --config REHEARSAL layout-inspect MAP --inputs INPUTS --sha256 HASH`
+checks the files and paths without creating a photo. Replacing `layout-inspect` with
+`layout-stage` verifies the copied files and publishes one complete photo to that
+separate Library. A retry verifies the published photo or reuses verified files
+in the matching private stage and copies any missing files. Each retained revision
+must declare its files in the map and pass native validation before publication.
+Changed or unrecognized files in a retained stage are held for inspection. The
+photo keeps the exact file map, including the historical source locations of its
+migrated bases and projects.
+Keep the working collection, verification
+copies and any live cutover or deletion decisions separate. A rehearsal copy on the
+same physical drive shares its failure domain.
 
 ## Local models and backups
 

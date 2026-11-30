@@ -525,6 +525,8 @@ def review_project(
         raise ProjectError("Comparison and native retention must be boolean")
     if not comparison and (retain_native or presentation is not None):
         raise ProjectError("Native retention/presentation options require explicit comparison")
+    if not comparison:
+        validate_library_project(project, storage_config)
     with project_lock(project):
         if comparison:
             return _comparison_project_locked(
@@ -1602,18 +1604,27 @@ def _comparison_project_locked(
             for name, item in manifests.items()
         },
     }
-    identity = digest(_json_bytes(request))
     if bundle is not None:
         assert storage_config is not None
+        from .members import member_location
+
         photo_id = json.loads(captured["source.json"])["library"]["photo_id"]
         root = storage_config.destination / "Comparisons" / photo_id
+        member = member_location(project, storage_config)
+        if member is not None:
+            _, kind, name = member
+            root = root / kind / name
+            request["member"] = {"kind": kind, "name": name}
     else:
         root = saved_asset(project, "reviews/comparisons")
+    identity = digest(_json_bytes(request))
     with _directory(root, create=True):
         pass
     destination = root / f"{revision}-{identity}"
 
     def recheck() -> None:
+        if validate_library_project(project, storage_config) != bundle:
+            raise ProjectError("Comparison project ownership changed")
         if (
             any(
                 saved_asset(project, name).read_bytes() != value for name, value in captured.items()
@@ -2187,9 +2198,14 @@ def _identity(project: Path, request: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
-def review_cycle(project: Path, request: dict[str, Any]) -> dict[str, Any]:
+def review_cycle(
+    project: Path, request: dict[str, Any], *, storage_config: StorageConfig | None = None
+) -> dict[str, Any]:
     """Record explicit cycle/visual dispositions under the canonical project writer lock."""
+    from .collection_context import validate_edit_target
+
     project = _root(project)
+    validate_edit_target(project, storage_config)
     try:
         with project_lock(project):
             if (

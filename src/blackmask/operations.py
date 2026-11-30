@@ -27,6 +27,7 @@ from .assets import (
     saved_asset,
     stage_asset,
 )
+from .collection_context import validate_edit_target
 from .guidance import (
     build_trimap_proposal,
     coordinates,
@@ -208,10 +209,16 @@ def select_candidates(
 
 
 def accept_trimap(
-    project: Path, revision: str, developed_id: str, inputs_digest: str
+    project: Path,
+    revision: str,
+    developed_id: str,
+    inputs_digest: str,
+    *,
+    storage_config: StorageConfig | None = None,
 ) -> dict[str, Any]:
     """Explicit human confirmation of the exact current authoritative prepared trimap."""
     project = _root(project)
+    validate_edit_target(project, storage_config)
     with project_lock(project):
         state = read_project(project)
         _reject_pending_guidance(project)
@@ -2606,10 +2613,16 @@ def _check_draft_identity(project: Path, identity: dict[str, Any]) -> dict[str, 
 
 
 def save_guidance_draft(
-    project: Path, identity: dict[str, Any], groups: Any, actions: Any
+    project: Path,
+    identity: dict[str, Any],
+    groups: Any,
+    actions: Any,
+    *,
+    storage_config: StorageConfig | None = None,
 ) -> dict[str, Any]:
     """Save typed pending edits, never silently replace/remove a persistent lock."""
     project = _root(project)
+    validate_edit_target(project, storage_config)
     with project_lock(project):
         state = _check_draft_identity(project, identity)
         snapshots = {
@@ -2677,10 +2690,16 @@ def save_guidance_draft(
 
 
 def prepare_guidance_draft(
-    project: Path, identity: dict[str, Any], scope: list[int], *, model_cache: Path | None = None
+    project: Path,
+    identity: dict[str, Any],
+    scope: list[int],
+    *,
+    model_cache: Path | None = None,
+    storage_config: StorageConfig | None = None,
 ) -> dict[str, Any]:
     """Consume current pending typed edits once through the canonical preparation owner."""
     project = _root(project)
+    validate_edit_target(project, storage_config)
     with project_lock(project):
         state = _check_draft_identity(project, identity)
         operation = {

@@ -8,7 +8,10 @@ import sys
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from .library import StorageConfig
 
 import numpy as np
 from PIL import Image
@@ -171,7 +174,7 @@ class SeriesLayout:
     translation_xy: tuple[float, float]
     transformed_subject_bounds_xyxy: tuple[float, float, float, float]
     geometric_margins_lrtb_px: tuple[float, float, float, float]
-    fit_reason: Literal["side-margins-matched", "height-limited"]
+    fit_reason: Literal["side-margins-matched", "height-limited", "saved-placement"]
     source_edge_contact: bool
 
     def to_dict(self) -> dict[str, object]:
@@ -1362,6 +1365,7 @@ def save_series_settings(
     *,
     expected_digest: str | None,
     expected_developed_id: str,
+    storage_config: "StorageConfig | None" = None,
 ) -> dict[str, object]:
     """Explicit source-bound raw-byte CAS under the canonical project writer lock."""
     if expected_digest is not None and (
@@ -1371,7 +1375,10 @@ def save_series_settings(
     ):
         raise ProjectError("Expected series digest must be SHA-256 or null for an absent preset")
     settings = validate_series_settings(value)
+    from .collection_context import validate_edit_target
+
     project = _root(project)
+    validate_edit_target(project, storage_config)
     with project_lock(project):
         source_bytes = saved_asset(project, "source.json").read_bytes()
         state = read_project(project, validate_drafts=False)

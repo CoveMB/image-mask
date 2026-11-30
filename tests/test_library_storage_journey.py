@@ -558,7 +558,7 @@ def imported_project(tmp_path):
         config, source, subject="synthetic", development={}, sidecars=(sidecar,)
     )
     assert not source.exists() and not sidecar.exists()
-    assert inventory(project.parent / "original") == originals
+    assert inventory(project.parents[1] / "original") == originals
     assert len(list((destination / "Photos").iterdir())) == 1
     regions = [
         {"id": "empty", "role": "background", "shape": "rectangle", "xyxy": [0, 0, 8, 64]},
@@ -682,7 +682,7 @@ def assert_editable_native(
     return record
 
 
-def assert_intact_editable_reuse(project, selected, options, deliveries):
+def assert_intact_editable_reuse(project, config, selected, options, deliveries):
     export_module = importlib.import_module("blackmask.export")
     with (
         patch.object(export_module, "_write_delivery", side_effect=AssertionError("output staged")),
@@ -696,7 +696,12 @@ def assert_intact_editable_reuse(project, selected, options, deliveries):
     ):
         for mode, original in zip(options, deliveries, strict=True):
             repeated = export_project(
-                project, revision=selected, draft=True, variants=("editable",), **mode
+                project,
+                revision=selected,
+                draft=True,
+                variants=("editable",),
+                storage_config=config,
+                **mode,
             )
             assert repeated == {**original, "reused": True}
 
@@ -713,7 +718,7 @@ def test_configured_storage_cache_and_forced_saved_reconstruction(tmp_path):
 
 def storage_journey(tmp_path):
     config_file, config, project, pixels = imported_project(tmp_path)
-    original_inventory = inventory(project.parent / "original")
+    original_inventory = inventory(project.parents[1] / "original")
     master_inventory = inventory(project / "assets")
     model_root = tmp_path / "shared-models"
     models_before = inventory(model_root)
@@ -768,7 +773,7 @@ def storage_journey(tmp_path):
     with running_process(project, config_file, tmp_path) as server:
         perform(server, "accept", revision=twelve["revision"])
     accepted_before_newer = inventory(project / "revisions" / twelve["revision"])
-    accepted_delivery = export_project(project)
+    accepted_delivery = export_project(project, storage_config=config)
     accepted_export_before_newer = inventory(Path(accepted_delivery["directory"]))
     twenty_four = operations.apply_operation(
         project, shade(project, 0.24, opacity_only=True), storage_config=config
@@ -806,7 +811,7 @@ def storage_journey(tmp_path):
     # A remains accepted while newer B owns the latest gallery result.
     assert marker(gallery)["revision"] == twenty_four["revision"]
     assert marker(gallery)["status"] == "Draft"
-    accepted_delivery = export_project(project)
+    accepted_delivery = export_project(project, storage_config=config)
     assert (
         json.loads(Path(accepted_delivery["manifest_file"]).read_bytes())["revision"]
         == twelve["revision"]
@@ -846,7 +851,7 @@ def storage_journey(tmp_path):
     )
     assert Path(comparison["comparison_manifest_file"]).is_file()
     assert (project / "state.json").read_bytes() == state_before
-    assert len(list((config.destination / "Results Preview").glob("*.jpg"))) == 1
+    assert len(list((config.destination / "Results Preview").glob("*/current.jpg"))) == 1
     assert marker(gallery)["revision"] == "rev-006" and marker(gallery)["status"] == "Draft"
     before_reopen = inventory(project)
     with running_process(project, config_file, tmp_path) as server:
@@ -865,7 +870,8 @@ def storage_journey(tmp_path):
 
     options = ({}, {"framing": margins}, {"series": series})
     default_deliveries = [
-        export_project(project, revision=selected, draft=True, **mode) for mode in options
+        export_project(project, revision=selected, draft=True, storage_config=config, **mode)
+        for mode in options
     ]
     alpha = np.array(
         Image.open(saved_raster(project / f"revisions/{selected}/base_alpha16.png")),
@@ -907,7 +913,14 @@ def storage_journey(tmp_path):
     np.testing.assert_array_equal(native_pixels, expected)
     assert np.any(native_pixels % 257)
     deliveries = [
-        export_project(project, revision=selected, draft=True, variants=("editable",), **mode)
+        export_project(
+            project,
+            revision=selected,
+            draft=True,
+            variants=("editable",),
+            storage_config=config,
+            **mode,
+        )
         for mode in options
     ]
     native_directory = Path(deliveries[0]["directory"])
@@ -961,7 +974,7 @@ def storage_journey(tmp_path):
             "manifest_file": str(native_directory / "manifest.json"),
             "manifest_sha256": binding["manifest_sha256"],
         }
-    assert_intact_editable_reuse(project, selected, options, deliveries)
+    assert_intact_editable_reuse(project, config, selected, options, deliveries)
 
     save_framing_preset(
         project,
@@ -991,10 +1004,15 @@ def storage_journey(tmp_path):
         name: data for name, data in before_clear.items() if name not in removed
     }
     assert inventory(model_root) == models_before
-    assert_intact_editable_reuse(project, selected, options, deliveries)
+    assert_intact_editable_reuse(project, config, selected, options, deliveries)
 
     # Reconstruction has no existing exports/cache or reachable original capture/model.
-    reconstructed = tmp_path / "reconstruction"
+    reconstruction_library = tmp_path / "reconstruction"
+    reconstructed_photo = reconstruction_library / "Photos" / project.parents[1].name
+    reconstructed = reconstructed_photo / "projects/original_edits"
+    library.ensure_library(library.StorageConfig(reconstruction_library))
+    reconstructed_photo.mkdir()
+    shutil.copyfile(project.parents[1] / "photo.json", reconstructed_photo / "photo.json")
     shutil.copytree(
         project,
         reconstructed,
@@ -1002,9 +1020,9 @@ def storage_journey(tmp_path):
     )
     reference_root = tmp_path / "retained-original-bundle"
     relative_deliveries = [
-        Path(result["directory"]).relative_to(project.parent) for result in deliveries
+        Path(result["directory"]).relative_to(project.parents[1]) for result in deliveries
     ]
-    project.parent.rename(reference_root)
+    project.parents[1].rename(reference_root)
     assert not project.exists() and not (reconstructed / "exports").exists()
     assert not any((reconstructed / name).exists() for name in presets)
     frozen = [
@@ -1020,8 +1038,10 @@ def storage_journey(tmp_path):
 from pathlib import Path
 from unittest.mock import patch
 from blackmask.export import export_project
+from blackmask.library import StorageConfig
 from storage_journey_process import install_guard
-roots=[Path(sys.argv[1]),Path(sys.base_prefix),Path(sys.prefix)]
+config=StorageConfig(Path(sys.argv[1]).parents[3],experiment=True)
+roots=[config.destination,Path(sys.base_prefix),Path(sys.prefix)]
 roots += [Path(p) for p in sys.path if p and Path(p).is_absolute()]
 enabled,observed=install_guard(Path(sys.argv[1]),read_roots=roots)
 for forbidden in json.loads(sys.argv[3]):
@@ -1043,7 +1063,7 @@ with patch.object(socket,'socket',side_effect=AssertionError('offline')):
         if record['mode']=='add-margins': arguments['framing']=record['margins']
         if record['mode']=='match-series': arguments['series']=record['settings']
         with patch.object(module,name,wraps=getattr(module,name)) as render:
-            output=export_project(Path(sys.argv[1]),**arguments)
+            output=export_project(Path(sys.argv[1]),storage_config=config,**arguments)
             assert render.call_count>0 and output['reused'] is False
         outputs.append(dict(output,render_calls=render.call_count))
 print(json.dumps(outputs))
@@ -1125,10 +1145,10 @@ print(json.dumps(outputs))
             ) == inventory(companion)
             assert_editable_native(companion, pixels, alpha, weight, background, expected)
     assert inventory(reference_root / "original") == original_inventory
-    retained_assets = inventory(reference_root / "project/assets")
+    retained_assets = inventory(reference_root / "projects/original_edits/assets")
     assert all(retained_assets[name] == value for name, value in master_inventory.items())
     assert (
-        inventory(reference_root / "project/revisions" / twelve["revision"])
+        inventory(reference_root / "projects/original_edits/revisions" / twelve["revision"])
         == accepted_before_newer
     )
     (tmp_path / "journey-evidence.json").write_text(
@@ -1194,8 +1214,8 @@ def test_combined_import_processing_and_gallery_interruption_recovery(tmp_path, 
     child = command("--config", config_file, "import-resume", pending, cwd=tmp_path)
     assert child.returncode == 0, child.stderr
     project = Path(json.loads(child.stdout)["project"])
-    assert (project.parent / "original/CAMERA.tif").read_bytes() == original
-    assert (project.parent / "original/CAMERA.xmp").read_bytes() == b"retained sidecar"
+    assert (project.parents[1] / "original/CAMERA.tif").read_bytes() == original
+    assert (project.parents[1] / "original/CAMERA.xmp").read_bytes() == b"retained sidecar"
     assert not source.exists() and not sidecar.exists()
     assert len(list((destination / "Photos").iterdir())) == 1 and retained
     operations.apply_operation(project, request(project), storage_config=config)
@@ -1245,7 +1265,7 @@ def test_combined_import_processing_and_gallery_interruption_recovery(tmp_path, 
     assert previews.result_preview_status(project, config)["status"] == "pending"
     assert previews.refresh_result_preview(project, config)["status"] == "current"
     assert marker(jpeg(config, project))["status"] == "Accepted"
-    export = Path(export_project(project)["directory"])
+    export = Path(export_project(project, storage_config=config)["directory"])
     delivery = inventory(export)
     operations.apply_operation(project, request(project), storage_config=config)
     with patch.object(previews, "_atomic_json", side_effect=OSError("injected gallery receipt")):
@@ -1266,4 +1286,4 @@ def test_combined_import_processing_and_gallery_interruption_recovery(tmp_path, 
         name: value for name, value in before_clear.items() if name not in result["removed"]
     }
     assert inventory(export) == delivery
-    assert (project.parent / "original/CAMERA.tif").read_bytes() == original
+    assert (project.parents[1] / "original/CAMERA.tif").read_bytes() == original

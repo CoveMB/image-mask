@@ -6,15 +6,59 @@ from pathlib import Path
 import numpy as np
 import pytest
 from PIL import Image
+from test_previews import generate, managed
 from test_rim_light_project import applied_rim, rim_request
 from test_stars_delivery import deliver, load_record, mode_arguments, refresh_request_claims
 from test_stars_lifecycle import stars_request
 
-from blackmask import export, operations
+from blackmask import export, members, operations
 from blackmask.ingest import write_developed
 from blackmask.project import ProjectError, _json_bytes, digest
 from blackmask.repair import scalar16
 from blackmask.rim_light import apply_rim
+
+
+def test_named_placed_rim_delivery_preserves_acceptance_and_native_operands(tmp_path):
+    _, config, original = managed(tmp_path)
+    starting_revision = generate(original, config)["revision"]
+    starting_manifest = original / "revisions" / starting_revision / "manifest.json"
+    base, _ = members.save_named_base(
+        config,
+        original,
+        "centered_mask",
+        starting_revision,
+        digest(starting_manifest.read_bytes()),
+        centered=True,
+    )
+    project = members.fork_member(config, base, "projects", "rim look")
+    applied = operations.apply_operation(project, rim_request(project), storage_config=config)
+    revision = applied["revision"]
+    operations.accept_revision(project, revision, storage_config=config)
+    options = {
+        "storage_config": config,
+        "variants": ("editable",),
+        "presentation_name": "rim-final",
+        "accept_presentation": True,
+    }
+    result = export.export_project(project, **options)
+    output = Path(result["directory"])
+    record = load_record(output)
+    assert record["mode"] == "saved-placement"
+    assert record["presentation_name"] == "rim-final" and record["presentation_accepted"]
+    assert record["rim_light"] == applied["rim_light"]
+    preview = result["final_preview"]
+    assert preview["status"] == "current"
+    assert Path(preview["path"]).name == revision + "--rim-final.png"
+    assert Path(preview["path"]).read_bytes() == (output / "result_RGB8_VIEW.png").read_bytes()
+
+    native = Path(result["editable_companion"]["directory"])
+    pre_rim = export.read_rgb16(native / "pre_rim_foreground_rgb16.tif")
+    selected = export.read_rgb16(native / "foreground_rgb16.tif")
+    assert np.any(pre_rim != selected)
+    assert record["pre_rim_pixel_sha256"] == digest(pre_rim.tobytes())
+    assert record["selected_foreground_pixel_sha256"] == digest(selected.tobytes())
+    assert export.export_project(project, **options)["reused"]
+    assert operations.inspect_processing_cache(project)["blockers"] == []
 
 
 def test_editable_pre_rim_replay_without_project(tmp_path):

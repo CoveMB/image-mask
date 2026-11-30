@@ -11,14 +11,15 @@ from typing import Any, TypedDict
 
 import rawpy
 
+from . import member_cli, members
 from .adoption import adopt_photo
 from .base_mask import read_base_mask, select_base_mask
+from .collection_context import known_capture, selected_config
 from .export import export_project
 from .ingest import IngestError
 from .library import (
     ensure_library,
     import_photo,
-    load_storage_config,
     resume_import,
     validate_library_project,
 )
@@ -34,7 +35,13 @@ from .operations import (
     reopen_project_status,
     resume_operation,
 )
-from .project import ProjectError, accept_development, create_project, read_project
+from .project import (
+    ProjectError,
+    _regular_file_details,
+    accept_development,
+    create_project,
+    read_project,
+)
 from .review import review_cycle, review_project
 
 
@@ -65,14 +72,23 @@ def doctor(path: Path, model_cache: Path | None = None, model: str = "sam") -> d
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="blackmask")
-    parser.add_argument("--config", type=Path, help="Explicit local storage TOML; no discovery")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help="Storage TOML; collection work defaults to the bound workspace Library",
+    )
+    parser.add_argument(
+        "--experiment", action="store_true", help="Explicit standalone or isolated-Library work"
+    )
     commands = parser.add_subparsers(dest="command", required=True)
+    member_commands = member_cli.add_commands(commands)
     commands.add_parser("library-init", help="Safely create the configured library folders")
     imported = commands.add_parser(
         "import", help="Move a selected Inbox original and declared sidecars"
     )
     imported.add_argument("source", type=Path)
     imported.add_argument("--subject", required=True)
+    imported.add_argument("--project-name", default="original_edits")
     imported.add_argument("--capture-date")
     imported.add_argument("--sidecar", type=Path, action="append", default=[])
     imported.add_argument("--assume-srgb", action="store_true")
@@ -113,7 +129,12 @@ def main() -> int:
         "open", help="Create/reopen a project and open its offline review window"
     )
     opened.add_argument("source", nargs="?", type=Path)
-    opened.add_argument("--project", required=True, type=Path)
+    opened.add_argument(
+        "--project",
+        type=Path,
+        help="Existing member, or a destination for an explicit standalone experiment",
+    )
+    opened.add_argument("--subject", help="Subject for a new selected Inbox capture")
     opened.add_argument(
         "--headless",
         action="store_true",
@@ -197,6 +218,15 @@ def main() -> int:
     exported.add_argument("--revision")
     exported.add_argument("--draft", action="store_true")
     exported.add_argument(
+        "--accept-presentation",
+        action="store_true",
+        help=(
+            "Register the selected presentation as a final. Use the member's saved placement "
+            "when present and no margins or series preset is selected"
+        ),
+    )
+    exported.add_argument("--presentation-name", help="Name for a distinct approved presentation")
+    exported.add_argument(
         "--variant",
         action="append",
         default=[],
@@ -253,11 +283,23 @@ def main() -> int:
     preview = commands.add_parser(
         "preview", help="Explicitly repair the latest native Result gallery"
     )
-    preview.add_argument("action", choices=("repair",))
+    preview.add_argument("action", choices=("repair", "finals-repair"))
     preview.add_argument("project", type=Path)
     arguments = parser.parse_args()
     try:
-        config = load_storage_config(arguments.config) if arguments.config is not None else None
+        if getattr(arguments, "project", None) is not None:
+            arguments.project = arguments.project.absolute()
+        collection_commands = member_commands | {"library-init", "import", "adopt", "import-resume"}
+        config = selected_config(
+            arguments.config,
+            experiment=arguments.experiment,
+            target=getattr(arguments, "project", None) or getattr(arguments, "source", None),
+            collection_command=arguments.command in collection_commands
+            or (
+                arguments.command == "open"
+                and (arguments.project is None or arguments.source is not None)
+            ),
+        )
         if arguments.command in {
             "accept",
             "run",
@@ -269,7 +311,9 @@ def main() -> int:
         }:
             validate_library_project(arguments.project, config)
         result: dict[str, Any]
-        if arguments.command in {"library-init", "import", "import-resume", "adopt"}:
+        if arguments.command in member_commands:
+            result = member_cli.run(arguments, config)
+        elif arguments.command in {"library-init", "import", "import-resume", "adopt"}:
             if config is None:
                 raise ProjectError("Library commands require an explicit --config FILE")
             if arguments.command == "library-init":
@@ -297,6 +341,7 @@ def main() -> int:
                         config,
                         arguments.source,
                         subject=arguments.subject,
+                        project_name=arguments.project_name,
                         capture_date=arguments.capture_date,
                         development={
                             "assume_srgb": arguments.assume_srgb,
@@ -331,13 +376,27 @@ def main() -> int:
                         "Base selection requires --config FILE and --manifest-sha256"
                     )
                 validate_library_project(arguments.project, config)
-                result = select_base_mask(
-                    arguments.project,
-                    arguments.select,
-                    arguments.manifest_sha256,
-                    expected_record_sha256=arguments.expected_record_sha256,
-                    effects_free_revision=arguments.effects_free_revision,
-                )
+                member = members.member_location(arguments.project, config)
+                if member:
+                    location, result = members.save_named_base(
+                        config,
+                        arguments.project,
+                        member[2] if member[1] == "bases" else "mask",
+                        arguments.select,
+                        arguments.manifest_sha256,
+                        expected_record_sha256=arguments.expected_record_sha256,
+                        effects_free_revision=arguments.effects_free_revision,
+                    )
+                    result = dict(result, base=str(location))
+                else:
+                    result = select_base_mask(
+                        arguments.project,
+                        arguments.select,
+                        arguments.manifest_sha256,
+                        storage_config=config,
+                        expected_record_sha256=arguments.expected_record_sha256,
+                        effects_free_revision=arguments.effects_free_revision,
+                    )
         elif arguments.command == "open":
             if arguments.source is not None:
                 development = {
@@ -345,7 +404,37 @@ def main() -> int:
                     "white_balance": arguments.white_balance,
                     **({"jpeg_sdr_primary": True} if arguments.jpeg_sdr_primary else {}),
                 }
-                create_project(arguments.source, arguments.project, development)
+                if arguments.project is None:
+                    if config is None:
+                        raise ProjectError(
+                            "Select a configured Library or an explicit standalone project"
+                        )
+                    source = arguments.source.absolute()
+                    arguments.project = known_capture(
+                        config, _regular_file_details(source.parent, source.name)["sha256"]
+                    )
+                    if arguments.project is None:
+                        if not arguments.subject:
+                            raise ProjectError("Choose --subject to import a new Inbox capture")
+                        arguments.project = import_photo(
+                            config, source, subject=arguments.subject, development=development
+                        )
+                        if arguments.project.name == "import.json":
+                            raise ProjectError(f"Import pending; resume {arguments.project}")
+                else:
+                    if config and not arguments.experiment:
+                        raise ProjectError(
+                            "Open a collection capture by its source, or reopen its registered member with --project; choose --experiment for standalone work"
+                        )
+                    create_project(
+                        arguments.source,
+                        arguments.project,
+                        development,
+                        experiment=arguments.experiment,
+                    )
+            if arguments.project is None:
+                raise ProjectError("Choose a capture or an existing --project")
+            validate_library_project(arguments.project, config)
             result = dict(
                 read_project(arguments.project), inputs_digest=draft_digest(arguments.project)
             )
@@ -381,6 +470,7 @@ def main() -> int:
                     arguments.revision,
                     arguments.developed_id,
                     arguments.inputs_digest,
+                    storage_config=config,
                 )
             elif arguments.revision is not None:
                 if arguments.inputs_digest is not None or arguments.developed_id is not None:
@@ -393,7 +483,9 @@ def main() -> int:
             else:
                 if arguments.developed_id is None or arguments.inputs_digest is not None:
                     raise ProjectError("Development approval requires the inspected --developed-id")
-                result = accept_development(arguments.project, arguments.developed_id)
+                result = accept_development(
+                    arguments.project, arguments.developed_id, storage_config=config
+                )
         elif arguments.command == "setup-model":
             result = (
                 setup_sam(arguments.model_cache)
@@ -414,7 +506,9 @@ def main() -> int:
                         "Cycle requests cannot be combined with crop/revision/comparison flags"
                     )
                 result = review_cycle(
-                    arguments.project, json.loads(arguments.cycle_request.read_bytes())
+                    arguments.project,
+                    json.loads(arguments.cycle_request.read_bytes()),
+                    storage_config=config,
                 )
             else:
                 result = review_project(
@@ -433,6 +527,9 @@ def main() -> int:
 
             result = export_project(
                 arguments.project,
+                storage_config=config,
+                accept_presentation=arguments.accept_presentation,
+                presentation_name=arguments.presentation_name,
                 revision=arguments.revision,
                 draft=arguments.draft,
                 framing=dict(
@@ -492,7 +589,18 @@ def main() -> int:
 
             if config is None:
                 raise ProjectError("Preview repair requires explicit --config FILE")
-            result = refresh_result_preview(arguments.project, config)
+            if arguments.action == "finals-repair":
+                from .presentations import repair_final_previews
+
+                repairs = repair_final_previews(arguments.project, config)
+                result = {
+                    "status": "pending"
+                    if any(r.get("status") == "pending" for r in repairs)
+                    else "complete",
+                    "previews": repairs,
+                }
+            else:
+                result = refresh_result_preview(arguments.project, config)
         elif arguments.command == "run":
             from .stars_store import read_operation_request
 
@@ -559,6 +667,8 @@ def main() -> int:
                 and result["status"] == "pending"
                 or arguments.command == "cache"
                 and result.get("status") == "partial"
+                or arguments.command == "library-audit"
+                and result.get("status") == "attention"
             )
             else 0
         )

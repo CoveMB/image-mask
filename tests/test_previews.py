@@ -28,16 +28,45 @@ def configured(function, *args, config, **kwargs):
     return function(*args, **kwargs)
 
 
-def managed(tmp_path, subject="pattern"):
+def managed(tmp_path, subject="pattern", *, legacy=False):
     config_path, destination = configuration(tmp_path)
     config = library.load_storage_config(config_path)
     library.ensure_library(config)
     pixels = np.full((4, 6, 3), [20001, 30002, 40003], dtype=np.uint16)
     source = tiff(destination / "Inbox/CAMERA.tif", pixels, profile=srgb_profile())
     source.with_suffix(".xmp").write_bytes(b"preserved sidecar")
-    project = library.import_photo(
-        config, source, subject=subject, development={}, sidecars=(source.with_suffix(".xmp"),)
-    )
+    if legacy:
+        primary = hashlib.sha256(source.read_bytes()).hexdigest()
+        photo_id = "P" + primary[:12]
+        directory = destination / "Inbox/.imports" / photo_id
+        directory.mkdir()
+        journal = directory / "import.json"
+        journal.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "kind": "photo-import",
+                    "phase": "preparing",
+                    "photo_id": photo_id,
+                    "folder_basename": photo_id + "_undated_" + subject,
+                    "source_sha256": primary,
+                    "development": {},
+                    "files": [
+                        {
+                            "filename": path.name,
+                            "size_bytes": path.stat().st_size,
+                            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                        }
+                        for path in (source, source.with_suffix(".xmp"))
+                    ],
+                }
+            )
+        )
+        project = library.resume_import(config, journal)
+    else:
+        project = library.import_photo(
+            config, source, subject=subject, development={}, sidecars=(source.with_suffix(".xmp"),)
+        )
     name = edits(
         project,
         [
@@ -63,7 +92,9 @@ def generate(project, config):
 
 
 def jpeg(config, project):
-    return config.destination / "Results Preview" / (project.parent.name + ".jpg")
+    if project.name == "project" and project.parent.parent.name == "Photos":
+        return config.destination / "Results Preview" / (project.parent.name + ".jpg")
+    return config.destination / "Results Preview" / project.parent.parent.name / "current.jpg"
 
 
 def marker(path):
@@ -76,7 +107,7 @@ def marker(path):
 
 def test_generated_native_result_publishes_one_named_jpeg(tmp_path):
     _, config, project = managed(tmp_path)
-    original = (project.parent / "original/CAMERA.tif").read_bytes()
+    original = (project.parent.parent / "original/CAMERA.tif").read_bytes()
     result = generate(project, config)
     path = jpeg(config, project)
     assert path.is_file(), "complete native generation must publish its gallery JPEG"
@@ -88,7 +119,7 @@ def test_generated_native_result_publishes_one_named_jpeg(tmp_path):
         json.loads((project / "preview.json").read_bytes())["jpeg_sha256"]
         == hashlib.sha256(path.read_bytes()).hexdigest()
     )
-    assert (project.parent / "original/CAMERA.tif").read_bytes() == original
+    assert (project.parent.parent / "original/CAMERA.tif").read_bytes() == original
 
 
 def test_equivalent_submission_preserves_latest_history_and_repairs_only_current(tmp_path):
@@ -166,17 +197,18 @@ def test_reuse_preview_failure_preserves_native_result_and_pending(tmp_path, mon
 
 
 @pytest.mark.parametrize("extra", [1, 4])
-def test_new_import_reserves_jpg_capacity_before_any_mutation(tmp_path, extra):
+def test_named_import_uses_folder_capacity_past_legacy_jpeg_limit(tmp_path, extra):
     config_path, destination = configuration(tmp_path)
     config = library.load_storage_config(config_path)
     library.ensure_library(config)
     source = tiff(destination / "Inbox/CAMERA.tif", profile=srgb_profile())
     limit = os.pathconf(destination / "Results Preview", "PC_NAME_MAX")
-    before = inventory(destination)
-    with pytest.raises(ProjectError, match="preview|Preview"):
-        library.import_photo(config, source, subject="x" * (limit - 4 - 22 + extra), development={})
-    assert inventory(destination) == before
-    assert not (destination / ".import.lock").exists()
+    project = library.import_photo(
+        config, source, subject="x" * (limit - 4 - 22 + extra), development={}
+    )
+    photo = project.parent.parent
+    assert len(os.fsencode(photo.name)) == limit - 4 + extra
+    assert (photo / "original/CAMERA.tif").is_file()
 
 
 def test_accept_older_keeps_latest_but_demotes_its_footer(tmp_path):
@@ -209,6 +241,21 @@ def test_preview_status_and_intact_repair_do_not_write_or_render(tmp_path):
     with patch.object(previews, "_render_latest", side_effect=AssertionError("unexpected render")):
         assert previews.result_preview_status(project, config)["status"] == "current"
         assert previews.refresh_result_preview(project, config)["status"] == "current"
+    assert inventory(config.destination) == before
+
+
+def test_migrated_featured_jpeg_keeps_its_matching_legacy_receipt(tmp_path, monkeypatch):
+    from blackmask import previews
+
+    _, config, project = managed(tmp_path)
+    target = previews._gallery_target
+    with monkeypatch.context() as historic:
+        historic.setattr(previews, "_gallery_target", lambda *args: (*target(*args)[:2], {}))
+        generate(project, config)
+    assert "member" not in marker(jpeg(config, project))
+    before = inventory(config.destination)
+    assert previews.result_preview_status(project, config)["status"] == "current"
+    assert previews.refresh_result_preview(project, config)["status"] == "current"
     assert inventory(config.destination) == before
 
 
@@ -286,6 +333,7 @@ def test_missing_receipt_repairs_owned_jpeg_without_state_changes(tmp_path):
 def test_unknown_gallery_collision_preserves_native_completed_result(tmp_path):
     _, config, project = managed(tmp_path)
     path = jpeg(config, project)
+    path.parent.mkdir(exist_ok=True)
     path.write_bytes(b"foreign collision")
     result = generate(project, config)
     assert result["preview_pending"] is True
@@ -495,16 +543,16 @@ def test_exact_name_capacity_uses_filesystem_bytes(tmp_path, multibyte, extra):
     limit = os.pathconf(destination / "Results Preview", "PC_NAME_MAX")
     ending = "éé" if multibyte else "xxxx"
     assert len(os.fsencode(ending)) == 4
-    subject = "x" * (limit - 4 - 22 - 4 + extra) + ending
+    subject = "x" * (limit - 22 - 4 + extra) + ending
     before = inventory(destination)
     if extra:
-        with pytest.raises(ProjectError, match="preview"):
+        with pytest.raises(ProjectError, match="component limit"):
             library.import_photo(config, source, subject=subject, development={})
         assert inventory(destination) == before
     else:
         project = library.import_photo(config, source, subject=subject, development={})
-        assert len(os.fsencode(project.parent.name + ".jpg")) == limit
-        assert project.parent.name.endswith(subject)
+        assert len(os.fsencode(project.parent.parent.name)) == limit
+        assert project.parent.parent.name.endswith(subject)
 
 
 def test_actual_gallery_parent_limit_is_not_inbox_limit(tmp_path):
@@ -531,7 +579,7 @@ def test_existing_overlong_native_project_is_usable_but_acceptance_stays_unchang
 
     # Model the previously valid name, without changing any saved schema or identity.
     with patch.object(library, "_check_result_preview_capacity"):
-        _, config, project = managed(tmp_path, subject="x" * 233)
+        _, config, project = managed(tmp_path, subject="x" * 233, legacy=True)
     result = generate(project, config)
     assert result["preview_pending"]
     assert result["preview"]["reason"] == "name_too_long"
@@ -577,6 +625,7 @@ def test_missing_wrong_config_and_stale_repair_preserve_saved_work(tmp_path):
 def test_gallery_leaf_conflicts_are_preserved_without_false_native_failure(tmp_path, kind):
     _, config, project = managed(tmp_path)
     path = jpeg(config, project)
+    path.parent.mkdir(exist_ok=True)
     outside = tmp_path / "outside"
     outside.write_bytes(b"outside sentinel")
     if kind == "symlink":
@@ -676,7 +725,7 @@ def test_cli_repair_and_accept_report_existing_overlong_constraint(tmp_path):
     from test_library import command
 
     with patch.object(library, "_check_result_preview_capacity"):
-        config_path, config, project = managed(tmp_path, subject="x" * 233)
+        config_path, config, project = managed(tmp_path, subject="x" * 233, legacy=True)
     result = generate(project, config)
     before = inventory(config.destination)
     status = command("--config", config_path, "status", project)
@@ -782,7 +831,7 @@ def test_gallery_ignores_drafts_prepare_restore_and_native_framed_series_exports
         {"framing": Margins(2, 3, 1, 0).to_dict()},
         {"series": SeriesSettings("Test", 120, 100, 100, 100).to_dict()},
     ):
-        export_project(project, **settings)
+        export_project(project, storage_config=config, **settings)
         assert snapshot() == before
     assert read_project(project)["latest_result_revision"] == first["revision"]
 
@@ -1042,6 +1091,7 @@ def test_oversized_foreign_jpeg_header_is_pending_without_decode_or_native_failu
     start = malformed.index(b"\xff\xc0")
     malformed[start + 5 : start + 9] = b"\xff\xff\xff\xff"
     path = jpeg(config, project)
+    path.parent.mkdir(exist_ok=True)
     path.write_bytes(malformed)
     with patch.object(previews, "_render_latest", side_effect=AssertionError("foreign JPEG")):
         result = generate(project, config)

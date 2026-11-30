@@ -90,3 +90,5 @@ Use [the bounded assisted workflow](docs/assistant-workflow.md) for supported co
 For named looks or framing references, follow the [named local reference workflow](docs/assistant-workflow.md#named-local-references).
 
 For collection photos, use the configured Library by default. Open the existing managed project or import the capture into the Library. Use a standalone project only when the user explicitly asks for an experiment. Follow the [managed mask workflow](docs/library.md#delivering-a-managed-mask) for the saved base and previews. Routine edits need no collection audit or separate per-photo verification. Test the mechanisms with synthetic fixtures so changes to the collection do not break tests.
+
+Use the photo's registered named base or project for collection work. Start a new look with the Library branch control and keep the base, editable look, accepted export and Results preview in their documented locations. See [Library ownership and controls](docs/library.md).

@@ -72,12 +72,14 @@ def test_adopt_saved_project_preserves_native_history_and_independent_base(tmp_p
         destination
         / "Photos"
         / ("P" + hashlib.sha256(original).hexdigest()[:12] + "_undated_Adopted photo")
-        / "project"
+        / "bases/mask"
     )
     assert json.loads(completed.stdout)["project"] == str(project)
     assert not capture.exists()
-    assert (project.parent / "original/source.tif").read_bytes() == original
-    assert (project.parent / "original/source.xmp").read_bytes() == b"explicitly selected sidecar"
+    assert (project.parents[1] / "original/source.tif").read_bytes() == original
+    assert (
+        project.parents[1] / "original/source.xmp"
+    ).read_bytes() == b"explicitly selected sidecar"
     assert inventory(standalone) == retained
 
     reopened = command("--config", config, "open", "--project", project, "--headless", cwd=tmp_path)
@@ -89,7 +91,7 @@ def test_adopt_saved_project_preserves_native_history_and_independent_base(tmp_p
         if name not in {".writer.lock", "source.json"}:
             assert adopted[name][1] == contents, name
     source = json.loads((project / "source.json").read_bytes())
-    assert source["original_path"] == "../original/source.tif"
+    assert source["original_path"] == "../../original/source.tif"
     assert source["developed_id"] == original_state["developed_id"]
     for path in sorted((project / "revisions").glob("rev-*")):
         read_revision(project, path.name, source["developed_id"])
@@ -111,7 +113,7 @@ def test_adopt_saved_project_preserves_native_history_and_independent_base(tmp_p
     assert status["status"] == "current"
     assert status["revision"] == newest
     assert status["label"] == "Draft"
-    gallery = destination / "Results Preview" / f"{project.parent.name}.jpg"
+    gallery = destination / "Results Preview" / project.parents[1].name / "current.jpg"
     receipt = json.loads((project / "preview.json").read_bytes())
     assert receipt["jpeg_sha256"] == sha256(gallery)
 
@@ -182,9 +184,9 @@ def test_native_resume_uses_the_frozen_bundle_and_competing_import_returns_pendi
     resumed = command("--config", config, "import-resume", pending, cwd=tmp_path)
     assert resumed.returncode == 0, resumed.stderr
     project = Path(json.loads(resumed.stdout)["project"])
-    assert [project.parent] == list((dest / "Photos").iterdir())
+    assert [project.parents[1]] == list((dest / "Photos").iterdir())
     assert read_project(project)["latest_result_revision"] == latest
-    assert (project.parent / "original/source.tif").read_bytes() == original
+    assert (project.parents[1] / "original/source.tif").read_bytes() == original
     ordinary = command("--config", config, "import", duplicate, "--subject", "Duplicate")
     assert ordinary.returncode == 0, ordinary.stderr
     assert json.loads(ordinary.stdout)["project"] == str(project)
@@ -207,7 +209,7 @@ def test_resume_after_published_adoption_is_reopened(tmp_path, changed_draft):
     ):
         start_adoption(config, capture, standalone, selected)
     (bundle,) = (dest / "Photos").iterdir()
-    project = bundle / "project"
+    project = bundle / "bases/mask"
     (pending,) = (dest / "Inbox/.imports").glob("*/import.json")
     assert json.loads(pending.read_bytes())["phase"] == "moving"
 
@@ -248,7 +250,7 @@ def test_interrupted_copy_with_changed_project_keeps_its_attempt_and_inbox(tmp_p
     ):
         start_adoption(config, capture, standalone, selected)
     assert capture.read_bytes() == original
-    assert list((dest / "Inbox").glob(".adopt-*/bundle/project/README.md"))
+    assert list((dest / "Inbox").glob(".adopt-*/bundle/bases/mask/README.md"))
     assert not list((dest / "Inbox/.imports").iterdir())
     assert not list((dest / "Photos").iterdir())
     assert start_adoption(config, capture, standalone, selected).is_dir()
@@ -319,15 +321,15 @@ def test_distinct_capture_owns_photo_and_working_source_preserves_development(tm
     completed = command(*arguments, "--working-source", working)
     assert completed.returncode == 0, completed.stderr
     project = Path(json.loads(completed.stdout)["project"])
-    assert project.parent.name.startswith(f"P{camera_hash[:12]}_")
-    assert (project.parent / "original/source.tif").read_bytes() == capture_bytes
+    assert project.parents[1].name.startswith(f"P{camera_hash[:12]}_")
+    assert (project.parents[1] / "original/source.tif").read_bytes() == capture_bytes
     assert (project / "working-source/source.tif").read_bytes() == working_bytes
     record = json.loads((project / "source.json").read_bytes())
     before = json.loads((standalone / "source.json").read_bytes())
-    assert record["schema_version"] == 3
+    assert record["schema_version"] == 4
     assert record["capture_sha256"] == camera_hash
     assert record["source_sha256"] == working_hash
-    assert record["original_path"] == "../original/source.tif"
+    assert record["original_path"] == "../../original/source.tif"
     assert record["working_source_path"] == "working-source/source.tif"
     assert record["metadata"] == before["metadata"]
     assert record["developed_id"] == before["developed_id"]
@@ -399,4 +401,4 @@ def test_adopted_result_gallery_can_retry_from_saved_layers(tmp_path, point):
     current = previews.result_preview_status(project, config)
     assert current["status"] == "current" and current["revision"] == latest
     assert native == (inventory(project / "assets"), inventory(project / "revisions"))
-    assert len(list((destination / "Results Preview").glob("*.jpg"))) == 1
+    assert len(list((destination / "Results Preview").glob("*/current.jpg"))) == 1

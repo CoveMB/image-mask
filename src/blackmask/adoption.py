@@ -10,6 +10,7 @@ from typing import Any, NoReturn
 
 import numpy as np
 
+from . import members
 from .base_mask import BASE_MASK, describe_base_mask, read_base_mask
 from .ingest import decode_source
 from .library import (
@@ -19,6 +20,7 @@ from .library import (
     _existing_owner,
     _file_details,
     _identity,
+    _import_project,
     _import_selection,
     _inspect_directory,
     _original_file,
@@ -195,7 +197,7 @@ def validate_staged_adoption(directory: Path, project: Path, *, published: bool 
     source_record = _read_json(project, "source.json")
     expected_working = (
         {WORKING_SOURCE, source_record["working_source_path"]}
-        if source_record["schema_version"] == 3
+        if "working_source_path" in source_record
         else set()
     )
     if {name for name in entries if name.split("/", 1)[0] == WORKING_SOURCE} != expected_working:
@@ -256,6 +258,12 @@ def _prepare_project(
             capture_sha256=record["source_sha256"],
             working_source_path=working_path.as_posix(),
         )
+    if record.get("schema_version") == 3:
+        managed = members.named_source(
+            managed,
+            {**identity, "capture_sha256": record["source_sha256"]},
+            *members.member_key(record["member"]),
+        )
     _validate_imported_source(managed)
     _exclusive_rename(project / "source.json", project / LEGACY_SOURCE)
     _atomic_json(project / "source.json", managed)
@@ -292,7 +300,9 @@ def _reuse_owner(
             and _file_details(path.parent, path.name)["sha256"] != expected["sha256"]
         ):
             raise ProjectError(f"Selected Inbox input changed: {path}")
-    project = directory / "bundle/project" if owner.name == "import.json" else owner
+    project = (
+        _import_project(directory / "bundle", record) if owner.name == "import.json" else owner
+    )
     current = read_base_mask(project)
     if (
         record["folder_basename"] != folder_name
@@ -334,6 +344,9 @@ def adopt_photo(
     ):
         raise ProjectError("Select a standalone project outside this configured library")
     entries = _tree(standalone)
+    from .collection_context import check_capture_destination
+
+    check_capture_destination(config, capture_sha256)
     if {BASE_MASK, LEGACY_SOURCE, WORKING_SOURCE, "preview.json"} & entries.keys():
         raise ProjectError(
             "Standalone project already has managed metadata; preserve and inspect it"
@@ -372,7 +385,7 @@ def adopt_photo(
 
     with _file_lock(config.destination / ".import.lock", "Library import"):
         ensure_library(config)
-        _check_result_preview_capacity(config, len(os.fsencode(folder_name)))
+        _check_result_preview_capacity(config, len(os.fsencode(folder_name)), named=True)
         owner = _existing_owner(config, capture_sha256)
         if owner is not None:
             return _reuse_owner(owner, directory, selected, folder_name, standalone, entries, base)
@@ -383,8 +396,8 @@ def adopt_photo(
             raise ProjectError("Original and sidecars must be distinct regular files")
         if os.path.lexists(directory):
             raise ProjectError(f"Import reservation collision; preserve {directory}")
-        gallery = config.destination / "Results Preview" / f"{folder_name}.jpg"
-        if os.path.lexists(gallery):
+        gallery = config.destination / "Results Preview" / folder_name
+        if os.path.lexists(gallery) or os.path.lexists(gallery.with_name(folder_name + ".jpg")):
             raise ProjectError(f"Gallery destination already exists; preserve {gallery}")
         needed = sum(info.st_size for info in entries.values() if stat.S_ISREG(info.st_mode))
         check_space(inbox, needed + working_size + 1024**2)
@@ -396,7 +409,8 @@ def adopt_photo(
         with _directory(bundle / "original", create=True):
             pass
         record = {
-            "schema_version": 2,
+            "schema_version": 3,
+            "member": {"kind": "bases", "name": "mask"},
             "kind": "photo-import",
             "photo_id": photo_id,
             "folder_basename": folder_name,
@@ -407,7 +421,7 @@ def adopt_photo(
                 {key: item[key] for key in ("filename", "sha256", "size_bytes")} for item in details
             ],
         }
-        project = bundle / "project"
+        project = _import_project(bundle, record)
         receipt = _prepare_project(
             standalone, project, entries, legacy, record, base, working_source
         )
