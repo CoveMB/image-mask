@@ -5,11 +5,10 @@ Date: 29 November 2026, America/Toronto.
 Scope: [Local Texture and Local Exposure plan](../plans/2026-11-28-local-detail.md)
 and its [design](../specs/2026-11-28-local-detail-design.md).
 
-The plan is not fully complete. Its supported-native engineering gate and
-photographic calibration remain open. A demonstrated Local exposure viewer
-defect was corrected under Task 5. Local texture and Local exposure already
-exist; this work adds no control, setting, adjustment slot, recipe section or
-saved format.
+The supported-native engineering gate, bounded photo trials and editable
+delivery verification are complete. The author still needs to decide which
+photographic results to retain. The historical-view authoring fix below is
+the production change in this branch.
 
 ## Baseline and scope
 
@@ -103,7 +102,7 @@ approved the conditional defect correction for spec compliance and code
 quality, with no actionable findings. These code-level conclusions leave the
 native and photographic acceptance work below open.
 
-## Native input status
+## Native input status at the original checkpoint
 
 One complete authorized standalone flower archive was found. Read-only checks
 with the current checkout accepted its saved project state, selected complete
@@ -117,18 +116,83 @@ lack a complete saved Image Mask project and its revision/effect dependencies.
 They cannot establish the plan's insect baseline. No photograph or private
 evaluation asset is part of this change.
 
-## Remaining acceptance work
+## Native continuation, 30 November 2026
 
-| Plan task | Status and remaining evidence |
-| --- | --- |
-| 1. Establish baseline | Current checkout, workflows, environment failures and read-only flower compatibility recorded. Supported-native gate and complete insect baseline remain required. |
-| 2. Calibrate Local texture | Pending supported macOS runtime and complete flower/insect trials: retained baseline, at most two candidates, identical native crops and intended delivery size, protected stage samples and human disposition. |
-| 3. Calibrate Local exposure | Pending the same native trials: signed-EV area comparisons with Texture retained, saved clipping/eligible counts, pending-area retention, reset and noncompounding checks. |
-| 4. Evidence and recovery | Pending native reopen/OFF comparison and complete native plus framed editable replay on the selected photographs; user photographic judgment remains required. |
-| 5. Close or isolate defect | Historical-view exposure authoring was reproduced and corrected with failing-then-passing regression cases. This conditional correction does not close incomplete photographic calibration. |
+### Supported engineering gate
 
-Resume with the unchanged commands and controls in the approved plan on a
-supported macOS installation, using authorized copies of the complete flower
-and insect bundles. Keep each accepted result and pending drafts. The Linux
-test adapter is not a way to operate on those photographs or satisfy the native
-acceptance gate.
+The worktree started at PR #56's published checkpoint, `e64c52d`. The
+application code and tests ran on ARM64 macOS 27.2.1 with Python 3.12.14.
+All 41 locked package versions matched the installed environment. The six plan
+modules passed **199 tests** and `tests/test_viewer_page.py` passed **203 tests**
+in the same unmodified native run, with zero failures and zero skips
+(140.69 seconds). The native platform and disk-space checks were active.
+
+A separate local run in sandboxed Chrome 158.0.8127.37 drove the shipped viewer
+on the isolated photo copies. The flower's historical-view keyboard check
+rejected a new Protect rectangle and kept the working pending rectangle.
+The native tests retain coverage of both the keyboard Apply and pointer Protect
+regressions.
+
+### Trial baselines and visual findings
+
+The local standalone flower archive opened at `rev-010` with acceptance unset.
+The selected managed butterfly bundle opened at its accepted `rev-010` in a
+separate library with explicit storage configuration. A dragonfly bundle used
+the newer managed source record added on main and was incompatible with this
+PR checkpoint. The butterfly supplied a complete compatible insect baseline.
+The original archive, original captures, managed source bundle and saved flower
+guidance draft were verified unchanged. Both baselines remain recoverable.
+
+Each 3072 × 4080 project received one Texture candidate at 25% strength, 4 px
+detail scale, 0.05% grain guard and 100% highlight protection. A feathered area
+followed the flower's right petal ridge or the butterfly's upper wing markings.
+Hard Protect rectangles held a highlight and a partial-alpha edge in each crop.
+The saved `rev-011` Texture-OFF foreground matched the baseline exactly.
+The Texture change offered little visible benefit in either 828 × 1100 whole
+frame. Native Black, Gray and White crops showed little additional separation
+in the petal ridge or the grainy butterfly scales.
+
+The Exposure candidate lifted the shaded fold or darker wing markings by
++0.1 EV, using feathered Apply and hard Protect. With Texture held active,
+the saved review for `rev-012` reported:
+
+| Trial | Clipped pixels | Eligible pixels | Baseline metric |
+| --- | ---: | ---: | --- |
+| Flower | 56,897 | 283,231 | Unavailable |
+| Butterfly | 54,445 | 380,703 | Unavailable |
+
+The flower's brightened surroundings made the hard edge around a protected
+spot visible. On the butterfly the lift gave little whole-frame benefit and
+brightened the noisy wing detail. The suggested disposition is OFF for both
+controls on both photos. The original OFF results and the ON comparisons are
+available for the author's decision.
+
+### Saved area, comparison and replay
+
+In Chrome, applying Texture left the pending Exposure area intact and visibly
+stale. The viewer blocked stale replacement before submitting it, and explicit
+area reload restored the saved state. Exposure amount-only Apply kept the
+pending area and produced bit-identical selected RGB16 and A16 at `rev-013`.
+Reset produced OFF / 0 EV at `rev-014`, retained the saved area and kept
+Texture active. The copied projects' acceptance pointers stayed unchanged.
+
+Each effect preserved protected RGB16 at its input stage, including a
+nonzero partial-alpha sample inside the feathered support. The complete A16
+plane stayed exact. Texture OFF retained Exposure. Exposure OFF reproduced
+the saved Texture-only foreground by recomputing Texture and the flower's
+later Shadow fade from the unexposed input. Both comparisons kept saved
+settings and revision identity.
+
+Fresh Chrome sessions reopened both `rev-012` comparison candidates and
+returned byte-identical Black crops for both independent OFF views. Each
+candidate has a labelled 3072 × 4080 native editable draft and a
+3264 × 4272 Add margins draft bound to its verified native companion. The
+native operands replayed Exposure once, then Texture once and the flower's
+saved Shadow fade once, and reproduced the selected RGB16 foreground and
+exact A16. Areas, support, hard protection, settings and pre-effect RGB16
+are retained separately. The private trial receipts hold the native crop
+coordinates, revision bindings and matching diagnostic files.
+
+The bounded trials found no further contract failure. PR #56 stays in draft
+for the author's photographic disposition. The author can review the local
+OFF and ON comparisons and identify the result to retain for each photo.
