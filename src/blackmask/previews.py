@@ -1,12 +1,14 @@
 """Rebuildable native-result JPEGs; state.json remains the only pointer authority."""
 
+import hashlib
 import io
 import json
 import os
 import stat
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -28,6 +30,7 @@ from .project import (
     _atomic_json,
     _directory,
     _exclusive_rename,
+    _file_lock,
     _json_bytes,
     _read_json,
     capture_sha256,
@@ -85,7 +88,7 @@ def _identity(project: Path, state: dict[str, Any]) -> dict[str, Any]:
 
     if effects_stale(manifest) or not manifest["final_acceptable"]:
         raise ProjectError("Latest result cannot use a stale or prepared appearance")
-    return {
+    record = {
         "schema_version": 1,
         "kind": "result-preview",
         "photo_id": source["library"]["photo_id"],
@@ -103,14 +106,44 @@ def _identity(project: Path, state: dict[str, Any]) -> dict[str, Any]:
         or cloud_visible(manifest.get("cloud", {}).get("settings"))
         else GALLERY_ENCODING,
     }
+    if source.get("schema_version") == 4:
+        from .presentations import read_member_placement
+
+        placement = read_member_placement(project)
+        if placement is not None:
+            record["placement_sha256"] = digest(_json_bytes(placement.record()))
+            record["encoding"] = (
+                GALLERY_ENCODING
+                if placement.rgb8_encoding == "ordinary"
+                else DITHERED_GALLERY_ENCODING
+            )
+    return record
 
 
 def _validate_record(project: Path, value: Any, identity: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != IDENTITY_FIELDS | LAYOUT_FIELDS:
+    identity_fields = set(identity)
+    if (
+        not isinstance(value, dict)
+        or set(value) - {"placement_sha256"}
+        != (identity_fields - {"placement_sha256"}) | LAYOUT_FIELDS
+    ):
         raise ProjectError("Unrecognized result preview ownership record; preserved")
+    if "placement_sha256" in value and (
+        "member" not in value
+        or not isinstance(value["placement_sha256"], str)
+        or len(value["placement_sha256"]) != 64
+        or any(c not in "0123456789abcdef" for c in value["placement_sha256"])
+    ):
+        raise ProjectError("Invalid result preview placement digest")
     if value["encoding"] not in (GALLERY_ENCODING, DITHERED_GALLERY_ENCODING):
         raise ProjectError("Unrecognized result preview encoding; preserved")
-    for key in IDENTITY_FIELDS - {"revision", "revision_manifest_sha256", "status", "encoding"}:
+    for key in identity_fields - {
+        "revision",
+        "revision_manifest_sha256",
+        "status",
+        "encoding",
+        "placement_sha256",
+    }:
         if value[key] != identity[key] or type(value[key]) is not type(identity[key]):
             raise ProjectError("Foreign result preview identity; preserved")
     if value["status"] not in {"Draft", "Accepted"}:
@@ -140,7 +173,12 @@ def _validate_record(project: Path, value: Any, identity: dict[str, Any]) -> dic
 
 
 def _owned_jpeg(
-    project: Path, parent: Path, name: str, identity: dict[str, Any]
+    project: Path,
+    parent: Path,
+    name: str,
+    identity: dict[str, Any],
+    *,
+    config: StorageConfig | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     data = _read_regular(parent, name, JPEG_LIMIT, jpeg=True)
     try:
@@ -148,7 +186,61 @@ def _owned_jpeg(
             comment = image.info.get("comment", b"")
             if not isinstance(comment, bytes) or len(comment) > 16384:
                 raise ProjectError("Invalid preview ownership comment")
-            record = _validate_record(project, json.loads(comment), identity)
+            record = json.loads(comment)
+            if config is not None and "member" in identity and isinstance(record, dict):
+                member = record.get("member")
+                if "member" not in record and record.get("schema_version") == 1:
+                    # Legacy JPEGs have no member name. The previous registered owner's
+                    # exact receipt and native history must identify one unique keeper.
+                    from .members import member_location, photo_registry
+
+                    photo = validate_library_project(project, config)
+                    assert photo is not None
+                    expected = _json_bytes(dict(record, jpeg_sha256=digest(data)))
+                    keepers = []
+                    for entry in photo_registry(photo)["members"]:
+                        candidate = photo / entry["kind"] / entry["name"]
+                        try:
+                            receipt = _read_regular(candidate, "preview.json", 16384)
+                        except FileNotFoundError:
+                            continue
+                        if receipt == expected and member_location(candidate, config) == (
+                            photo,
+                            entry["kind"],
+                            entry["name"],
+                        ):
+                            keepers.append(candidate)
+                    if len(keepers) != 1:
+                        raise ProjectError(
+                            "Legacy featured JPEG needs one matching registered native receipt"
+                        )
+                    project = keepers[0]
+                    prior = _identity(project, read_project(project, validate_drafts=False))
+                    identity = {k: v for k, v in prior.items() if k in IDENTITY_FIELDS}
+                elif member != identity["member"]:
+                    # A featured-member change may legitimately replace the previous member's
+                    # JPEG. Verify its own registered history before authorizing replacement.
+                    from .members import member_name
+
+                    if (
+                        not isinstance(member, dict)
+                        or set(member) != {"kind", "name"}
+                        or member.get("kind")
+                        not in {
+                            "bases",
+                            "projects",
+                        }
+                    ):
+                        raise ProjectError("Unrecognized featured member in current gallery")
+                    name_value = member_name(member.get("name"))
+                    photo = validate_library_project(project, config)
+                    assert photo is not None
+                    project = photo / member["kind"] / name_value
+                    if validate_library_project(project, config) != photo:
+                        raise ProjectError("Foreign featured gallery member")
+                    other = read_project(project, validate_drafts=False)
+                    identity = dict(_identity(project, other), schema_version=2, member=member)
+            record = _validate_record(project, record, identity)
             if (
                 image.info.get("icc_profile") != srgb_profile()
                 or list(image.size) != record["dimensions_wh"]
@@ -170,6 +262,29 @@ def _base_status(state: dict[str, Any], status: str, **fields: Any) -> dict[str,
     )
 
 
+def _gallery_target(
+    project: Path,
+    bundle: Path,
+    config: StorageConfig,
+) -> tuple[Path, str, dict[str, Any]] | None:
+    from .members import member_location, photo_registry
+
+    location = member_location(project, config)
+    if location is None:
+        _check_result_preview_capacity(config, len(os.fsencode(bundle.name)))
+        return config.destination / "Results Preview", bundle.name + ".jpg", {}
+    _, kind, name = location
+    member = {"kind": kind, "name": name}
+    if photo_registry(bundle)["featured"] != member:
+        return None
+    _check_result_preview_capacity(config, len(os.fsencode(bundle.name)), named=True)
+    return (
+        config.destination / "Results Preview" / bundle.name,
+        "current.jpg",
+        {"member": member, "schema_version": 2},
+    )
+
+
 def result_preview_status(project: Path, config: StorageConfig | None = None) -> dict[str, Any]:
     """Inspect bounded derivative identities without rendering or writing."""
     state = read_project(project, validate_drafts=False)
@@ -179,16 +294,20 @@ def result_preview_status(project: Path, config: StorageConfig | None = None) ->
     try:
         bundle = validate_library_project(project, config)
         assert bundle is not None and config is not None
-        _check_result_preview_capacity(config, len(os.fsencode(bundle.name)))
+        target = _gallery_target(project, bundle, config)
+        if target is None:
+            return _base_status(state, "not_featured")
+        parent, name, ownership = target
         if state["latest_result_revision"] is None:
             return _base_status(state, "no_result")
-        identity = _identity(project, state)
-        data, record = _owned_jpeg(
-            project, config.destination / "Results Preview", bundle.name + ".jpg", identity
-        )
+        native_identity = _identity(project, state)
+        identity = {**native_identity, **ownership}
+        data, record = _owned_jpeg(project, parent, name, identity, config=config)
         receipt = json.loads(_read_regular(project, "preview.json", 16384))
-        if receipt != dict(record, jpeg_sha256=digest(data)) or any(
-            record[k] != v for k, v in identity.items()
+        expected_identity = identity if "member" in record else native_identity
+        if (
+            receipt != dict(record, jpeg_sha256=digest(data))
+            or {k: v for k, v in record.items() if k not in LAYOUT_FIELDS} != expected_identity
         ):
             return _base_status(
                 state,
@@ -224,6 +343,18 @@ def result_preview_status(project: Path, config: StorageConfig | None = None) ->
 
 def _render_latest(project: Path, state: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
     from .export import render_saved_result_with_alpha
+    from .presentations import _render_placed, read_member_placement
+
+    placement = read_member_placement(project)
+    if placement is not None:
+        pixels, backdrop = _render_placed(project, state["latest_result_revision"], placement)
+        # Only zero-versus-positive coverage enters the gallery's backdrop dithering.
+        coverage = (
+            np.ones(pixels.shape[:2], np.uint16)
+            if backdrop is None
+            else np.logical_not(backdrop).astype(np.uint16)
+        )
+        return pixels, coverage
 
     return render_saved_result_with_alpha(
         project, state["latest_result_revision"], state["developed_id"]
@@ -282,7 +413,13 @@ def _encode_preview(
 
 
 def _publish_gallery_bytes(
-    parent: Path, name: str, data: bytes, recheck: Any, *, replace_existing: bool
+    parent: Path,
+    name: str,
+    data: bytes | BinaryIO,
+    recheck: Any,
+    *,
+    replace_existing: bool,
+    expected_sha256: str | None = None,
 ) -> None:
     with _directory(parent, create=True) as directory:
         held = os.fstat(directory)
@@ -292,7 +429,15 @@ def _publish_gallery_bytes(
         )
         with os.fdopen(descriptor, "wb") as stream:
             os.fchmod(stream.fileno(), 0o600)
-            stream.write(data)
+            if isinstance(data, bytes):
+                stream.write(data)
+            else:
+                checksum = hashlib.sha256()
+                while block := data.read(1024**2):
+                    stream.write(block)
+                    checksum.update(block)
+                if checksum.hexdigest() != expected_sha256:
+                    raise ProjectError("Final PNG changed during projection")
             stream.flush()
             os.fsync(stream.fileno())
 
@@ -324,11 +469,29 @@ def _publish_locked(
     bundle = validate_library_project(project, config)
     if bundle is None or state["latest_result_revision"] is None:
         return result_preview_status(project, config)
-    _check_result_preview_capacity(config, len(os.fsencode(bundle.name)))
-    identity = _identity(project, state)
+    lock = (
+        _file_lock(bundle / ".gallery.lock", "Photo gallery")
+        if project != bundle / "project"
+        else nullcontext()
+    )
+    with lock:
+        target = _gallery_target(project, bundle, config)
+        if target is None:
+            return _base_status(state, "not_featured")
+        return _publish_current(project, config, state, target, demote)
+
+
+def _publish_current(
+    project: Path,
+    config: StorageConfig,
+    state: dict[str, Any],
+    target: tuple[Path, str, dict[str, Any]],
+    demote: bool,
+) -> dict[str, Any]:
+    parent, name, ownership = target
+    identity = {**_identity(project, state), **ownership}
     if demote:
         identity["status"] = "Draft"
-    parent, name = config.destination / "Results Preview", bundle.name + ".jpg"
     captured = {
         name: saved_asset(project, name).read_bytes()
         for name in (
@@ -337,8 +500,10 @@ def _publish_locked(
             f"revisions/{state['latest_result_revision']}/manifest.json",
         )
     }
+    if "placement_sha256" in identity:
+        captured["member-placement.json"] = _read_regular(project, "member-placement.json", 16384)
     try:
-        previous, _ = _owned_jpeg(project, parent, name, identity)
+        previous, _ = _owned_jpeg(project, parent, name, identity, config=config)
     except FileNotFoundError:
         previous = None
     pixels, alpha = _render_latest(project, state)
@@ -354,7 +519,7 @@ def _publish_locked(
         read_project(project)
         validate_library_project(project, config)
         try:
-            current, _ = _owned_jpeg(project, parent, name, identity)
+            current, _ = _owned_jpeg(project, parent, name, identity, config=config)
         except FileNotFoundError:
             current = None
         if current != previous:
@@ -369,7 +534,13 @@ def _publish_locked(
         value = json.loads(old)
         if not isinstance(value, dict) or "jpeg_sha256" not in value:
             raise ProjectError("Unrecognized preview receipt; preserved")
-        _validate_record(project, {k: v for k, v in value.items() if k != "jpeg_sha256"}, identity)
+        prior_identity = identity
+        if ownership and value.get("schema_version") == 1 and "member" not in value:
+            # A migrated legacy member retains its original receipt.
+            prior_identity = _identity(project, state)
+        _validate_record(
+            project, {k: v for k, v in value.items() if k != "jpeg_sha256"}, prior_identity
+        )
     except FileNotFoundError:
         old = None
 
@@ -398,7 +569,7 @@ def _publish_locked(
 def _refresh_result_preview_locked(project: Path, config: StorageConfig) -> dict[str, Any]:
     current = result_preview_status(project, config)
     if (
-        current["status"] in {"current", "no_result", "not_applicable"}
+        current["status"] in {"current", "no_result", "not_applicable", "not_featured"}
         or current.get("reason") == "name_too_long"
     ):
         return current

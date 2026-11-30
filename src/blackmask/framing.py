@@ -5,6 +5,10 @@ import math
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .library import StorageConfig
 
 import numpy as np
 
@@ -488,6 +492,7 @@ def save_framing_preset(
     *,
     expected_digest: str | None,
     expected_developed_id: str,
+    storage_config: "StorageConfig | None" = None,
 ) -> dict[str, object]:
     """Source-bound raw-byte CAS using the shared project writer and publication helpers."""
     if expected_digest is not None and (
@@ -495,7 +500,10 @@ def save_framing_preset(
         or re.fullmatch("[a-f0-9]{64}", expected_digest) is None
     ):
         raise ProjectError("Expected framing digest must be SHA-256 or null for an absent preset")
+    from .collection_context import validate_edit_target
+
     project = _root(project)
+    validate_edit_target(project, storage_config)
     with project_lock(project):
         source_bytes = saved_asset(project, "source.json").read_bytes()
         state = read_project(project, validate_drafts=False)

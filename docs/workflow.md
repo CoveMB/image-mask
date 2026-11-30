@@ -1,10 +1,12 @@
 # Offline manual review
 
 For managed original ownership, first follow the [configured library and safe
-import](library.md) instructions, then open the returned `project/` path with the
-same explicit `--config FILE`. This selects shared existing model locations and
-leaves the manual masking controls below unchanged. Standalone projects use the
-commands below without library configuration.
+import](library.md) instructions, then open the returned base or project path.
+The bound checkout selects its Library automatically. In an installation use the
+same explicit `--config FILE`. In the window, **Library bases and projects** lets
+you select an existing member, create an independent project from a base, and
+save a centered mask for reuse. Keep the selected member open throughout an edit.
+Use `--experiment` before the command for intentional standalone collection work.
 
 For collection photos, follow the [managed mask workflow](library.md#delivering-a-managed-mask)
 to save the chosen base and show the original and masked result together.
@@ -21,9 +23,9 @@ shown below; shell activation is unnecessary. Use your own paths and select guid
 from the actual source.
 
 ```sh
-.venv/bin/blackmask open /path/to/source.tif --project /path/to/new-project --sam-cache /path/to/sam-cache --model-cache /path/to/vitmatte-cache
-# Later: reopen saved assets, without needing the original capture path.
-.venv/bin/blackmask open --project /path/to/new-project --sam-cache /path/to/sam-cache --model-cache /path/to/vitmatte-cache
+.venv/bin/blackmask import /path/to/photo-library/Inbox/source.tif --subject "Yellow flower"
+# Reopen the member path returned by the import.
+.venv/bin/blackmask open --project "/path/to/photo-library/Photos/FROZEN_FOLDER/projects/original_edits"
 ```
 
 The command opens the packaged page and keeps one local server running until

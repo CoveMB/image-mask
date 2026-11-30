@@ -372,7 +372,7 @@ def test_comparison_success_removes_only_current_intermediates(tmp_path, managed
         _, config, project = managed(tmp_path)
         generate(project, config)
         photo_id = json.loads((project / "source.json").read_bytes())["library"]["photo_id"]
-        root = config.destination / "Comparisons" / photo_id
+        root = config.destination / "Comparisons" / photo_id / "projects" / project.name
     else:
         _, project, prepared_result = prepared(tmp_path)
         approve(project, prepared_result)
@@ -1218,21 +1218,24 @@ def test_managed_comparison_preserves_gallery_latest_acceptance_and_originals(tm
         for name in ("assets", "revisions", "exports")
         if (project / name).exists()
     }
-    original = inventory(project.parent / "original")
+    original = inventory(project.parent.parent / "original")
     gallery = jpeg(config, project).read_bytes()
     preview = (project / "preview.json").read_bytes()
     result = review_project(project, comparison=True, storage_config=config)
     path = Path(result["comparison_manifest_file"])
     photo_id = json.loads((project / "source.json").read_bytes())["library"]["photo_id"]
-    assert path.parent.parent == config.destination / "Comparisons" / photo_id
+    assert (
+        path.parent.parent
+        == config.destination / "Comparisons" / photo_id / "projects" / project.name
+    )
     record = json.loads(path.read_bytes())
     assert record["request"]["library"] == {
         "photo_id": photo_id,
-        "folder_basename": project.parent.name,
+        "folder_basename": project.parent.parent.name,
     }
     assert record["request"]["appearance_stale_by_revision"] == {state["working_revision"]: False}
     assert read_project(project) == state
-    assert inventory(project.parent / "original") == original
+    assert inventory(project.parent.parent / "original") == original
     assert all(inventory(project / name) == value for name, value in protected.items())
     assert jpeg(config, project).read_bytes() == gallery
     assert (project / "preview.json").read_bytes() == preview

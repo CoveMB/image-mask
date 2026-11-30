@@ -73,6 +73,7 @@ from .tone_curve import TONE_CURVE_PREFIX, TONE_CURVE_RASTERS
 
 if TYPE_CHECKING:
     from .framing import Margins
+    from .library import StorageConfig
     from .series_framing import SeriesSamplingPlan
 
 
@@ -1147,13 +1148,15 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
             "B0 or B1. Black and transparent views omit the pattern. Native editable delivery "
             "retains background_pattern_weight16.png and background_pattern_settings.json.\n"
         )
-        if mode == "match-series":
+        if mode in {"match-series", "saved-placement"}:
             text += (
                 "Sample the saved shape settings at native=(output+0.5-translation)/scale-0.5, "
                 "including outside the transformed source frame. Layout records the transform.\n"
             )
     if mode == "add-margins":
         text += "The native image is copied without resampling; margins extend saved backdrop edge pixels. Optional straight RGBA has zero RGBA margins.\n"
+    elif mode == "saved-placement":
+        text += "The saved placement uses the original pixel scale and integer translation. Native controls and coordinates remain in the editable member.\n"
     elif mode == "match-series":
         if "background_light" in record:
             series_target = "targets B1 for Result" if lit_fade_target else "still targets B0"
@@ -1161,7 +1164,11 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
         else:
             text += "This is a resized presentation using existing photographed detail. The saved backdrop recipe is regenerated at final output dimensions. Enlargement adds no captured detail; reduction can hide fine features.\n"
     if mode != "native":
-        text += "No composition acceptance is recorded.\n"
+        text += (
+            "Composition acceptance is recorded.\n"
+            if record.get("presentation_accepted")
+            else "No composition acceptance is recorded.\n"
+        )
         companion = record.get("editable_companion_request")
         if companion is not None:
             text += f"Keep this presentation and native editable folder {companion['directory_name']} together for portable editing. The manifest freezes presentation settings and exact companion hashes.\n"
@@ -1253,7 +1260,7 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
             text += "Use the three saved cloud scalar16 PNGs and cloud_settings.json. The recorded coverage and clearance geometry is in cloud_area.json. The separately bound cloud_hard_protection.png is the categorical native lock bitmap.\n"
         elif mode == "add-margins":
             text += "Copy the native Result exactly. Apply Cloud once on the extended pre-Cloud backdrop, using analytic exterior density and light and edge-clamped authored coverage and clearance.\n"
-        elif mode == "match-series":
+        elif mode in {"match-series", "saved-placement"}:
             text += "Use saved Cloud samples in bounds and analytic exterior fields with edge-clamped coverage and clearance. The positive box filter averages opacity and opacity-weighted linear light and enforces exact full-clear bypass on the combined optical and subject support.\n"
     if "mist" in record:
         text += "Mist applies once to Result after foreground and backdrop composition. Black and transparent views bypass Mist.\n"
@@ -1270,7 +1277,7 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
             )
         elif mode == "add-margins":
             text += "Copy the native Result exactly. Sample the versioned Mist field on margin pixels at translated native sample centres over the extended backdrop, with clearance clamped to the native boundary.\n"
-        elif mode == "match-series":
+        elif mode in {"match-series", "saved-placement"}:
             text += "Use the frozen series layout and companion Mist maps and settings. Project native clearance through the saved sampling geometry, including fully clear samples within the Lanczos support. Sample and taper the versioned Mist field at output pixel centres.\n"
     if "stars" in record:
         text += _STARS_NOTES
@@ -1775,7 +1782,17 @@ def export_project(
     expected_developed_id: str | None = None,
     expected_revision_manifest_sha256: str | None = None,
     variants: tuple[str, ...] = (),
+    storage_config: StorageConfig | None = None,
+    presentation_name: str | None = None,
+    accept_presentation: bool = False,
 ) -> dict[str, Any]:
+    from .library import validate_library_project
+    from .members import member_location, member_name
+
+    if type(accept_presentation) is not bool or (accept_presentation and draft):
+        raise ValueError("Presentation acceptance requires a final export")
+    if presentation_name is not None:
+        presentation_name = member_name(presentation_name)
     if type(draft) is not bool or type(framed_transparent) is not bool:
         raise ValueError("Export draft and transparent flags must be booleans")
     if (
@@ -1803,8 +1820,14 @@ def export_project(
     selected = set(variants) | ({"transparent"} if framed_transparent else set())
     normalized = tuple(name for name in ("black", "transparent", "editable") if name in selected)
     project = _root(project)
+    bundle = validate_library_project(project, storage_config)
+    location = member_location(project, storage_config) if bundle is not None else None
+    if (accept_presentation or presentation_name is not None) and (
+        location is None or location[1] != "projects"
+    ):
+        raise ProjectError("Named or accepted presentations require a registered project member")
     with project_lock(project):
-        return _export_delivery(
+        result = _export_delivery(
             project,
             revision,
             draft,
@@ -1813,7 +1836,22 @@ def export_project(
             normalized,
             expected_developed_id,
             expected_revision_manifest_sha256,
+            presentation_name,
+            accept_presentation,
         )
+        if (
+            location is not None
+            and location[1] == "projects"
+            and not draft
+            and (result["mode"] == "native" or accept_presentation)
+        ):
+            from .presentations import register_delivery_preview
+
+            assert storage_config is not None
+            result["final_preview"] = register_delivery_preview(
+                project, storage_config, Path(result["directory"]), presentation_name
+            )
+        return result
 
 
 def _delivery_version(manifest: dict[str, Any]) -> str:
@@ -1849,6 +1887,8 @@ def _delivery_request_record(
     companion_request: dict[str, Any] | None = None,
     untextured_digest: str | None = None,
     pre_relief_digest: str | None = None,
+    presentation_name: str | None = None,
+    accept_presentation: bool = False,
 ) -> dict[str, Any]:
     """Build lookup identity entirely from validated request facts, never delivery bytes."""
     from .framing import framed_geometry
@@ -1861,7 +1901,9 @@ def _delivery_request_record(
     mode = "native"
     settings = {} if settings is None else settings
     if sampling is not None:
-        mode = "match-series"
+        mode = (
+            "saved-placement" if sampling.layout.fit_reason == "saved-placement" else "match-series"
+        )
         width, height = sampling.layout.output_dimensions_wh
     elif margins_settings is not None:
         mode = "add-margins"
@@ -1873,6 +1915,7 @@ def _delivery_request_record(
             "native": "native-result",
             "add-margins": "framed-presentation",
             "match-series": "series-framed-presentation",
+            "saved-placement": "placed-result",
         }[mode],
         "mode": mode,
         "export_version": EXPORT_VERSION,
@@ -2119,12 +2162,23 @@ def _delivery_request_record(
                 " Freeze spatial q from selected pre-relief F, then substitute Stars-relieved "
                 "subject RGB for F in composition. Apply base/near/far Stars after Cloud and Mist."
             )
-    if (
+    if mode == "saved-placement":
+        record["label"] = "Draft placed Result" if draft else "Placed Result of accepted revision"
+        record["algorithm"] = "source-aligned-series-v1"
+    dither = (
         uses_backdrop_dither(manifest.get("background", {}).get("settings"))
         or pattern_visible(manifest.get("background_pattern", {}).get("settings"))
         or cloud_visible(cloud["settings"] if cloud is not None else None)
-    ):
+    )
+    if mode == "saved-placement":
+        dither = settings["rgb8_encoding"] == "backdrop-coordinate-dither-v1"
+    if dither:
         record["encoding"]["png"] += BACKDROP_DITHER_PNG_SUFFIX
+    if presentation_name is not None:
+        record["presentation_name"] = presentation_name
+    if accept_presentation:
+        record["presentation_accepted"] = True
+        record["label"] = "Human-accepted revision and presentation"
     record["identity_sha256"] = digest(_json_bytes(record))
     return record
 
@@ -2172,6 +2226,8 @@ def _delivery_requests(
     settings: dict[str, Any],
     pre_relief: str | None,
     untextured_digest: str | None,
+    presentation_name: str | None = None,
+    accept_presentation: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     native = None
     companion = None
@@ -2205,6 +2261,8 @@ def _delivery_requests(
         margins_settings=margins,
         settings=settings,
         companion_request=companion,
+        presentation_name=presentation_name,
+        accept_presentation=accept_presentation,
         untextured_digest=untextured_digest,
         pre_relief_digest=pre_relief,
     )
@@ -2213,9 +2271,12 @@ def _delivery_requests(
 
 def _delivery_destination(project: Path, record: dict[str, Any]) -> Path:
     label = record["revision"] + ("-DRAFT" if record["draft"] else "")
-    suffix = {"native": "native", "add-margins": "framed", "match-series": "series-framed"}[
-        record["mode"]
-    ]
+    suffix = {
+        "native": "native",
+        "add-margins": "framed",
+        "match-series": "series-framed",
+        "saved-placement": "placed",
+    }[record["mode"]]
     return saved_asset(project, f"exports/{label}-{suffix}-{record['identity_sha256']}")
 
 
@@ -2260,6 +2321,8 @@ def _export_delivery(
     variants: tuple[str, ...],
     expected_developed_id: str | None,
     expected_revision_manifest_sha256: str | None,
+    presentation_name: str | None = None,
+    accept_presentation: bool = False,
 ) -> dict[str, Any]:
     from .effects import selected_foreground, stale_effect_names
     from .framing import framed_geometry, validate_margins
@@ -2322,6 +2385,18 @@ def _export_delivery(
         width, height, rectangle = framed_geometry(size, margins_settings)
         settings = margins_settings.to_dict()
         mode = "add-margins"
+    elif source.get("schema_version") == 4:
+        from .presentations import read_member_placement
+        from .series_framing import series_sampling_plan
+
+        placement = read_member_placement(project)
+        if placement is not None:
+            captured["member-placement.json"] = saved_asset(
+                project, "member-placement.json"
+            ).read_bytes()
+            sampling = series_sampling_plan(placement.layout(alpha))
+            width, height = placement.output_dimensions_wh
+            settings, mode = placement.record(), "saved-placement"
     recipe = saved_asset(project, f"revisions/{revision}/recipe.toml").read_bytes()
     foreground, untextured_digest = _delivery_selection(project, manifest, base, alpha, variants)
     if foreground is not None:
@@ -2343,6 +2418,8 @@ def _export_delivery(
         settings=settings,
         pre_relief=_pixel_digest(foreground) if foreground is not None else None,
         untextured_digest=untextured_digest,
+        presentation_name=presentation_name,
+        accept_presentation=accept_presentation,
     )
     native_directory = (
         _delivery_destination(project, native_record) if native_record is not None else None
@@ -2633,6 +2710,11 @@ def validate_permanent_delivery(
     claimed: dict[str, Any],
 ) -> None:
     """Check permanent delivery dependencies under the cache inspection/writer policy."""
+    if claimed.get("kind") == "frozen-placed-presentation":
+        from .presentations import validate_frozen_delivery
+
+        validate_frozen_delivery(project, directory, claimed)
+        return
     version = _delivery_version(manifest)
     if (
         claimed.get("export_version") != version
@@ -2678,7 +2760,7 @@ def validate_permanent_delivery(
         project,
         manifest,
         tuple(variants),
-        series=claimed["mode"] == "match-series",
+        series=claimed["mode"] in {"match-series", "saved-placement"},
     )
     sampling = None
     margins = None
@@ -2688,6 +2770,18 @@ def validate_permanent_delivery(
         series = validate_series_settings(claimed["settings"])
         sampling = series_sampling_plan(compute_series_layout(alpha, series))
         settings = series.to_dict()
+    elif claimed["mode"] == "saved-placement":
+        from .presentations import Placement
+
+        assert alpha is not None
+        placed = claimed["settings"]
+        placement = Placement(
+            tuple(placed["output_dimensions_wh"]),
+            tuple(placed["translation_xy"]),
+            placed["rgb8_encoding"],
+        )
+        settings = placement.record()
+        sampling = series_sampling_plan(placement.layout(alpha))
     elif claimed["mode"] == "add-margins":
         margins = validate_margins(claimed["margins"], size)
     elif claimed["mode"] != "native":
@@ -2696,6 +2790,42 @@ def validate_permanent_delivery(
         name: saved_asset(project, name).read_bytes()
         for name in ("source.json", f"revisions/{revision}/manifest.json")
     }
+    current_source = json.loads(captured["source.json"])
+    bound_source_hash = claimed["source_record_sha256"]
+    if (
+        current_source.get("schema_version") == 4
+        and digest(captured["source.json"]) != bound_source_hash
+    ):
+        from .adoption import LEGACY_SOURCE
+        from .previews import _read_regular
+
+        if (
+            not isinstance(bound_source_hash, str)
+            or len(bound_source_hash) != 64
+            or any(c not in "0123456789abcdef" for c in bound_source_hash)
+        ):
+            raise ProjectError("Invalid historical export source identity")
+        # Relocating a member can change its original locator. Replay the previously
+        # exported request only against the retained, digest-bound source record.
+        for parent, name in (
+            (project / "provenance/source-records", bound_source_hash + ".json"),
+            (project, LEGACY_SOURCE),
+        ):
+            try:
+                historical = _read_regular(parent, name, 16 * 1024**2)
+            except FileNotFoundError:
+                continue
+            if digest(historical) == bound_source_hash:
+                prior = json.loads(historical)
+                if any(
+                    prior.get(k) != current_source.get(k)
+                    for k in ("source_sha256", "developed_id", "developed_file_sha256")
+                ):
+                    raise ProjectError(
+                        "Historical export source differs from current working capture or development"
+                    )
+                captured["source.json"] = historical
+                break
     recipe = saved_asset(project, f"revisions/{revision}/recipe.toml").read_bytes()
     del alpha
     expected, native = _delivery_requests(
@@ -2713,6 +2843,8 @@ def validate_permanent_delivery(
         settings=settings,
         pre_relief=pre_relief,
         untextured_digest=untextured,
+        presentation_name=claimed.get("presentation_name"),
+        accept_presentation=claimed.get("presentation_accepted", False),
     )
     if directory != _delivery_destination(project, expected):
         raise ProjectError("Permanent delivery destination differs from the validated request")

@@ -78,10 +78,13 @@ A publication collision means another tool/editor created a project asset while 
   viewer's Repair latest Result preview button. Repair uses saved layers without models or
   the original. Unknown files and failed temporaries remain preserved. Native work
   and actual acceptance survive a later JPEG failure.
-- **Gallery name too long:** existing names/pending imports remain frozen and usable.
-  Status reports required/available bytes; exact-name JPEG publication and acceptance
-  changes are blocked. No rename/alias/migration command exists. See the
-  [gallery contract](file-contract.md#current-result-gallery).
+- **A legacy gallery name is too long.** Status reports how many bytes the filename
+  requires and how many the filesystem allows. Preserve the frozen name and existing
+  result. Named photos use a per-photo `current.jpg`. A reviewed copy can be tested
+  in a separate Library using the [migration workflow](library.md#rehearsing-a-collection-migration).
+- **A named final is missing from Results Preview.** Open its project and use
+  `preview finals-repair PROJECT` to republish its registered PNG from the
+  verified delivery. The photo's featured JPEG has its own repair command.
 - **Gallery acceptance warning:** conservative Draft can remain after uncertain state
   sync or failed promotion. Inspect actual pointers and repair explicitly; a receipt
   or filename never grants photographic acceptance.

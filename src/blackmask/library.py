@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from . import members
 from .project import (
     ImportedPhotoIdentity,
     ProjectError,
@@ -42,6 +43,7 @@ class StorageConfig:
     destination: Path
     sam_cache: Path | None = None
     vitmatte_cache: Path | None = None
+    experiment: bool = False
 
 
 class ResultPreviewNameTooLong(ProjectError):
@@ -66,8 +68,10 @@ def _component_limit(path: Path) -> int:
         return _component_limit(path.parent)
 
 
-def _check_result_preview_capacity(config: StorageConfig, folder_name_bytes: int) -> None:
-    required = folder_name_bytes + len(os.fsencode(".jpg"))
+def _check_result_preview_capacity(
+    config: StorageConfig, folder_name_bytes: int, *, named: bool = False
+) -> None:
+    required = folder_name_bytes if named else folder_name_bytes + len(os.fsencode(".jpg"))
     limit = _component_limit(config.destination / "Results Preview")
     if limit <= 0:
         raise ProjectError("Result preview filesystem component limit is unavailable")
@@ -80,7 +84,32 @@ def validate_library_project(project: Path, config: StorageConfig | None) -> Pat
     project = _root(project)
     source = _read_json(project, "source.json")
     _validate_imported_source(source)
+    if config is not None and "library" in source and source.get("schema_version") != 4:
+        from .collection_context import check_capture_destination
+
+        check_capture_destination(config, capture_sha256(source))
+    if source.get("schema_version") == 4:
+        if config is not None:
+            _validate_config_paths(config)
+        location = members.member_location(project, config)
+        assert location is not None
+        return location[0]
     if "library" not in source:
+        if config is not None and project.is_relative_to(config.destination):
+            raise ProjectError("Missing Library ownership at a configured collection path")
+        if (
+            project.parent.parent / members.REGISTRY
+        ).is_file() and project.parent.name in members.KINDS:
+            raise ProjectError("Missing named source at a registered photo location")
+        from .collection_context import check_standalone
+
+        check_standalone(
+            project, capture_sha256(source), experiment=bool(config and config.experiment)
+        )
+        if config is not None and not config.experiment:
+            raise ProjectError(
+                "Unregistered standalone in a configured collection session. Use a named member or --experiment"
+            )
         return None
     if config is None:
         raise ProjectError("Imported project writes require matching explicit --config FILE")
@@ -88,6 +117,8 @@ def validate_library_project(project: Path, config: StorageConfig | None) -> Pat
     bundle = config.destination / "Photos" / source["library"]["folder_basename"]
     if project != bundle / "project":
         raise ProjectError("Project does not match the configured library and frozen photo name")
+    if os.path.lexists(bundle / members.REGISTRY):
+        raise ProjectError("Photo migrated to named members; open its registered primary member")
     _inspect_directory(bundle, missing=False)
     return bundle
 
@@ -189,8 +220,11 @@ def _read_import(directory: Path) -> dict[str, Any]:
     try:
         _inspect_directory(directory, missing=False)
         record = _read_json(directory, "import.json")
+        named = record.get("schema_version") == 3
+        if named:
+            members.member_key(record.get("member"))
         if (
-            set(record)
+            (set(record) - ({"member"} if named else set()))
             != {
                 "schema_version",
                 "kind",
@@ -202,7 +236,7 @@ def _read_import(directory: Path) -> dict[str, Any]:
                 "files",
             }
             or type(record["schema_version"]) is not int
-            or record["schema_version"] != 2
+            or record["schema_version"] not in (2, 3)
             or record["kind"] != "photo-import"
             or not isinstance(record["source_sha256"], str)
             or re.fullmatch("[0-9a-f]{64}", record["source_sha256"]) is None
@@ -241,7 +275,7 @@ def _read_import(directory: Path) -> dict[str, Any]:
         for path in (
             directory / "bundle",
             directory / "bundle/original",
-            directory / "bundle/project",
+            _import_project(directory / "bundle", record),
         ):
             if os.path.lexists(path):
                 _inspect_directory(path, missing=False)
@@ -263,6 +297,25 @@ def _identity(record: dict[str, Any]) -> ImportedPhotoIdentity:
     }
 
 
+def _import_project(bundle: Path, record: dict[str, Any]) -> Path:
+    if record.get("schema_version") == 3:
+        kind, name = members.member_key(record["member"])
+        return bundle / kind / name
+    return bundle / "project"
+
+
+def _record_registry(bundle: Path, project: Path, record: dict[str, Any]) -> None:
+    if record.get("schema_version") != 3:
+        return
+    source = _read_json(project, "source.json")
+    expected = members.initial_registry(source, members.member_entry(project, source))
+    if os.path.lexists(bundle / members.REGISTRY):
+        if _read_json(bundle, members.REGISTRY) != expected:
+            raise ProjectError("Staged photo registry differs from its reserved import")
+    else:
+        _atomic_json(bundle / members.REGISTRY, expected, replace_existing=False)
+
+
 def _check_source_ownership(source: dict[str, Any], record: dict[str, Any]) -> None:
     expected = _identity(record)
     if (
@@ -271,6 +324,7 @@ def _check_source_ownership(source: dict[str, Any], record: dict[str, Any]) -> N
         or source.get("library")
         != {key: expected[key] for key in ("photo_id", "folder_basename", "sidecars")}
         or source["metadata"].get("development_options") != record["development"]
+        or (record["schema_version"] == 3 and source.get("member") != record["member"])
     ):
         raise ProjectError("Import project and recovery ownership disagree")
 
@@ -282,7 +336,11 @@ def _validate_prepared_project(project: Path, record: dict[str, Any]) -> None:
 
 def _validate_bundle(bundle: Path, record: dict[str, Any]) -> Path:
     _inspect_directory(bundle, missing=False)
-    project = bundle / "project"
+    project = (
+        _import_project(bundle, record)
+        if bundle.name == "bundle"
+        else members.primary_member(bundle)
+    )
     _validate_prepared_project(project, record)
     for item in record["files"]:
         if not _matches(_file_details(bundle / "original", item["filename"]), item):
@@ -305,7 +363,10 @@ def _existing_owner(config: StorageConfig, source_hash: str) -> Path | None:
         if bundle.name == ".DS_Store" and stat.S_ISREG(bundle.lstat().st_mode):
             continue
         _inspect_directory(bundle, missing=False)
-        source = _read_json(bundle / "project", "source.json")
+        primary = members.primary_member(bundle)
+        source = _read_json(primary, "source.json")
+        if source.get("schema_version") == 4:
+            members.member_location(primary, config)
         _validate_imported_source(source)
         identity = source.get("library")
         if not isinstance(identity, dict) or identity["folder_basename"] != bundle.name:
@@ -327,20 +388,23 @@ def _existing_owner(config: StorageConfig, source_hash: str) -> Path | None:
         if record["phase"] == "published" and key not in published:
             raise ProjectError(f"Published import owner is missing: {directory}")
         if key in published:
-            _check_source_ownership(_read_json(published[key] / "project", "source.json"), record)
+            _check_source_ownership(
+                _read_json(members.primary_member(published[key]), "source.json"), record
+            )
         _check_import_locations(config, directory, record)
         if key == source_hash:
             pending = directory / "import.json"
     if source_hash in published:
         bundle = published[source_hash]
-        source = _read_json(bundle / "project", "source.json")
-        read_project(bundle / "project")
+        primary = members.primary_member(bundle)
+        source = _read_json(primary, "source.json")
+        read_project(primary)
         if _file_details(bundle / "original", source["original_filename"])["sha256"] != source_hash:
             raise ProjectError(f"Published original hash mismatch: {bundle}")
         for item in source["library"]["sidecars"]:
             if _file_details(bundle / "original", item["filename"])["sha256"] != item["sha256"]:
                 raise ProjectError(f"Published sidecar hash mismatch: {bundle}")
-        return bundle / "project"
+        return primary
     return pending
 
 
@@ -376,7 +440,7 @@ def _import_selection(
     proposed_bytes = 13 + len(os.fsencode(name_suffix))
     if proposed_bytes > _component_limit(config.destination / "Photos"):
         raise ProjectError("Photo folder name exceeds the Photos filesystem component limit")
-    _check_result_preview_capacity(config, proposed_bytes)
+    _check_result_preview_capacity(config, proposed_bytes, named=True)
     return selected, name_suffix
 
 
@@ -388,8 +452,10 @@ def import_photo(
     capture_date: str | None = None,
     development: dict[str, Any],
     sidecars: tuple[Path, ...] = (),
+    project_name: str = "original_edits",
 ) -> Path:
     """Move declared Inbox originals once, or return their exact existing owner/recovery."""
+    members.member_name(project_name)
     _development_settings(development)
     selected, name_suffix = _import_selection(config, source, subject, capture_date, sidecars)
     source = selected[0]
@@ -398,11 +464,14 @@ def import_photo(
     for path in selected:
         with _original_file(inbox, path.name):
             pass
+    from .collection_context import check_capture_destination
+
+    check_capture_destination(config, _file_details(inbox, source.name)["sha256"])
     check_space(config.destination, source.stat().st_size * 3 + 1024**2)
     # Hashing/decoding/ownership decisions are serialized, including retries after process death.
     with _file_lock(config.destination / ".import.lock", "Library import"):
         ensure_library(config)
-        _check_result_preview_capacity(config, 13 + len(os.fsencode(name_suffix)))
+        _check_result_preview_capacity(config, 13 + len(os.fsencode(name_suffix)), named=True)
         details = [_file_details(inbox, path.name) for path in selected]
         if len({(item["device"], item["inode"]) for item in details}) != len(details):
             raise ProjectError("Original and sidecars must be distinct regular files")
@@ -419,7 +488,8 @@ def import_photo(
         with _directory(directory, create=True):
             pass
         record = {
-            "schema_version": 2,
+            "schema_version": 3,
+            "member": {"kind": "projects", "name": project_name},
             "kind": "photo-import",
             "photo_id": photo_id,
             "folder_basename": basename,
@@ -447,6 +517,9 @@ def resume_import(config: StorageConfig, pending: Path) -> Path:
     _inspect_directory(config.destination / "Inbox/.imports", missing=False)
     with _file_lock(config.destination / ".import.lock", "Library import"):
         record = _read_import(pending.parent)
+        from .collection_context import check_capture_destination
+
+        check_capture_destination(config, record["source_sha256"])
         _existing_owner(config, record["source_sha256"])
         return _resume_locked(config, pending.parent)
 
@@ -464,16 +537,19 @@ def _resume_locked(config: StorageConfig, directory: Path) -> Path:
             validate_staged_adoption(directory, project, published=True)
         _sync_directory(final.parent)
         _sync_directory(directory)
-        record["phase"] = "published"
-        _atomic_json(directory / "import.json", record)
-        return project
+        if record["phase"] != "published":
+            record["phase"] = "published"
+            _atomic_json(directory / "import.json", record)
+        return _finish_imported_base(project, record)
     if record["phase"] == "moving":
-        for path in (bundle, bundle / "original", bundle / "project"):
+        for path in (bundle, bundle / "original", _import_project(bundle, record)):
             _inspect_directory(path, missing=False)
     for path in (bundle, bundle / "original"):
         with _directory(path, create=True):
             pass
-    project = bundle / "project"
+    project = _import_project(bundle, record)
+    with _directory(project.parent, create=True):
+        pass
     if not os.path.lexists(project):
         if record["phase"] != "preparing":
             raise ProjectError(f"Prepared project is missing; preserve {directory}")
@@ -487,11 +563,20 @@ def _resume_locked(config: StorageConfig, directory: Path) -> Path:
             record["development"],
             imported_photo=_identity(record),
         )
+        if record["schema_version"] == 3:
+            source = _read_json(attempt, "source.json")
+            source = members.named_source(
+                source,
+                {**_identity(record), "capture_sha256": record["source_sha256"]},
+                *members.member_key(record["member"]),
+            )
+            _atomic_json(attempt / "source.json", source)
         read_project(attempt)
         _exclusive_rename(attempt, project)
         _sync_directory(bundle)
         _sync_directory(directory)
     _validate_prepared_project(project, record)
+    _record_registry(bundle, project, record)
     validate_staged_adoption(directory, project)
     with _directory(inbox) as inbox_descriptor, _directory(bundle / "original") as originals:
         devices = {
@@ -562,4 +647,14 @@ def _resume_locked(config: StorageConfig, directory: Path) -> Path:
         os.fsync(photos)
     record["phase"] = "published"
     _atomic_json(directory / "import.json", record)
-    return final / "project"
+    return _finish_imported_base(_import_project(final, record), record)
+
+
+def _finish_imported_base(project: Path, record: dict[str, Any]) -> Path:
+    if record.get("member", {}).get("kind") == "bases":
+        from .base_mask import ensure_base_previews, read_base_mask
+        from .project import project_lock
+
+        with project_lock(project):
+            ensure_base_previews(project, read_base_mask(project))
+    return project

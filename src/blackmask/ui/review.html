@@ -190,6 +190,19 @@
       Opening current project…
     </div>
     <div id="message" role="alert"></div>
+    <details id="libraryMembers" hidden>
+      <summary id="libraryMemberTitle">Library bases and projects</summary>
+      <label>Open member <select id="libraryChoices"></select></label>
+      <button id="libraryOpen">Open selected member</button>
+      <button id="libraryFeature">Use current member for the photo gallery</button>
+      <label>New member name <input id="libraryName" type="text"></label>
+      <label><input id="libraryCenter" type="checkbox"> Center the selected mask at native scale</label>
+      <button id="libraryBase">Save selected revision as a named base</button>
+      <label><input id="libraryUseRevision" type="checkbox"> Start project from the viewed revision</label>
+      <button id="libraryBranch">Start a named project</button>
+      <button id="libraryPlaced" hidden>Preview saved placement</button>
+      <img id="libraryPlacedImage" hidden style="max-width:100%;max-height:55vh" alt="Result with the member’s saved placement">
+    </details>
   </header>
   <main>
     <section class="view" aria-label="Native image review">
@@ -949,6 +962,11 @@
           <p><a id="comparisonOpen" hidden target="_blank" rel="noopener">Open saved comparison sheet</a> <a id="comparisonManifest" hidden download="comparison-manifest.json">Download exact manifest</a></p>
           <p id="comparisonStatus" role="status" class="small">Saves a small RGB8 comparison of the selected revision and native crop. Presentation pixels cannot authorize native edits. This does not accept the photograph.</p>
         </fieldset>
+        <fieldset id="libraryFinals" hidden><legend>Member final presentations</legend>
+          <label><input id="registerPresentation" type="checkbox"> Accept this export’s placement or framing as a final</label>
+          <label>Presentation name <input id="presentationName" type="text"></label>
+          <button id="libraryFinalsRepair">Repair this project’s final previews</button>
+        </fieldset>
         <button id="exportAccepted">Export accepted result</button
         ><button id="exportDraft">Export labelled current draft</button>
         <p id="result" class="small" style="white-space: pre-wrap"></p>
@@ -1014,6 +1032,7 @@
     "use strict";
     const $ = (id) => document.getElementById(id);
     const token = location.hash.slice(1);
+    if (location.pathname?.startsWith("/open-member/")) history.replaceState(null,"","/"+location.hash);
     let state = null,
       identity = null,
       groups = [],
@@ -2075,6 +2094,23 @@
           (r) => r.revision === state.working_revision,
         );
       const preview = state.preview;
+      const library = state.library_members;
+      $("libraryMembers").hidden = !library;
+      $("libraryFinals").hidden = library?.current.kind !== "projects";
+      if (library) {
+        $("libraryMemberTitle").textContent = "Library · " + library.current.kind + " / " + library.current.name;
+        const choices = $("libraryChoices"), previous = choices.value;
+        const options = library.choices.map(key => {
+          const label = key.kind + " / " + key.name;
+          return new Option(label + (key.kind === library.featured.kind && key.name === library.featured.name ? " · featured" : ""), JSON.stringify(key));
+        });
+        if (JSON.stringify(options.map(o=>o.text)) !== JSON.stringify(Array.from(choices.options,o=>o.text))) {
+          choices.replaceChildren(...options);
+          choices.value = options.some(o=>o.value === previous) ? previous : JSON.stringify(library.current);
+        }
+        $("libraryPlaced").hidden = !library.placement;
+        $("libraryFeature").disabled = library.current.name === library.featured.name && library.current.kind === library.featured.kind;
+      }
       $("previewStatus").textContent = !preview || preview.status === "not_applicable"
         ? "Standalone project · no library gallery"
         : "Native Result gallery · " + preview.status + " · latest " + (preview.latest_result_revision || preview.revision || "none") +
@@ -2149,6 +2185,9 @@
           r.operation_id ? "Operation: " + r.operation_id : "",
           r.candidates ? "Generated candidates: " + r.candidates.length : "",
           r.record_file ? "Authoring saved; prepare to apply" : "",
+          r.member ? "Saved " + r.member.kind + " / " + r.member.name : "",
+          r.final_preview ? "Final preview · " + (r.final_preview.path || r.final_preview.error || r.final_preview.status) : "",
+          ...(Array.isArray(r.previews) ? r.previews.length ? r.previews.map(item => "Final preview · " + (item.path || item.error || item.status)) : ["This project has no registered finals."] : []),
         ]
           .filter(Boolean)
           .join("\n");
@@ -4965,6 +5004,10 @@
         || ((name === "export" || name === "series-export") && extra.draft)))
         throw Error("Apply or cancel the edge preview before accepting, exporting a draft or saving a comparison");
       invalidateAppearanceLayout();
+      if ((name === "export" || name === "series-export") && !extra.draft && $("registerPresentation").checked && !$("libraryFinals").hidden) {
+        extra = {...extra, accept_presentation:true, presentation_name:$("presentationName").value.trim() || null};
+        $("registerPresentation").checked = false;
+      }
       const section = name === "effects" && Object.keys(appearanceLabels).find(key => key !== "spatial_fade" && key in extra);
       const scalarDraft = section && appearanceScalarState(section);
       const scalarSubmission = section ? {section, version: scalarDraft.version,
@@ -4988,6 +5031,37 @@
       }
       await refresh();
     }
+    function viewedMemberRevision() {
+      const revision=$("viewRevision").value;
+      return {revision,...exportRevisionIdentity(revision)};
+    }
+    $("libraryOpen").onclick = guarded(async () => {
+      if (authoringBusy() || dirty) throw Error("Finish the active action and save your guides before switching");
+      const target=await (await api("/api/open-member",JSON.parse($("libraryChoices").value))).json();
+      const next=new URL(target.url);
+      if (next.protocol !== "http:" || next.hostname !== "127.0.0.1" || !next.port || !next.hash) throw Error("Invalid local member window");
+      location.assign(next.href);
+    });
+    $("libraryBase").onclick = guarded(() => {
+      const name=$("libraryName").value.trim(),current=state.library_members.current;
+      return action("member-base",{name,...viewedMemberRevision(),center:$("libraryCenter").checked,
+        expected_record_sha256:current.kind==="bases" && current.name===name ? state.library_members.selection?.record_sha256 ?? null : null});
+    });
+    $("libraryBranch").onclick = guarded(() => {
+      const fromBase=state.library_members.current.kind==="bases" && !$("libraryUseRevision").checked;
+      return action("member-branch",{name:$("libraryName").value.trim(),...(fromBase ? {revision:null,revision_manifest_sha256:null} : viewedMemberRevision())});
+    });
+    $("libraryFeature").onclick = guarded(() => action("member-feature"));
+    $("libraryFinalsRepair").onclick = guarded(() => action("finals-repair"));
+    let placedViewUrl=null;
+    $("libraryPlaced").onclick = guarded(async () => {
+      const revision=$("viewRevision").value, response=await api("/placed/"+encodeURIComponent(revision));
+      if (revision!==$("viewRevision").value) return;
+      if (placedViewUrl) URL.revokeObjectURL(placedViewUrl);
+      placedViewUrl=URL.createObjectURL(await response.blob());
+      $("libraryPlacedImage").src=placedViewUrl;
+      $("libraryPlacedImage").hidden=false;
+    });
     function wholePixels(id) {
       const text = String($(id).value).trim(), value = Number(text);
       if (text === "" || !Number.isSafeInteger(value) || value < 0)
@@ -5469,7 +5543,10 @@
     });
     $("previewRepair").onclick = guarded(() => action("preview-repair", {}));
     $("panel").onchange = guarded(loadImage);
-    $("viewRevision").onchange = guarded(loadImage);
+    $("viewRevision").onchange = guarded(async () => {
+      $("libraryPlacedImage").hidden = true;
+      await loadImage();
+    });
     $("overlay").onchange = guarded(() => {
       $("candidate").value = "";
       return loadImage();

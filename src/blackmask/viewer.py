@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import threading
+import time
 import tomllib
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,7 +20,7 @@ import numpy as np
 import tifffile
 from PIL import Image
 
-from . import operations
+from . import members, operations
 from .assets import revision_hashes, saved_asset
 from .background import uses_backdrop_dither
 from .background_pattern import (
@@ -90,12 +91,12 @@ class ReviewServer(ThreadingHTTPServer):
         sam_cache: Path | None = None,
         *,
         storage_config: StorageConfig | None = None,
+        launch: "ReviewServer | None" = None,
     ):
         self.project = _root(project)
         read_project(self.project, validate_drafts=False)
         self.storage_config = storage_config
-        if storage_config is not None:
-            validate_library_project(self.project, storage_config)
+        validate_library_project(self.project, storage_config)
         self.model_cache = model_cache
         self.sam_cache = sam_cache
         self.token = secrets.token_urlsafe(32)
@@ -106,6 +107,66 @@ class ReviewServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), ReviewHandler)
         self.origin = f"http://127.0.0.1:{self.server_port}"
         self.host = f"127.0.0.1:{self.server_port}"
+        self.launch = launch or self
+        self.member_windows: dict[Path, ReviewServer] = {}
+        self.member_windows_lock = threading.Lock()
+        self.member_handoffs: dict[str, tuple[str, float]] = {}
+
+    def open_member(self, key: Any) -> str:
+        location = members.member_location(self.project, self.storage_config)
+        if location is None:
+            raise ProjectError("Open a registered Library member first")
+        kind, name = members.member_key(key)
+        target = location[0] / kind / name
+        # Membership is rechecked even for an existing window. Each member has its own
+        # origin and capability so a stale tab cannot write into a different project.
+        if members.member_location(target, self.storage_config) != (location[0], kind, name):
+            raise ProjectError("Selected member does not belong to this photo")
+        launch = self.launch
+        with launch.member_windows_lock:
+            window = launch if target == launch.project else launch.member_windows.get(target)
+            if window is None:
+                window = ReviewServer(
+                    target,
+                    self.model_cache,
+                    self.sam_cache,
+                    storage_config=self.storage_config,
+                    launch=launch,
+                )
+                launch.member_windows[target] = window
+                threading.Thread(target=window.serve_forever, daemon=True).start()
+            now = time.monotonic()
+            window.member_handoffs = {
+                ticket: details
+                for ticket, details in window.member_handoffs.items()
+                if details[1] > now
+            }
+            if len(window.member_handoffs) >= 16:
+                raise ProjectError("Too many pending member windows; retry after one minute")
+            ticket = secrets.token_urlsafe(24)
+            window.member_handoffs[ticket] = (self.origin, now + 60)
+            return window.origin + "/open-member/" + ticket + "#" + window.token
+
+    def consume_member_handoff(self, ticket: str, origin: str | None) -> bool:
+        with self.launch.member_windows_lock:
+            record = self.member_handoffs.get(ticket)
+            if (
+                record is None
+                or record[1] < time.monotonic()
+                or (origin is not None and origin != record[0])
+            ):
+                return False
+            del self.member_handoffs[ticket]
+            return True
+
+    def server_close(self) -> None:
+        if getattr(self, "launch", None) is self:
+            with self.member_windows_lock:
+                for window in self.member_windows.values():
+                    window.shutdown()
+                    window.server_close()
+                self.member_windows.clear()
+        super().server_close()
 
     @_validation_scope()
     def snapshot(self) -> dict[str, Any]:
@@ -122,6 +183,24 @@ class ReviewServer(ThreadingHTTPServer):
             source_url=f"/image/source/{state['developed_id']}/0,0,{width},{height}",
         )
         state["action"] = action
+        state["library_members"] = None
+        registered_member = members.member_location(self.project, self.storage_config)
+        if registered_member:
+            from .base_mask import BASE_MASK, read_base_mask
+            from .presentations import read_member_placement
+
+            photo, kind, name = registered_member
+            registry = members.photo_registry(photo)
+            placement = read_member_placement(self.project)
+            state["library_members"] = {
+                "current": {"kind": kind, "name": name},
+                "featured": registry["featured"],
+                "choices": [{"kind": e["kind"], "name": e["name"]} for e in registry["members"]],
+                "selection": read_base_mask(self.project)
+                if (self.project / BASE_MASK).exists()
+                else None,
+                "placement": placement.record() if placement else None,
+            }
         state.update(framing=None, framing_digest=None, framing_error=None)
         try:
             margins, preset_digest = read_framing_preset(
@@ -1006,6 +1085,16 @@ class ReviewServer(ThreadingHTTPServer):
             "restore": {"revision", "replace_drafts"},
             "resume": {"operation_id"},
             "preview-repair": set(),
+            "member-base": {
+                "name",
+                "revision",
+                "revision_manifest_sha256",
+                "center",
+                "expected_record_sha256",
+            },
+            "member-branch": {"name", "revision", "revision_manifest_sha256"},
+            "member-feature": set(),
+            "finals-repair": set(),
             "export": {"revision", "draft"},
             "comparison": {
                 "revision",
@@ -1033,6 +1122,8 @@ class ReviewServer(ThreadingHTTPServer):
             }
         if action == "series-export":
             fields["series-export"] |= set(data) & {"variants"}
+        if action in {"export", "series-export"}:
+            fields[action] |= set(data) & {"accept_presentation", "presentation_name"}
         if action == "edge-preview" and "edge_refinement" in data:
             fields["edge-preview"].add("edge_refinement")
         if action == "effects":
@@ -1145,11 +1236,19 @@ class ReviewServer(ThreadingHTTPServer):
         # Canonical processing owners recheck identities while holding their writer lock.
         if action == "save":
             return operations.save_guidance_draft(
-                self.project, data, data["groups"], data["actions"]
+                self.project,
+                data,
+                data["groups"],
+                data["actions"],
+                storage_config=self.storage_config,
             )
         if action == "prepare":
             return operations.prepare_guidance_draft(
-                self.project, data, data["scope_xyxy"], model_cache=self.sam_cache
+                self.project,
+                data,
+                data["scope_xyxy"],
+                model_cache=self.sam_cache,
+                storage_config=self.storage_config,
             )
         state = read_project(self.project, validate_drafts=action != "restore")
         if (
@@ -1159,6 +1258,42 @@ class ReviewServer(ThreadingHTTPServer):
             or data.get("authoring_digest") != operations.guidance_draft_digest(self.project)
         ):
             raise ProjectError("Stale viewer identity; reload current project")
+        if action in {"member-base", "member-branch", "member-feature", "finals-repair"}:
+            if self.storage_config is None or not members.member_location(
+                self.project, self.storage_config
+            ):
+                raise ProjectError("Select a registered Library member")
+            if action == "member-feature":
+                return members.set_featured(self.storage_config, self.project)
+            if action == "finals-repair":
+                from .presentations import repair_final_previews
+
+                return {"previews": repair_final_previews(self.project, self.storage_config)}
+            if action == "member-base":
+                if type(data["center"]) is not bool:
+                    raise ProjectError("Center must be a boolean")
+                target, pin = members.save_named_base(
+                    self.storage_config,
+                    self.project,
+                    data["name"],
+                    data["revision"],
+                    data["revision_manifest_sha256"],
+                    centered=data["center"],
+                    expected_record_sha256=data["expected_record_sha256"],
+                )
+                return {
+                    "member": {"kind": "bases", "name": target.name},
+                    "revision": pin["revision"],
+                }
+            target = members.fork_member(
+                self.storage_config,
+                self.project,
+                "projects",
+                data["name"],
+                revision=data["revision"],
+                manifest_sha256=data["revision_manifest_sha256"],
+            )
+            return {"member": {"kind": "projects", "name": target.name}}
         pending = (
             operations.pending_guidance(self.project)
             if action in {"trimap", "matte", "repair", "accept", "effects"}
@@ -1206,7 +1341,9 @@ class ReviewServer(ThreadingHTTPServer):
             self.edge_preview = None
             return result
         if action == "development":
-            return accept_development(self.project, data["developed_id"])
+            return accept_development(
+                self.project, data["developed_id"], storage_config=self.storage_config
+            )
         if action == "comparison":
             from .review import review_project
 
@@ -1245,7 +1382,11 @@ class ReviewServer(ThreadingHTTPServer):
             return result
         if action == "trimap":
             return operations.accept_trimap(
-                self.project, data["revision"], data["developed_id"], data["inputs_digest"]
+                self.project,
+                data["revision"],
+                data["developed_id"],
+                data["inputs_digest"],
+                storage_config=self.storage_config,
             )
         if action == "accept":
             return operations.accept_revision(
@@ -1279,6 +1420,9 @@ class ReviewServer(ThreadingHTTPServer):
                 raise ProjectError("draft must be a boolean")
             return export_project(
                 self.project,
+                storage_config=self.storage_config,
+                accept_presentation=data.get("accept_presentation", False),
+                presentation_name=data.get("presentation_name"),
                 revision=data["revision"],
                 draft=data["draft"],
                 framing=data.get("framing"),
@@ -1293,6 +1437,7 @@ class ReviewServer(ThreadingHTTPServer):
             return save_framing_preset(
                 self.project,
                 data["margins"],
+                storage_config=self.storage_config,
                 expected_digest=data["expected_digest"],
                 expected_developed_id=data["developed_id"],
             )
@@ -1300,6 +1445,7 @@ class ReviewServer(ThreadingHTTPServer):
             return save_series_settings(
                 self.project,
                 data["settings"],
+                storage_config=self.storage_config,
                 expected_digest=data["expected_digest"],
                 expected_developed_id=data["developed_id"],
             )
@@ -1315,6 +1461,9 @@ class ReviewServer(ThreadingHTTPServer):
                 )
             return export_project(
                 self.project,
+                storage_config=self.storage_config,
+                accept_presentation=data.get("accept_presentation", False),
+                presentation_name=data.get("presentation_name"),
                 revision=data["revision"],
                 draft=data["draft"],
                 series=data["settings"],
@@ -1734,6 +1883,29 @@ class ReviewHandler(BaseHTTPRequestHandler):
         self.reply(status, json.dumps({"error": message}, allow_nan=False).encode())
 
     def do_GET(self) -> None:
+        handoff = re.fullmatch(r"/open-member/([A-Za-z0-9_-]{32})", self.path)
+        if handoff:
+            # Cross-port top-level navigation is same-site in Chrome. Only this
+            # one-use handoff can load the public HTML across two member origins.
+            origins = self.headers.get_all("Origin") or []
+            if (
+                self.headers.get_all("Host") != [self.server.host]
+                or len(origins) > 1
+                or self.headers.get_all("Sec-Fetch-Dest") != ["document"]
+                or self.headers.get_all("Sec-Fetch-Mode") != ["navigate"]
+                or self.headers.get("Sec-Fetch-Site") not in {"same-site", "same-origin", "none"}
+                or not self.server.consume_member_handoff(
+                    handoff[1], origins[0] if origins else None
+                )
+            ):
+                self.error(403, "Invalid or expired member navigation")
+                return
+            self.reply(
+                200,
+                files("blackmask").joinpath("ui/review.html").read_bytes(),
+                "text/html; charset=utf-8",
+            )
+            return
         if not self.allowed(self.path not in {"/", "/coordinates.js"}):
             self.error(403, "Forbidden host, origin or capability")
             return
@@ -1752,6 +1924,18 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 )
             elif self.path == "/api/state":
                 self.reply(200, json.dumps(self.server.snapshot(), allow_nan=False).encode())
+            elif placed := re.fullmatch(r"/placed/(rev-[0-9]{3,})", self.path):
+                from .presentations import read_member_placement, render_placed_result
+
+                placement = read_member_placement(self.server.project)
+                if placement is None:
+                    raise FileNotFoundError("This member has no saved placement")
+                _, pixels = render_placed_result(self.server.project, placed[1], placement)
+                view = Image.fromarray(pixels)
+                view.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
+                buffer = io.BytesIO()
+                view.save(buffer, format="PNG")
+                self.reply(200, buffer.getvalue(), "image/png")
             elif self.path.startswith("/image/"):
                 self.reply(200, self.server.image(self.path), "image/png")
             elif self.path.startswith("/edge-preview/"):
@@ -1771,6 +1955,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             return
         if self.path not in {
             "/api/action",
+            "/api/open-member",
             "/api/framing-preview",
             "/api/series-preview",
             "/api/series-preset-validate",
@@ -1819,7 +2004,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 else None,
                 parse_constant=lambda value: (_ for _ in ()).throw(ValueError("Nonfinite JSON")),
             )
-            if self.path == "/api/background-pattern-generate":
+            if self.path == "/api/open-member":
+                self.reply(200, json.dumps({"url": self.server.open_member(data)}).encode())
+            elif self.path == "/api/background-pattern-generate":
                 result = self.server.generate_background_pattern(data)
                 self.reply(200, json.dumps(result, allow_nan=False).encode())
             elif self.path == "/api/background-pattern-preview":

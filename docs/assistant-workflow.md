@@ -688,3 +688,12 @@ gray and white. Stop on ambiguity, visible artifacts or lack of improvement.
 The bounded assisted cycle permits at most two candidates. Keep the earlier draft,
 export with editable native layers and verify saved-only replay. Photographic
 acceptance belongs to the user. [Saved Texture contract](file-contract.md#optional-local-texture)
+
+## Choosing a collection member
+
+Open the capture's registered project or base in its configured Library. Use
+`members PHOTO` to find it. For a new look, use `branch BASE NAME` so the base
+and all previously accepted looks stay independently editable. Save a new mask
+with `base-save` and keep its paired views with the base. An explicit experiment
+selects a separate working destination. Follow the [Library workflow](library.md)
+for centered placement, featured views and member final exports.

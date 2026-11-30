@@ -4,7 +4,10 @@ import json
 import os
 import stat
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .library import StorageConfig
 
 from .background import DEFAULT_BACKGROUND
 from .project import (
@@ -13,7 +16,10 @@ from .project import (
     _atomic_json,
     _directory,
     _json_bytes,
+    _private_temporary_directory,
+    _publish_new_directory,
     _read_json,
+    _regular_file_details,
     _root,
     _validation_scope,
     capture_sha256,
@@ -148,6 +154,103 @@ def read_base_mask(project: Path) -> dict[str, Any]:
     return {**_validate_base_bytes(project, data), "record_sha256": digest(data)}
 
 
+def ensure_base_previews(project: Path, selected: dict[str, Any]) -> Path:
+    """Keep the source, neutral mask-on-black and same-scale pair together for the selected base."""
+    from PIL import Image, ImageDraw
+
+    from .export import render_black, saved_layers
+    from .ingest import srgb_profile
+    from .pixel_math import result_rgb8
+    from .presentations import read_member_placement
+    from .project import _sync_directory, _validate_assets
+
+    views = project / "previews"
+    binding = {
+        key: selected[key]
+        for key in (
+            "capture_sha256",
+            "working_source_sha256",
+            "developed_id",
+            "revision",
+            "revision_manifest_sha256",
+            "alpha16",
+            "foreground_rgb16",
+        )
+    }
+    names = ("source.png", "selected-mask.png", "source-and-selected-mask.png")
+    placement = read_member_placement(project)
+    transform = placement.record() if placement else None
+    target = views / digest(_json_bytes({"binding": binding, "placement": transform}))
+    for candidate in (views, target):
+        if os.path.lexists(candidate / "pair.json"):
+            receipt = _read_json(candidate, "pair.json")
+            if receipt.get("binding") == binding and receipt.get("placement") == transform:
+                if set(receipt["files"]) != set(names) or any(
+                    _regular_file_details(candidate, n)["sha256"] != receipt["files"][n]
+                    for n in names
+                ):
+                    raise ProjectError("Selected base preview files disagree with their receipt")
+                return candidate
+            if candidate == target:
+                raise ProjectError(
+                    "A different preview set occupies this selected base's destination"
+                )
+    with _directory(views, create=True):
+        pass
+    with _validation_scope():
+        state = read_project(project)
+        master, _ = _validate_assets(project, state)
+        foreground, alpha, _ = saved_layers(
+            project, selected["revision"], state["developed_id"], effects_off=True
+        )
+        check_space(project, master.nbytes * 5 + 8 * 1024**2)
+        if placement:
+            placement.layout(alpha)
+        panels = []
+        for values in (master, render_black(foreground, alpha)):
+            panel = Image.fromarray(result_rgb8(values))
+            if placement:
+                placed = Image.new("RGB", placement.output_dimensions_wh)
+                placed.paste(panel, placement.translation_xy)
+                panel = placed
+            panel.thumbnail((1120, 1120), Image.Resampling.LANCZOS)
+            panels.append(panel)
+    width, height = panels[0].size
+    sheet = Image.new("RGB", (2 * width + 12, height + 32), "#171717")
+    labels = ImageDraw.Draw(sheet)
+    for x, panel, label in zip(
+        (0, width + 12), panels, ("Source", "Selected mask on black"), strict=True
+    ):
+        sheet.paste(panel, (x, 32))
+        labels.text((x + 3, 8), label, fill="white")
+    stage = _private_temporary_directory(views, ".pair-")
+    for name, image in zip(names, (*panels, sheet), strict=True):
+        with (stage / name).open("xb") as stream:
+            image.save(stream, format="PNG", icc_profile=srgb_profile())
+            stream.flush()
+            os.fsync(stream.fileno())
+    _atomic_json(
+        stage / "pair.json",
+        {
+            "binding": binding,
+            "placement": transform,
+            "native_wh": selected["dimensions_wh"],
+            "preview_wh": [width, height],
+            "photo_rectangles": [
+                [0, 32, width, 32 + height],
+                [width + 12, 32, 2 * width + 12, 32 + height],
+            ],
+            "effect_view": "mask on black with appearance effects off",
+            "files": {n: _regular_file_details(stage, n)["sha256"] for n in names},
+        },
+        replace_existing=False,
+    )
+    _sync_directory(stage)
+    _publish_new_directory(stage, target)
+    _sync_directory(views)
+    return target
+
+
 def select_base_mask(
     project: Path,
     revision: str,
@@ -155,8 +258,15 @@ def select_base_mask(
     *,
     expected_record_sha256: str | None = None,
     effects_free_revision: str | None = None,
+    storage_config: "StorageConfig | None" = None,
 ) -> dict[str, Any]:
+    from .collection_context import validate_edit_target
+
     project = _root(project)
+    validate_edit_target(project, storage_config)
+    member = _read_json(project, "source.json").get("member")
+    if member and member["kind"] != "bases":
+        raise ProjectError("Use base-save to create a registered base from this working project")
     with project_lock(project):
         if "library" not in _read_json(project, "source.json"):
             raise ProjectError("Record the base on a managed photo project")
@@ -170,12 +280,18 @@ def select_base_mask(
             project, revision, manifest_sha256, effects_free_revision=effects_free_revision
         )
         if prior is not None and _json_bytes(selected) == _json_bytes(json.loads(prior)):
+            if _read_json(project, "source.json").get("member", {}).get("kind") == "bases":
+                ensure_base_previews(project, selected)
             return {**selected, "record_sha256": digest(prior)}
+        if os.path.lexists(project / "member-placement.json"):
+            raise ProjectError("Create a new centered base to bind its placement to another mask")
         if (digest(prior) if prior is not None else None) != expected_record_sha256:
             raise ProjectError(
                 "Base selection changed; verify and supply its current record SHA-256"
             )
         check_space(project, 1024**2)
+        if _read_json(project, "source.json").get("member", {}).get("kind") == "bases":
+            ensure_base_previews(project, selected)
 
         def recheck() -> None:
             try:

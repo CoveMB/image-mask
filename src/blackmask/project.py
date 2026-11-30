@@ -21,7 +21,10 @@ from contextvars import ContextVar
 from functools import lru_cache
 from io import BufferedReader
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
+
+if TYPE_CHECKING:
+    from .library import StorageConfig
 
 import numpy as np
 import tifffile
@@ -399,6 +402,7 @@ def create_project(
     development: dict[str, Any],
     *,
     imported_photo: ImportedPhotoIdentity | None = None,
+    experiment: bool = False,
 ) -> Path:
     """Create once; preserve source and all existing files, publish complete state last."""
     source = Path(source).resolve(strict=True)
@@ -407,6 +411,10 @@ def create_project(
         raise ProjectError("Source/output alias or symlink project path refused")
     if not source.is_file():
         raise ProjectError("Source must be a regular file")
+    if imported_photo is None:
+        from .collection_context import check_creation
+
+        check_creation(source, project, experiment=experiment)
     directory_mode = 0o700 if imported_photo is not None else 0o777
     if imported_photo is None:
         project.mkdir(parents=True, exist_ok=True, mode=directory_mode)
@@ -565,7 +573,7 @@ def _revision_signature(project: Path, directory: str, manifest: dict[str, Any])
 
 
 def capture_sha256(record: dict[str, Any]) -> str:
-    value = record.get("capture_sha256" if record.get("schema_version") == 3 else "source_sha256")
+    value = record.get("capture_sha256", record.get("source_sha256"))
     if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
         raise ProjectError("Invalid capture SHA-256")
     return value
@@ -573,10 +581,11 @@ def capture_sha256(record: dict[str, Any]) -> str:
 
 def _validate_imported_source(record: dict[str, Any]) -> None:
     version = record.get("schema_version")
-    dual_source = version == 3
+    named = version == 4
+    dual_source = version == 3 or (named and "working_source_path" in record)
     dual_fields = {"capture_sha256", "working_source_path"}
     if "library" not in record and "original_filename" not in record:
-        if dual_source or dual_fields & record.keys():
+        if named or "member" in record or dual_source or dual_fields & record.keys():
             raise ProjectError("Two-source records require managed capture ownership")
         return
     identity = record.get("library")
@@ -589,18 +598,24 @@ def _validate_imported_source(record: dict[str, Any]) -> None:
         or set(identity) != {"photo_id", "folder_basename", "sidecars"}
         or not isinstance(source_hash, str)
         or type(version) is not int
-        or version not in (2, 3)
+        or version not in (2, 3, 4)
         or re.fullmatch("[0-9a-f]{64}", source_hash) is None
         or identity.get("photo_id") != "P" + capture_hash[:12]
         or not _filename_component(identity.get("folder_basename"))
         or not identity["folder_basename"].startswith(identity["photo_id"] + "_")
         or not _filename_component(filename)
-        or record.get("original_path") != f"../original/{filename}"
+        or record.get("original_path") != ("../../" if named else "../") + f"original/{filename}"
         or not isinstance(identity.get("sidecars"), list)
         or not isinstance(record.get("metadata"), dict)
         or record["metadata"].get("source_sha256") != source_hash
     ):
         raise ProjectError("Invalid imported source ownership")
+    if named:
+        from .members import member_key
+
+        member_key(record.get("member"))
+    elif "member" in record:
+        raise ProjectError("Named membership requires a versioned managed source")
     if dual_source:
         working = record.get("working_source_path")
         if (
@@ -636,14 +651,14 @@ def _validate_assets(
     metadata = record.get("metadata")
     if (
         type(record.get("schema_version")) is not int
-        or record["schema_version"] not in (2, 3)
+        or record["schema_version"] not in (2, 3, 4)
         or record.get("developed_id") != developed_id
         or not isinstance(metadata, dict)
     ):
         raise ProjectError("Source/master identity mismatch")
     master = _asset(project, f"assets/developed/{developed_id}.tif")
     try:
-        if record["schema_version"] == 3:
+        if "working_source_path" in record:
             working = Path(record["working_source_path"])
             if (
                 _regular_file_details(project / working.parent, working.name)["sha256"]
@@ -772,9 +787,14 @@ def load_developed(project: Path, developed_id: str) -> tuple[RGB16, dict[str, A
     return _validate_assets(project, state)
 
 
-def accept_development(project: Path, developed_id: str) -> dict[str, Any]:
+def accept_development(
+    project: Path, developed_id: str, *, storage_config: "StorageConfig | None" = None
+) -> dict[str, Any]:
     """Optional legacy development review; never required for masking or photo acceptance."""
+    from .collection_context import validate_edit_target
+
     project = _root(project)
+    validate_edit_target(project, storage_config)
     with project_lock(project):
         state = read_project(project)
         if state["developed_id"] != developed_id:

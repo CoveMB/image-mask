@@ -36,7 +36,10 @@ Latest generated result history survives restore and acceptance changes.
 An optional [configured photo library](docs/library.md) safely creates Inbox,
 Photos, Results Preview and Comparisons. Explicit import moves a validated capture
 and declared sidecars once into a stable named photo folder, with interruption
-recovery and duplicate-source protection. Configured pinned model directories are
+recovery and duplicate-source protection. A capture owns its named editable
+`bases/<name>/` and `projects/<name>/`. Open an existing member, save a base,
+or start a branch using the [Library controls](docs/library.md). Each project can
+retain its own final and its viewing copy in Results Preview. Configured pinned model directories are
 shared across photographs. Import creates no result or gallery image.
 Complete native generation maintains one reduced JPEG per imported photo with a
 Draft/Accepted footer and explicit pending recovery. It follows the latest generated
@@ -170,9 +173,20 @@ python3.12 -m venv .venv
 .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-macos-arm64.lock
 .venv/bin/python -m pip install --no-build-isolation --no-deps -e .
 .venv/bin/blackmask doctor
-.venv/bin/blackmask open /path/to/capture.tif --project /path/to/new-photo-project --sam-cache /path/to/sam-cache --model-cache /path/to/vitmatte-cache
-.venv/bin/blackmask open --project /path/to/new-photo-project --sam-cache /path/to/sam-cache --model-cache /path/to/vitmatte-cache
 ```
+
+With a configured Library, place a capture in its Inbox and import it. Use the
+returned project path to open the editor. [Library setup](docs/library.md)
+
+```sh
+.venv/bin/blackmask import /path/to/photo-library/Inbox/capture.tif --subject "Yellow flower"
+# Use the member path returned on import to reopen it.
+.venv/bin/blackmask open --project "/path/to/photo-library/Photos/FROZEN_FOLDER/projects/original_edits"
+```
+
+For an intentional standalone experiment, use `--experiment open SOURCE --project PATH`
+and later `--experiment open --project PATH`. Both forms accept `--sam-cache` and
+`--model-cache` for the separately installed models.
 
 Choose three independent locations: the installed application environment (here
 `.venv` with this source checkout), your photo project or optional
@@ -269,7 +283,9 @@ The skill applies no photo edits.
 | Content detection, RAW development, orientation and RGB16 | `src/blackmask/ingest.py` |
 | Validated DNG white-point/calibration fallback and recorded multipliers | `src/blackmask/dng_white_balance.py` |
 | Identity, shared writer lock, publication and approval | `src/blackmask/project.py` |
-| Explicit library configuration, original ownership and import recovery | `src/blackmask/library.py` |
+| Library configuration, collection binding and import recovery | `src/blackmask/library.py`, `src/blackmask/collection_context.py` |
+| Named photo members, independent branches and copy-only migration | `src/blackmask/members.py`, `src/blackmask/layout_migration.py` |
+| Member final receipts, placement and historical replay | `src/blackmask/presentations.py`, `src/blackmask/legacy_checkpoint.py` |
 | Saved-project adoption and base-mask selection | `src/blackmask/adoption.py`, `src/blackmask/base_mask.py` |
 | Latest native Result gallery, footer and derivative recovery | `src/blackmask/previews.py` |
 | Preparation snapshots and selected candidate publication | `src/blackmask/operations.py` |

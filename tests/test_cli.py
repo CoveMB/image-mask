@@ -29,7 +29,14 @@ def test_open_sdr_primary_is_explicit_and_keeps_the_complete_original(tmp_path):
     source.write_bytes(original)
     project = tmp_path / "sdr-project"
     result = run(
-        "open", source, "--project", project, "--jpeg-sdr-primary", "--headless", "--assume-srgb"
+        "--experiment",
+        "open",
+        source,
+        "--project",
+        project,
+        "--jpeg-sdr-primary",
+        "--headless",
+        "--assume-srgb",
     )
     assert result.returncode == 0, result.stderr
     record = json.loads((project / "source.json").read_text())
@@ -276,7 +283,7 @@ def test_framed_cli_saved_only_replay_variants_draft_and_busy_lock(tmp_path, mon
 def test_fresh_cli_create_reopen_doctor_accept(tmp_path):
     source = tiff(tmp_path / "source.bin", profile=srgb_profile())
     project = tmp_path / "project"
-    opened = run("open", "--headless", source, "--project", project)
+    opened = run("--experiment", "open", "--headless", source, "--project", project)
     assert opened.returncode == 0, opened.stderr
     state = json.loads(opened.stdout)
     assert state["development_approved"] is False
@@ -427,7 +434,12 @@ def test_open_defaults_to_viewer_and_explicit_headless_preserves_json(
     )
     assert cli.main() == 0
     assert calls == [(project, Path("vit-cache"), Path("sam-cache"))]
-    monkeypatch.setattr(sys, "argv", ["blackmask", "open", "--headless", "--project", str(project)])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["blackmask", "open", "--headless", "--project", str(project.relative_to(tmp_path))],
+    )
     assert cli.main() == 0
     assert len(calls) == 1
     assert json.loads(capsys.readouterr().out)["development_approved"] is False

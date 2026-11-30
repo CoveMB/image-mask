@@ -14,7 +14,8 @@ One project contains one untouched source reference and one developed image.
 precision (RAW captured precision unknown), original dimensions/profile hash where
 available, applied orientation owner, crop/development decisions, output encoding,
 clipping count and developed file hash. Standalone locators are resolved absolute
-paths; imported locators are `../original/<camera-name>`, relative to `project/`.
+paths. Named Library members use `../../original/<camera-name>` relative to their
+base or project. Earlier single-project imports use `../original/<camera-name>`.
 A two-source managed photo also keeps a separate [working source](#configured-library-and-original-ownership).
 The camera original remains outside writable assets.
 
@@ -166,8 +167,10 @@ accepted outputs cannot be rebound by dimensions alone.
 ## Configured library and original ownership
 
 Explicit storage TOML owns the library destination and optional existing native
-model paths. Relative values bind to the selected file's canonical parent; there
-is no config discovery or fallback. Unknown fields and unsafe paths reject before
+model paths. Relative values bind to the selected file's canonical parent. Collection
+commands in a configured checkout use its fixed `config/storage.local.toml`.
+Alternate workspace Libraries and standalone copies of known captures require
+an explicit experiment. Unknown fields and unsafe paths reject before
 mutation. Loading/status create nothing. Writes create missing managed directories
 with mode0700 and new generated import/project files with mode0600 independently
 of umask. Existing permissions, including moved originals and sidecars, are preserved.
@@ -177,13 +180,30 @@ Ownership scans in Photos and Inbox/.imports ignore only exact `.DS_Store` entri
 identified as regular files without following links; all other unexpected entries fail closed.
 
 The library owns Inbox, Photos, Results Preview and Comparisons. Each imported
-`Photos/<frozen-basename>/` contains `original/` and `project/`. Source records retain
-schema2 and add `original_filename` and `library={photo_id,folder_basename,sidecars}`;
-sidecars have filename/SHA-256 records. Photo ID is P plus the first12 source-hash
-hex characters; full hashes determine identity and prefix collisions reject.
-Project validation checks this ownership structure without requiring the original
-to be available for ordinary saved-asset reopen/replay. No schema/state/revision
-transition or migration is introduced.
+`Photos/<frozen-basename>/` owns its `original/` directory and a schema-1
+`photo.json` registry. The registry binds the full capture digest, original filename,
+sidecar names and digests, primary and featured members, and each member's source-record
+digest. Its `photo_id` is P plus the first 12 capture-hash characters. A matching
+prefix with a different full digest fails. A member is one `{kind,name}` pair under
+`bases/` or `projects/`. Names are unique within each kind under Unicode normalization
+and case folding. The primary member owns duplicate-import lookup. The featured member
+owns the current JPEG. Each member owns its native state, working and accepted revisions.
+
+Named sources use schema 4. They bind `member`, `library`, `original_filename`
+and `../../original/<filename>`. A separate approved development input keeps its
+`working_source_path`, working-source digest and full camera-capture digest. Every
+managed write checks the canonical path, registry and source bytes. A schema-2/3
+single-project Library continues to use `project/` and its original locator until
+explicit migration. A migrated source's prior bytes survive in
+`provenance/source-records/<sha256>.json`. The photo retains the exact approved
+file map in `layout-proposal.json`. Its digest in `layout-migration.json` binds the
+original paths and hashes of every migrated member. Saved native reopen uses retained assets.
+
+Named branches start at an immutable revision and record their origin and any
+selection or placement. Each has independently writable files and an initially
+empty acceptance pointer. `.member-publication.json` journals the exclusive member
+rename and the registry update under the photo lock. Resume checks the observed
+tree and registry against the transaction before making the member visible.
 
 One stable `.import.lock` holds a nonblocking flock across an entire import/resume,
 including published/pending identity checks, preparation, original moves and final
@@ -196,7 +216,8 @@ Only a complete validated photo bundle is published under Photos. Imports do not
 advance working/accepted/latest state or produce a gallery image.
 
 Private `Inbox/.imports/<photo-id>/import.json` is product recovery state, retained
-after completion. Its schema2 `kind="photo-import"` records the full source hash,
+after completion. New schema-3 `kind="photo-import"` records add the initial member
+to the schema-2 recovery fields. Both record the full source hash,
 frozen photo/folder identity, exact development options, phase and selected filenames,
 hashes and sizes. Inbox/original paths derive only from those confined components.
 The record survives the exclusive move of its staged `bundle/` into Photos. Each
@@ -217,15 +238,16 @@ Originals and recovery records require independent backups. See [library usage](
 
 Matching-source `adopt` places a validated private copy of a standalone project
 in the existing import transaction. The master, editable operands, manifests and
-revision pointers retain their bytes. The managed schema-2 source record uses
-the ordinary relative original locator and ownership. `standalone-source.json`
+revision pointers retain their bytes. Named adoption writes a schema-4 source
+record with the member's relative original locator and ownership. Earlier
+single-project adoptions use schema 2 for matching sources. `standalone-source.json`
 retains the old source bytes. Existing requests and reviews keep their original
 source and state bindings as evidence. Adoption preserves existing acceptance.
 
-With an explicitly approved distinct working source, adoption uses source schema
-3. `capture_sha256` and `original_path` identify the untouched camera file in
+With an explicitly approved distinct working source, named adoption uses source schema
+4. Single-project two-source photos use schema 3. `capture_sha256` and `original_path` identify the untouched camera file in
 `original/`. `source_sha256` and `working_source_path` identify the approved file
-in `project/working-source/`. The full camera hash governs the photo ID, duplicate
+in the member's `working-source/`. The full camera hash governs the photo ID, duplicate
 lookup, the import record and the gallery receipt's `source_sha256`. The working
 hash stays in the original development metadata. Adoption verifies both files and
 checks RGB16 pixels and developed ID by decoding the saved working file. The camera
@@ -258,7 +280,9 @@ See the [selection and delivery workflow](library.md#delivering-a-managed-mask).
 
 ## Current Result gallery
 
-Each imported photo has one replaceable `Results Preview/<frozen-basename>.jpg`,
+Each named photo has one replaceable `Results Preview/<frozen-basename>/current.jpg`
+from its featured member. Legacy single-project photos use `Results Preview/<frozen-basename>.jpg`.
+The JPEG is
 bound to `latest_result_revision`, independently of working selection and acceptance.
 Complete non-stale native generation/resume publishes after native state. Configured
 reopen or `preview repair PROJECT` repairs pending output; intact output is reused
@@ -279,7 +303,8 @@ thumbnail size. Both encodings carry canonical sRGB ICC and omit EXIF/GPS/XMP. A
 Draft/Accepted revision footer sits outside the photograph. Tiny/narrow photographs
 are centred on a canvas at least 360px wide without photographic enlargement.
 
-Project-local `preview.json` uses independent schema1 and kind `result-preview`.
+Project-local `preview.json` uses schema 2 for named members and schema 1 for legacy
+galleries. A verified migrated legacy JPEG can keep its earlier receipt. The kind is `result-preview`.
 Its encoding is `native-result-jpeg-v1` or `native-result-jpeg-backdrop-dither-v2`.
 An owned v1 gallery for a varied backdrop is pending refresh. The existing repair
 path validates and replaces it using the saved revision. The record binds
@@ -291,7 +316,7 @@ Inspection is bounded to 16KiB records/16MiB JPEG, without native rendering. For
 malformed, symlink/nonregular or multiply-linked JPEG collisions remain preserved.
 A missing/stale receipt is recoverable from validated ownership and saved assets.
 
-Writers require the matching configured destination/Photos/frozen-folder/project and
+Writers require the matching configured photo and registered member path and
 hold the existing project lock; they never acquire the import lock inside it. An
 exclusive0600 gallery temporary, file sync, identity/target recheck, atomic replacement
 and parent sync precede receipt publication. First creation is exclusive; failed
@@ -306,13 +331,15 @@ actual acceptance with pending output. Generate/accept B, restore A, then accept
 keeps B's photograph labelled Draft. Conservative Draft is allowed; false Accepted
 is forbidden. Native assets, schemas and revision snapshots remain unchanged.
 
-New import proposals reserve `.jpg` within the actual gallery parent's filesystem
-component-byte limit before lock/state creation, source moves or duplicate lookup.
-Existing longer names and pending imports remain valid and frozen. Native generation
+New import proposals check the folder basename against the actual gallery parent's
+component-byte limit. Named gallery files use `current.jpg` inside the photo's folder.
+Earlier single-project gallery filenames use the frozen photo basename plus `.jpg`.
+For an overlong legacy filename, native generation
 works with pending `name_too_long` and required/available byte counts; repair writes
-nothing and acceptance changes stop because Draft demotion cannot publish. No alias,
-truncation, rename or migration is performed. A valid duplicate proposal returns its
-existing overlong owner; an overlong proposal rejects before lookup. Camera and
+nothing and acceptance changes stop because Draft demotion cannot publish. The
+application preserves the existing filename until an explicit migration. A valid
+duplicate proposal returns its existing owner. A proposal exceeding the named
+folder limit rejects before lookup. Camera and
 sidecar names remain unchanged. See [library usage](library.md).
 
 ## Shared raster operands and effective recipes
@@ -367,7 +394,8 @@ optional separate presentation panel. It is a lossy approximation, never a sourc
 of correction coordinates or photographic acceptance.
 
 Standalone output is `PROJECT/reviews/comparisons/<revision>-<request-sha256>/`.
-Configured imported projects use `Comparisons/<photo_id>/<revision>-<request-sha256>/`
+Named members use `Comparisons/<photo_id>/<kind>/<name>/<revision>-<request-sha256>/`.
+Legacy single-project photos use `Comparisons/<photo_id>/<revision>-<request-sha256>/`
 under the selected library. Only `comparison_RGB8_VIEW.jpg` and `manifest.json`
 are published there. After confirmed publication and the final input check, only
 the current call's unchanged reduced intermediates and empty staging directories
@@ -2339,6 +2367,21 @@ Full-size unit-scale sampling and margins use the native field. The Black and
 transparent variants bypass Mist.
 
 ## Requested Result deliveries
+
+Each named project's `finals/<revision>[--<presentation>].json` binds its delivery
+and full-size viewing PNG. The PNG is also published at
+`Results Preview/<photo>/projects/<project>/<revision>[--<presentation>].png`.
+Separate accepted presentations can coexist. Framing, Match series and a saved member
+placement have their own photographic acceptance flag at export. A missing projection
+can be repaired from its verified delivery. A conflicting file is preserved.
+
+A migrated frozen presentation keeps the original approved TIFF, PNG, acceptance
+record and integer placement. Verification compares RGB16 samples and the exact
+ordinary or backdrop-dithered RGB8 view against native reconstruction. A trimmed
+pre-Stars history can use an explicitly verified current-engine checkpoint. The
+old revision and manifest, approval and operands remain bound to the distinct new
+native identity under `history/pre-stars/`. Checkpoint creation also requires
+earlier-reader replay and an editable-source test. See the [Library workflow](library.md).
 
 Default export is exactly five regular files: `result_rgb16.tif`,
 `result_RGB8_VIEW.png`, `recipe.toml`, `manifest.json`, `README.txt`. Native output

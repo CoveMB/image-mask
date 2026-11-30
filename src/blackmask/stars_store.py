@@ -673,6 +673,11 @@ def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) 
         kind = manifest.get("kind")
         parent = manifest.get("parent")
         if parent is None:
+            if kind == "effects" and current is None and "checkpoint.json" in manifest["files"]:
+                from .legacy_checkpoint import validate_checkpoint_root
+
+                validate_checkpoint_root(project, directory, manifest)
+                break
             if (
                 current is not None
                 or kind == "effects"
