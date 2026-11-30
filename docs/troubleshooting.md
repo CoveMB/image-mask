@@ -406,8 +406,9 @@ accepted dependencies, failed stages or recovery material automatically.
   OFF** retains base stars and relief. Comparisons use saved settings, so a new
   unapplied form value does not change them.
 - **Few particles are visible, or depth looks weak.** Count selects catalog
-  entries before clipping, protection and occlusion. Far accents disappear
-  behind opaque alpha; only a few near/far points are selected. Examine native
+  entries before clipping, protection and occlusion. Subject-aware Stars
+  hides rear particles behind opaque alpha and favors a few foreground glints
+  near tips. The seed and matte can yield zero glints. Examine native
   crops and delivery scale, and try a different seed if appropriate. Tiny dust
   can disappear in an RGB8 thumbnail. Do not infer missing native detail from
   that thumbnail or remove a hard lock merely to expose an accent.
@@ -459,10 +460,10 @@ accepted dependencies, failed stages or recovery material automatically.
   both explicit nullable oval keys in JSON. The TOML omission rule applies only
   to recipes. HTTP's separate 2 MB ceiling remains; unrelated generic CLI
   requests retain their previous policy.
-- **An older application cannot open the revision.** Stars, including OFF,
-  requires revision schema 4 support. A Stars delivery without Rim uses version 11 in both
-  version fields. Use the updated reader; do not strip a record, rewrite hashes
-  or replace authoritative operands to make an old binary accept it.
+- **An older application cannot open the revision.** Stars requires revision
+  schema 4 support, or schema 5 with Rim Light. A subject-aware revision also
+  requires the v2 renderer, including when Stars is OFF. Use the updated reader
+  with the original project and editable operands.
 - **Saved Stars or editable delivery validation fails.** Keep the project and
   affected output for diagnosis. Settings, alpha, hard protection, selected
   foreground and the compositing chain have independent saved bindings.

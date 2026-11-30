@@ -424,3 +424,148 @@ def test_adopted_stars_export_uses_only_its_digest_bound_historical_source(tmp_p
     assert operations.inspect_processing_cache(project)["blockers"] == []
     (project / "standalone-source.json").write_text("{}")
     assert operations.inspect_processing_cache(project)["blockers"]
+
+
+def test_legacy_frozen_stars_and_featured_member_survive_subject_aware_branch(
+    tmp_path, monkeypatch
+):
+    import base64
+
+    from test_library import configuration
+    from test_stars_delivery import historical_stars
+    from test_stars_lifecycle import V2
+
+    standalone, capture = historical_stars(tmp_path / "legacy", "v12")
+    v1 = capture["revision"]
+    old = capture["record"]["stars"]
+    old_hash = digest((standalone / "revisions" / v1 / "manifest.json").read_bytes())
+    config_path, destination = configuration(tmp_path)
+    config = library.load_storage_config(config_path)
+    library.ensure_library(config)
+    camera = destination / "Inbox/source.tif"
+    camera.write_bytes((standalone.parent / "source.tif").read_bytes())
+    base = adoption.adopt_photo(
+        config,
+        camera,
+        standalone,
+        subject="Stars history",
+        capture_sha256=digest(camera.read_bytes()),
+        revision=v1,
+        manifest_sha256=old_hash,
+    )
+    donor = members.fork_member(
+        config,
+        base,
+        "projects",
+        "Legacy",
+        revision=v1,
+        manifest_sha256=old_hash,
+    )
+    operations.accept_revision(donor, v1, storage_config=config)
+    write_placement(donor, v1, old["developed_id"], old_hash)
+    members.set_featured(config, donor)
+    featured = jpeg(config, donor).read_bytes()
+
+    frozen = tmp_path / "frozen"
+    frozen.mkdir()
+    for name, data in capture["frozen"]["files"].items():
+        (frozen / name).write_bytes(base64.b64decode(data))
+    receipt = frozen / "acceptance.json"
+    receipt.write_text(capture["frozen"]["receipt"])
+    approval = digest(receipt.read_bytes())
+    registered = register_frozen_presentation(
+        donor,
+        config,
+        delivery=frozen,
+        receipt=receipt,
+        placement=receipt,
+        receipt_sha256=approval,
+        placement_sha256=approval,
+        revision=v1,
+        presentation_name="Legacy",
+    )
+    original = Path(registered["directory"])
+    final = Path(registered["final_preview"]["path"])
+    approved_preview = final.read_bytes()
+
+    branch = members.fork_member(
+        config,
+        donor,
+        "projects",
+        "Glints",
+        revision=v1,
+        manifest_sha256=old_hash,
+    )
+    assert read_project(branch)["accepted_revision"] is None
+    new = operations.apply_operation(
+        branch,
+        stars_request(branch, old["settings"]),
+        storage_config=config,
+    )
+    assert new["stars"]["algorithm"] == V2
+    assert new["preview"]["status"] == "not_featured"
+    assert jpeg(config, donor).read_bytes() == featured and final.read_bytes() == approved_preview
+    assert read_project(donor)["accepted_revision"] == v1
+    assert presentations.replay_frozen_presentation(donor, config, original.name)["verified_rgb16"]
+    with pytest.raises(ProjectError, match="verified pre-Stars checkpoint"):
+        presentations._frozen_record(
+            branch,
+            new["revision"],
+            None,
+            receipt.read_bytes(),
+            receipt.read_bytes(),
+        )
+
+    substituted = _json_bytes(
+        dict(
+            json.loads(receipt.read_bytes()),
+            native_revision=new["revision"],
+            native_revision_manifest_sha256=new["revision_manifest_sha256"],
+        )
+    )
+    with pytest.raises(ProjectError, match="Frozen Stars controls differ"):
+        presentations._frozen_record(branch, new["revision"], None, substituted, substituted)
+
+    placed = read_member_placement(branch)
+    assert placed == Placement((9, 7), (2, 1), "ordinary")
+    with monkeypatch.context() as guarded:
+
+        def reject(*args, **kwargs):
+            assert kwargs["algorithm"] == V2
+            raise ProjectError("reject before Stars lock decode")
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("decoded Stars lock before saved-placement admission")
+
+        guarded.setattr(presentations, "preflight_series_stars", reject)
+        guarded.setattr(presentations, "saved_stars", forbidden)
+        with pytest.raises(ProjectError, match="before Stars lock decode"):
+            presentations.render_placed_result(branch, new["revision"], placed)
+
+    draft = export_project(branch, revision=new["revision"], draft=True, storage_config=config)
+    assert draft["mode"] == "native" and "final_preview" not in draft
+    operations.accept_revision(branch, new["revision"], storage_config=config)
+    options = {
+        "storage_config": config,
+        "accept_presentation": True,
+        "variants": ("editable",),
+        "presentation_name": "Glints placed",
+    }
+    delivery = export_project(branch, **options)
+    assert delivery["mode"] == "saved-placement"
+    companion = Path(delivery["editable_companion"]["directory"])
+    primary = Path(delivery["directory"])
+    record = json.loads((primary / "manifest.json").read_bytes())
+    assert record["export_version"] == "requested-result-v13"
+    assert json.loads((companion / "manifest.json").read_bytes())["stars"] == new["stars"]
+    expected_rgb16, expected_rgb8 = presentations.render_placed_result(
+        branch, new["revision"], placed
+    )
+    np.testing.assert_array_equal(read_rgb16(primary / TIFF), expected_rgb16)
+    with Image.open(primary / PNG) as image:
+        np.testing.assert_array_equal(np.asarray(image), expected_rgb8)
+    np.testing.assert_array_equal(
+        read_rgb16(companion / TIFF), read_rgb16(Path(draft["directory"]) / TIFF)
+    )
+    assert export_project(branch, **options)["reused"]
+    assert jpeg(config, donor).read_bytes() == featured and final.read_bytes() == approved_preview

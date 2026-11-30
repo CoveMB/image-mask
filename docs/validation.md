@@ -58,6 +58,13 @@ recovery.
   [Relief tests](../tests/test_stars_relief.py) check independent linear-RGB
   gain references, exact cancellation, equivalent oval geometry, alpha/lock
   bypass and projected native-cell averages.
+- [Subject-aware Stars tests](../tests/test_subject_stars.py) check tip and
+  notch placement, continuous partial coverage, off-crop halos, integrated
+  energy, clear-background RGB16 equality and admission across output paths.
+  [Historical editable fixtures](../tests/fixtures/stars-v1.json) preserve
+  standalone v11 and mixed Rim Light v12 projects, notes and pixel witnesses
+  captured before the new renderer. The [named-member test](../tests/test_member_presentations.py)
+  also checks the historical frozen receipt and new saved-placement delivery.
 - [Saved-project tests](../tests/test_stars_project.py) cover canonical settings
   and TOML null adapters, OFF bindings, prepared null alpha, cycle-safe parent
   witnesses, changed-guide protection pixels, stale/replaced retained requests,
@@ -162,6 +169,12 @@ No original flower/insect projects were used for Stars photographic
 acceptance, and no human appearance approval is implied by automated passes.
 
 ### Native photographic calibration still required
+
+For subject-aware Stars, compare a copy of the exact saved revision against a
+new application with the same alpha, seed, Count, Amount, Depth and placement.
+Inspect protruding tips, partial edges, the subject interior and a clear
+background patch. Compare native detail and the intended display size. A few
+separated halos should leave the subject texture legible.
 
 On an authorized native project, preserve source and acceptance. Keep **Stars
 ON** for the paired comparisons on identical native crops. For F-only, use a

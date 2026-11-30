@@ -78,6 +78,7 @@ def child(project, donor, kind, *, action=None, pending=None, lock_x=None):
     stage = revisions / (".effects-test" if kind == "effects" else ".prepare-test")
     shutil.copytree(revisions / parent, stage, ignore=shutil.ignore_patterns("stars"))
     manifest = copy.deepcopy(donor)
+    manifest.pop("effects_reuse", None)
     manifest.update(
         revision=revision,
         parent=parent,
@@ -129,6 +130,8 @@ def child(project, donor, kind, *, action=None, pending=None, lock_x=None):
     if kind == "effects":
         request.update(candidate_comparison=True)
         request.update({"stars": action} if action else {"background": {"enabled": False}})
+        if action and action["action"] == "apply":
+            manifest["effects_reuse"] = {"inputs": {"stars_algorithm": record["algorithm"]}}
     edit_file(stage, manifest, "request.json", _json_bytes(request))
     write_recipe(stage, manifest, pending if kind == "prepare" else (record and record["settings"]))
     collect_stage_assets(project, stage, manifest["assets"])

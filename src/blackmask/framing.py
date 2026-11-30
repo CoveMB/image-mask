@@ -28,6 +28,7 @@ from .project import (
     read_project,
 )
 from .stars import (
+    STARS_ALGORITHM,
     STARS_MAX_VISITS,
     STARS_TILE_SIZE,
     StarsOperands,
@@ -232,6 +233,7 @@ def preflight_margin_stars(
     margins: Margins,
     settings: StarsSettings,
     *,
+    algorithm: str = STARS_ALGORITHM,
     max_edge: int = 1600,
     retained_bytes: int = 0,
     additional_native_bytes: int = 0,
@@ -262,6 +264,7 @@ def preflight_margin_stars(
             dict(settings, star_count=0),
             native_wh,
             StarViewport(native_wh, (0, 0), (1, 1)),
+            algorithm=algorithm,
             retained_bytes=retained,
             additional_native_bytes=extra,
         )
@@ -272,17 +275,12 @@ def preflight_margin_stars(
         settings,
         native_wh,
         viewport,
+        algorithm=algorithm,
         retained_bytes=retained,
         additional_native_bytes=extra,
         relief_sampling="native-sample",
     )
-    total_visits = (
-        native_work
-        + estimate.profile_visits
-        + estimate.alpha_intersections
-        + estimate.relief_cell_visits
-        + estimate.lock_pixel_visits
-    )
+    total_visits = native_work + estimate.total_visits
     if total_visits > STARS_MAX_VISITS:
         raise ProjectError("Stars margin preview exceeds 100 million work visits")
     return viewport, total_visits
@@ -334,6 +332,7 @@ def framing_preview(
             stars.native_size_wh,
             margins,
             stars.settings,
+            algorithm=stars.algorithm,
             max_edge=max_edge,
             decode_protection=False,
             additional_native_bytes=stars.protection.nbytes,

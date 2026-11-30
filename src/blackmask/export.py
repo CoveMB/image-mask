@@ -64,8 +64,10 @@ from .spatial_fade import (
     uses_lit_fade_target,
 )
 from .stars import (
+    STARS_ALGORITHM,
     STARS_MAX_VISITS,
     STARS_TILE_SIZE,
+    SUBJECT_STARS_ALGORITHM,
     StarsOperands,
     StarsResourceEstimate,
     StarsSettings,
@@ -75,6 +77,7 @@ from .stars import (
     particles_active,
     relief_active,
     stars_active,
+    validate_stars_algorithm,
 )
 from .stars_relief import apply_native_relief
 from .texture import TEXTURE_PREFIX, TEXTURE_RASTERS, TEXTURE_TEXT
@@ -386,6 +389,7 @@ def _native_stars_render_estimate(
     size: tuple[int, int],
     viewport: StarViewport,
     *,
+    algorithm: str = STARS_ALGORITHM,
     retained_bytes: int = 0,
     additional_native_bytes: int = 0,
 ) -> StarsResourceEstimate:
@@ -396,6 +400,7 @@ def _native_stars_render_estimate(
         settings,
         size,
         viewport,
+        algorithm=algorithm,
         retained_bytes=retained_bytes,
         additional_native_bytes=additional_native_bytes
         + rgb_bytes * (1 + int(relief_active(settings))),
@@ -407,13 +412,17 @@ def _native_stars_lock_decode_bytes(size: tuple[int, int]) -> int:
 
 
 def native_stars_preview_bytes(
-    settings: StarsSettings, size: tuple[int, int], viewport: StarViewport
+    settings: StarsSettings,
+    size: tuple[int, int],
+    viewport: StarViewport,
+    *,
+    algorithm: str = STARS_ALGORITHM,
 ) -> int:
     """Extra peak for a native preview with selected alpha and a newly decoded full lock."""
     if not stars_active(settings):
         return 0
     estimate = _native_stars_render_estimate(
-        settings, size, viewport, additional_native_bytes=size[0] * size[1]
+        settings, size, viewport, algorithm=algorithm, additional_native_bytes=size[0] * size[1]
     )
     return max(_native_stars_lock_decode_bytes(size), estimate.peak_extra_bytes)
 
@@ -423,6 +432,7 @@ def preflight_native_stars(
     size: tuple[int, int],
     viewport: StarViewport,
     *,
+    algorithm: str = STARS_ALGORITHM,
     retained_bytes: int = 0,
     additional_native_bytes: int = 0,
 ) -> int:
@@ -433,6 +443,7 @@ def preflight_native_stars(
         settings,
         size,
         viewport,
+        algorithm=algorithm,
         retained_bytes=retained_bytes,
         additional_native_bytes=additional_native_bytes,
     )
@@ -447,6 +458,7 @@ def preflight_native_views(
     size: tuple[int, int],
     crops: list[list[int]],
     *,
+    algorithm: str = STARS_ALGORITHM,
     retained_bytes: int = 0,
     additional_native_bytes: int = 0,
     extra_result_panel: ReviewResultPanel | None = None,
@@ -466,6 +478,7 @@ def preflight_native_views(
             settings,
             size,
             viewport,
+            algorithm=algorithm,
             retained_bytes=retained_bytes,
             additional_native_bytes=additional_native_bytes + row_bytes,
         )
@@ -505,7 +518,10 @@ def preflight_stars_review_product(
     for record in records:
         if record is not None and record["alpha_sha256"] is not None:
             total += preflight_native_views(
-                record["settings"], (record["width"], record["height"]), crops
+                record["settings"],
+                (record["width"], record["height"]),
+                crops,
+                algorithm=record["algorithm"],
             )
             if total > STARS_MAX_VISITS:
                 raise ProjectError("Combined Stars review exceeds 100 million work visits")
@@ -552,6 +568,7 @@ def load_native_stars(
         settings,
         size,
         [[0, 0, width, height]] if crops is None else crops,
+        algorithm=record["algorithm"],
         retained_bytes=retained,
         additional_native_bytes=additional_native_bytes
         + (width * height if protection is None else 0),
@@ -591,13 +608,19 @@ def compose_native_result(
                 settings,
                 stars.native_size_wh,
                 stars.native_viewport(),
+                algorithm=stars.algorithm,
                 retained_bytes=foreground.nbytes + stars.alpha16.nbytes + stars.protection.nbytes,
             )
             if settings is not stars.settings:
                 x, y = stars.origin_xy
                 w, h = stars.size_wh
                 stars = StarsOperands(
-                    settings, stars.catalog, stars.native_size_wh, stars.alpha16, stars.protection
+                    settings,
+                    stars.catalog,
+                    stars.native_size_wh,
+                    stars.alpha16,
+                    stars.protection,
+                    algorithm=stars.algorithm,
                 ).crop(x, y, x + w, y + h)
             selected = apply_native_relief(foreground, stars)
 
@@ -950,6 +973,7 @@ WISPY_VAPOR_EXPORT_VERSION = "requested-result-v9"
 CLOUD_EXPORT_VERSION = "requested-result-v10"
 STARS_EXPORT_VERSION = "requested-result-v11"
 RIM_EXPORT_VERSION = "requested-result-v12"
+SUBJECT_STARS_EXPORT_VERSION = "requested-result-v13"
 _RIM_DELIVERY_ROLES = {
     "rim_settings.json": (RIM_SETTINGS_ROLE, "settings_sha256"),
     "rim_area.json": (RIM_AREA_ROLE, "area_sha256"),
@@ -1023,7 +1047,7 @@ def _export_execution_identity() -> dict[str, Any]:
     }
 
 
-_STARS_NOTES = """Stars uses linear-srgb-continuous-stars-depth-relief-v1. Use the saved numerical runtime.
+_STARS_RENDER_NOTES = """Use the saved numerical runtime.
 Freeze the spatial-fade amount q from selected pre-relief foreground_rgb16.tif. For Result only,
 use integer native (x,y) for each oval. Rotate its offset into principal axes and divide by the
 two radii. For elliptical radius r, z=clip((1-r)/softness,0,1), weight=z*z*(3-2*z).
@@ -1045,8 +1069,28 @@ thereafter. Near contributes four accents (2+3*u2,.04+.06*u3) and far twelve
 g(d,s)=max(exp(-d*d/(2*s*s))-exp(-4.5),0)/(1-exp(-4.5)) on |d|<3*s, zero outside.
 Use the separable product and integrate each axis between the clipped pixel/support edges
 with erf, dividing by the full footprint area. Base indices 0,64,128 use 0.8 core plus 0.1 each
-at sigmas (3s,0.16s) and (0.16s,3s). Far integrates each native cell multiplied by
-(1-alpha16/65535); near and base ignore alpha. Multiply each point mean by intrinsic intensity,
+at sigmas (3s,0.16s) and (0.16s,3s). """
+
+_STARS_LEGACY_VISIBILITY_NOTES = """Far integrates each native cell multiplied by
+(1-alpha16/65535); near and base ignore alpha. """
+
+_STARS_SUBJECT_VISIBILITY_NOTES = """Far retains its native-cell alpha occlusion.
+Base stars and Near accents also use the full native alpha. Estimate area from the mean
+alpha/65535 at up to 128 midpoint samples per axis, multiplied by W*H. With no estimated
+area, skip foreground glints. Otherwise take R=max(1,0.4*sqrt(area/pi)) native pixels.
+For centres with positive alpha, sample eight equal-area rings at R*sqrt((j+0.5)/8) with
+32 directions per ring, using angle 2*pi*(k+(j%2)/2)/32. Floor the offset point to select a
+native alpha cell and clamp it to the source. Let c be mean coverage and b be the length of
+the sum of coverage-weighted unit directions divided by total coverage (zero if empty).
+With S(t)=z*z*(3-2*z) and z=clip(t,0,1), retain a foreground fraction g=centre alpha/65535
+when hash channel 4 is strictly below 0.01+0.69*S((0.85-c)/0.50)*S((b-0.20)/0.59).
+Otherwise g=0. Integrate (1-g)*(1-alpha16/65535) times the original profile over each native
+cell. Add g times a compact core and halo with sigmas s and 3s. Their peak weights are
+0.8*H and (0.2/9)*H, with H=sum(original weight*sx*sy/s**2). This preserves the integrated
+energy before clipping. Count still selects the same prefix. Apply the same hard locks to both.
+"""
+
+_STARS_COMPOSITION_NOTES = """Multiply each point mean by intrinsic intensity,
 Amount and, for near/far, Depth. In ascending base, near, far order compute e=1-product(1-e_i).
 Screen once in linear sRGB: F+(1-F)*e. Encode and round once to RGB16. Zero emission and locks
 preserve incoming RGB16 exactly. RGB8 retains the underlying backdrop-dither policy.
@@ -1061,7 +1105,7 @@ sub-native footprints. A categorical lock anywhere in the optical or contributin
 support blocks both changes. Integer native placement uses the exact aligned lock.
 """
 
-_STARS_NATIVE_REPLAY = """To replay an editable native folder with the matching Blackmask/runtime, run this Python
+_STARS_NATIVE_REPLAY_START = """To replay an editable native folder with the matching Blackmask/runtime, run this Python
 from that folder. The result variable receives a new RGB16 array using only native operands.
 
 BEGIN PYTHON REPLAY
@@ -1120,7 +1164,9 @@ value = settings("stars_settings.json")
 stars = None
 if stars_active(value):
     stars = StarsOperands(value, make_star_catalog(value["seed"], size), size, alpha,
-                          plane("stars_hard_protection.png"))
+                          plane("stars_hard_protection.png")"""
+
+_STARS_NATIVE_REPLAY_END = """)
 result = compose_native_result(foreground, alpha, weight, opacity, background16=lit,
                                display_background16=shown, spatial_fade=spatial,
                                fade_background16=base, cloud=cloud, mist=mist, stars=stars)
@@ -1315,9 +1361,16 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
         elif mode in {"match-series", "saved-placement"}:
             text += "Use the frozen series layout and companion Mist maps and settings. Project native clearance through the saved sampling geometry, including fully clear samples within the Lanczos support. Sample and taper the versioned Mist field at output pixel centres.\n"
     if "stars" in record:
-        text += _STARS_NOTES
+        algorithm = validate_stars_algorithm(record["stars"]["algorithm"])
+        subject_aware = algorithm == SUBJECT_STARS_ALGORITHM
+        text += f"Stars uses {algorithm}. " + _STARS_RENDER_NOTES
+        text += _STARS_SUBJECT_VISIBILITY_NOTES if subject_aware else _STARS_LEGACY_VISIBILITY_NOTES
+        text += _STARS_COMPOSITION_NOTES
         if mode == "native" and "editable" in record["requested_variants"]:
-            text += _STARS_NATIVE_REPLAY
+            text += _STARS_NATIVE_REPLAY_START
+            if subject_aware:
+                text += ', algorithm=record["stars"]["algorithm"]'
+            text += _STARS_NATIVE_REPLAY_END
     if has_rim:
         text += (
             "\nRim Light uses linear-srgb-selective-rim-v1. The selected native foreground "
@@ -1972,11 +2025,17 @@ def export_project(
 
 
 def _delivery_version(manifest: dict[str, Any]) -> str:
+    stars = manifest.get("stars")
+    if (
+        stars is not None
+        and validate_stars_algorithm(stars["algorithm"]) == SUBJECT_STARS_ALGORITHM
+    ):
+        return SUBJECT_STARS_EXPORT_VERSION
     if "rim_light" in manifest:
         return RIM_EXPORT_VERSION
     from .mist import VAPOR_ALGORITHM, WISPY_VAPOR_ALGORITHM
 
-    if "stars" in manifest:
+    if stars is not None:
         return STARS_EXPORT_VERSION
     if "cloud" in manifest:
         return CLOUD_EXPORT_VERSION
@@ -2294,12 +2353,19 @@ def _delivery_request_record(
             "record_sha256": digest(_json_bytes(stars)),
         }
         record["pre_relief_pixel_sha256"] = selected_digest
-        record["stars_compositing_chain"] = list(_STARS_CHAIN)
+        subject_aware = stars["algorithm"] == SUBJECT_STARS_ALGORITHM
+        particle_stage = "stars-subject-aware-base-near-far" if subject_aware else _STARS_CHAIN[-1]
+        record["stars_compositing_chain"] = [*_STARS_CHAIN[:-1], particle_stage]
         record["encoding"]["packages"]["scipy"] = importlib.metadata.version("scipy")
         if mode == "native":
             record["result_compositing"] += (
                 " Freeze spatial q from selected pre-relief F, then substitute Stars-relieved "
-                "subject RGB for F in composition. Apply base/near/far Stars after Cloud and Mist."
+                "subject RGB for F in composition."
+            )
+            record["result_compositing"] += (
+                " Apply subject-aware Stars after Cloud and Mist."
+                if subject_aware
+                else " Apply base/near/far Stars after Cloud and Mist."
             )
     if mode == "saved-placement":
         record["label"] = "Draft placed Result" if draft else "Placed Result of accepted revision"
@@ -2443,6 +2509,7 @@ def _preflight_delivery_stars(
     size: tuple[int, int],
     sampling: SeriesSamplingPlan | None,
     *,
+    algorithm: str = STARS_ALGORITHM,
     retained_bytes: int,
     needs_native_companion: bool,
 ) -> None:
@@ -2454,13 +2521,14 @@ def _preflight_delivery_stars(
         from .series_framing import preflight_series_stars
 
         projected_visits = preflight_series_stars(
-            sampling, size, settings, retained_bytes=retained_bytes
+            sampling, size, settings, algorithm=algorithm, retained_bytes=retained_bytes
         ).estimate.total_visits
     if needs_native_companion:
         native_visits = preflight_native_stars(
             settings,
             size,
             StarViewport(size, (0, 0), (1, 1)),
+            algorithm=algorithm,
             retained_bytes=retained_bytes,
             additional_native_bytes=size[0] * size[1],
         )
@@ -2645,6 +2713,7 @@ def _export_delivery(
             manifest["stars"]["settings"],
             size,
             sampling,
+            algorithm=manifest["stars"]["algorithm"],
             retained_bytes=base.nbytes + alpha.nbytes,
             needs_native_companion=native_record is not None and binding is None,
         )

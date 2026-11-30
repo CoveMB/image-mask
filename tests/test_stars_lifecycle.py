@@ -24,6 +24,8 @@ from blackmask.project import ProjectError, _json_bytes, digest, read_project, r
 from blackmask.stars_store import stars_settings_from_recipe, stars_settings_to_recipe
 from blackmask.viewer import ReviewServer
 
+V2 = "linear-srgb-subject-aware-stars-v2"
+
 
 def stars_request(project, config=None, *, disable=False, candidate=True):
     return request(
@@ -58,6 +60,65 @@ def pending_recipe(project, **changes):
     return pending
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_legacy_stars_apply_upgrades_on_explicit_apply_only(tmp_path, mixed):
+    from test_rim_light_project import rim_request
+    from test_stars_delivery import historical_stars
+
+    from blackmask.stars import STARS_ALGORITHM
+
+    project, capture = historical_stars(tmp_path, "v12" if mixed else "v11")
+    revision = capture["revision"]
+    old = capture["record"]["stars"]
+    developed = old["developed_id"]
+    assert read_revision(project, revision, developed)["stars"]["algorithm"] == STARS_ALGORITHM
+    if mixed:
+        inherited = operations.apply_operation(project, rim_request(project, disable=True))
+        assert inherited["stars"] == old
+        assert (
+            inherited["effects_reuse"]["execution"]["version"] == "validated-effects-v14-rim-light"
+        )
+    off = operations.apply_operation(project, stars_request(project, disable=True))
+    assert off["stars"]["algorithm"] == STARS_ALGORITHM and not off["stars"]["settings"]["enabled"]
+    new = operations.apply_operation(project, stars_request(project, old["settings"]))
+    assert new["revision"] != revision and new["stars"]["algorithm"] == V2
+    assert new["stars"]["settings"] == old["settings"]
+    assert new["effects_reuse"]["inputs"]["stars_algorithm"] == V2
+    assert new["effects_reuse"]["execution"]["version"] == "validated-effects-v15-subject-stars"
+    if mixed:
+        execution = new["effects_reuse"]["execution"]["algorithms"]
+        assert execution["rim_light"] == new["rim_light"]["algorithm"]
+    repeat = operations.apply_operation(project, stars_request(project, old["settings"]))
+    assert repeat["reused"] and repeat["revision"] == new["revision"]
+    rebuilt = operations.apply_operation(project, rim_request(project))
+    assert rebuilt["stars"] == new["stars"] and "rim_light" in rebuilt
+    assert rebuilt["effects_reuse"]["execution"]["version"] == "validated-effects-v15-subject-stars"
+    assert read_revision(project, revision, developed)["stars"] == old
+
+
+def test_new_stars_witness_survives_missing_runtime_and_prevents_substitution(
+    tmp_path, monkeypatch
+):
+    from blackmask import effects
+    from blackmask.stars import STARS_ALGORITHM
+
+    monkeypatch.setattr(effects, "_effects_execution_identity", lambda: None)
+    project, _, base = fixture_project(tmp_path)
+    value = settings(enabled=False)
+    first = operations.apply_operation(project, stars_request(project, value))
+    assert first["stars"]["algorithm"] == V2
+    assert first["effects_reuse"]["execution"] is None
+    assert first["effects_reuse"]["inputs"]["stars_algorithm"] == V2
+    next_apply = operations.apply_operation(project, stars_request(project, value))
+    assert not next_apply["reused"] and next_apply["revision"] != first["revision"]
+    path = project / "revisions" / next_apply["revision"] / "manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["stars"]["algorithm"] = STARS_ALGORITHM
+    path.write_bytes(_json_bytes(manifest))
+    with pytest.raises(ProjectError, match="Stars algorithm"):
+        read_revision(project, next_apply["revision"], base["developed_id"])
+
+
 def test_apply_disable_repeat_restore_recovery(tmp_path):
     project, _, base = fixture_project(tmp_path)
     master = (tmp_path / "source.tif").read_bytes()
@@ -70,7 +131,7 @@ def test_apply_disable_repeat_restore_recovery(tmp_path):
         )
     identity = first["effects_reuse"]
     assert identity["request"]["stars"]["settings"] == config
-    assert identity["execution"]["version"] == "validated-effects-v13-stars"
+    assert identity["execution"]["version"] == "validated-effects-v15-subject-stars"
     assert identity["execution"]["algorithms"]["stars"] == first["stars"]["algorithm"]
     assert "scipy" in identity["execution"]["packages"]
     current = read_revision(project, first["revision"], base["developed_id"])
@@ -206,7 +267,7 @@ def test_unrelated_pending_state_survives(tmp_path):
     pending_recipe(project, stars=stars_settings_to_recipe(draft))
     cloud = operations.apply_operation(project, cloud_request(project))
     assert cloud["stars"] == first["stars"]
-    assert cloud["effects_reuse"]["execution"]["version"] == "validated-effects-v13-stars"
+    assert cloud["effects_reuse"]["execution"]["version"] == "validated-effects-v15-subject-stars"
     assert (
         stars_settings_from_recipe(
             tomllib.loads((project / "recipe.toml").read_text())["stars"], SIZE
@@ -480,7 +541,7 @@ def test_native_review_parent_uses_bound_request_through_bounded_reader(
         edit_file(directory, manifest, "request.json", raw + b" " * 2_000_005)
         save_manifest(directory, manifest)
     elif hint == "contradictory":
-        manifest["effects_reuse"] = {"request": {"background": {}}}
+        manifest["effects_reuse"]["request"] = {"background": {}}
         save_manifest(directory, manifest)
     validated = read_revision(project, manifest["revision"], manifest["developed_id"])
     request_path = directory / "request.json"

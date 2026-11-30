@@ -11,8 +11,16 @@ from scipy.special import erf
 from .exposure import linear_to_rgb16, srgb_to_linear
 from .pixel_math import coordinate_hash32
 from .project import ProjectError
+from .stars_subject import (
+    BASE_STAR_SALT,
+    NEAR_STAR_SALT,
+    PLACEMENT_SCRATCH_BYTES,
+    subject_placement_visits,
+    subject_star_fractions,
+)
 
 STARS_ALGORITHM = "linear-srgb-continuous-stars-depth-relief-v1"
+SUBJECT_STARS_ALGORITHM = "linear-srgb-subject-aware-stars-v2"
 STARS_TILE_SIZE = 512
 STARS_MAX_VISITS = 100_000_000
 _MAX_EXTRA = 512 * 2**20
@@ -27,6 +35,15 @@ type Bounds = tuple[int, int, int, int]
 type Size = tuple[int, int]
 type Pair = tuple[float, float]
 type SubjectFilterBounds = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+
+
+def validate_stars_algorithm(algorithm: Any) -> str:
+    if not isinstance(algorithm, str) or algorithm not in (
+        STARS_ALGORITHM,
+        SUBJECT_STARS_ALGORITHM,
+    ):
+        raise ProjectError("Unknown Stars algorithm")
+    return algorithm
 
 
 def _size(value: Size) -> Size:
@@ -139,6 +156,11 @@ def particles_active(settings: StarsSettings) -> bool:
     return bool(settings["enabled"] and settings["star_count"] and settings["amount"])
 
 
+def depth_active(settings: StarsSettings, domain: str) -> bool:
+    depth = settings["depth"]
+    return bool(depth["amount"] and depth["placement"] in (domain, "both"))
+
+
 def relief_active(settings: StarsSettings) -> bool:
     return bool(settings["enabled"] and settings["relief"]["enabled"])
 
@@ -249,8 +271,8 @@ def make_star_catalog(seed: int, native_size_wh: Size) -> StarCatalog:
         return StarDomain(x, y, s, a, rays)
 
     return StarCatalog(
-        domain(8192, 0x53544152, (0.4, 0.5), (0.4, 0.6)),
-        domain(4, 0x4E454152, (2, 3), (0.04, 0.06)),
+        domain(8192, BASE_STAR_SALT, (0.4, 0.5), (0.4, 0.6)),
+        domain(4, NEAR_STAR_SALT, (2, 3), (0.04, 0.06)),
         domain(12, 0x46415221, (0.75, 1.25), (0.08, 0.12)),
         seed,
         (w, h),
@@ -265,9 +287,11 @@ class StarsOperands:
     alpha16: np.ndarray
     protection: np.ndarray
     origin_xy: Size = (0, 0)
+    algorithm: str = field(default=STARS_ALGORITHM, kw_only=True)
     size_wh: Size = field(init=False)
 
     def __post_init__(self) -> None:
+        validate_stars_algorithm(self.algorithm)
         size = _size(self.native_size_wh)
         settings = validate_stars_settings(self.settings, size)
         if (
@@ -304,6 +328,7 @@ class StarsOperands:
             self.alpha16,
             self.protection,
             (ox + x0, oy + y0),
+            algorithm=self.algorithm,
         )
         object.__setattr__(crop, "size_wh", (x1 - x0, y1 - y0))
         return crop
@@ -332,17 +357,27 @@ class _Point(NamedTuple):
     intrinsic: float
     ray: bool
     far: bool
+    foreground_fraction: float = 0.0
 
 
-def _active_points(settings: StarsSettings, catalog: StarCatalog) -> Iterator[_Point]:
+def _active_points(
+    settings: StarsSettings,
+    catalog: StarCatalog,
+    foreground_fractions: tuple[np.ndarray, np.ndarray] | None = None,
+) -> Iterator[_Point]:
     if not particles_active(settings):
         return
     depth = settings["depth"]
     for name, domain in (("base", catalog.base), ("near", catalog.near), ("far", catalog.far)):
-        if name != "base" and (depth["amount"] == 0 or depth["placement"] not in (name, "both")):
+        if name != "base" and not depth_active(settings, name):
             continue
         count = settings["star_count"] if name == "base" else len(domain.x)
         strength = 1.0 if name == "base" else depth["amount"]
+        fractions = (
+            None
+            if foreground_fractions is None or name == "far"
+            else foreground_fractions[0 if name == "base" else 1]
+        )
         for i in range(count):
             yield _Point(
                 float(domain.x[i]),
@@ -351,6 +386,7 @@ def _active_points(settings: StarsSettings, catalog: StarCatalog) -> Iterator[_P
                 float(domain.intrinsic[i]) * strength,
                 bool(domain.ray[i]),
                 name == "far",
+                0.0 if fractions is None else float(fractions[i]),
             )
 
 
@@ -541,6 +577,16 @@ def _components(p: _Point) -> tuple[tuple[float, float, float], ...]:
     return ((1.0, s, s),)
 
 
+def _foreground_components(p: _Point) -> tuple[tuple[float, float, float], ...]:
+    s = p.sigma
+    mass = sum(weight * sx * sy / (s * s) for weight, sx, sy in _components(p))
+    return ((0.8 * mass, s, s), ((0.2 / 9) * mass, 3 * s, 3 * s))
+
+
+def _point_extent(p: _Point, foreground_possible: bool) -> float:
+    return p.sigma * (3 if foreground_possible or p.ray else 1)
+
+
 def _component_bounds(
     p: _Point, sx: float, sy: float, size: Size
 ) -> tuple[float, float, float, float]:
@@ -561,6 +607,7 @@ class StarsResourceEstimate:
     alpha_intersections: int
     relief_cell_visits: int
     lock_pixel_visits: int
+    placement_visits: int = 0
 
     @property
     def total_visits(self) -> int:
@@ -569,6 +616,7 @@ class StarsResourceEstimate:
             + self.alpha_intersections
             + self.relief_cell_visits
             + self.lock_pixel_visits
+            + self.placement_visits
         )
 
 
@@ -602,11 +650,14 @@ def _estimate(
     additional: int,
     catalog: StarCatalog | None,
     relief_sampling: Literal["area", "native-sample"] = "area",
+    *,
+    algorithm: str = STARS_ALGORITHM,
 ) -> tuple[StarsResourceEstimate, StarLockFootprints | None]:
     if any(type(n) is not int or n < 0 for n in (retained, additional)):
         raise ProjectError("Stars resource inputs must be nonnegative byte counts")
     if relief_sampling not in ("area", "native-sample"):
         raise ProjectError("Unknown Stars relief sampling mode")
+    subject_aware = validate_stars_algorithm(algorithm) == SUBJECT_STARS_ALGORITHM
     active = stars_active(settings)
     # Cap colour/weight/integration scratch independently of output frame size.
     # Reserve catalog construction and Python sparse point/rectangle/bucket metadata.
@@ -631,18 +682,30 @@ def _estimate(
         metadata = 2**20
         if particles_active(settings):
             metadata += (settings["star_count"] + 16) * 1024
+            if subject_aware:
+                metadata += PLACEMENT_SCRATCH_BYTES
         extra = additional + scratch + metadata + tile_pixels * 512
     else:
         scratch = _FILTER_VALIDATION_SCRATCH if subject is not None else 0
         extra = additional + scratch
     if extra > _MAX_EXTRA:
         raise ProjectError("Stars incremental memory exceeds 512 MiB")
-    profile = alpha = relief = locks = 0
+    profile = alpha = relief = locks = placement = 0
     axes = None
     if active:
         axes = star_lock_footprints(size, viewport, subject_filter_bounds=subject)
 
-        def charge(rect: tuple[float, float, float, float], kind: str) -> None:
+        def check_visits() -> None:
+            if profile + alpha + relief + locks + placement > STARS_MAX_VISITS:
+                raise ProjectError("Stars projection exceeds 100 million work visits")
+
+        def charge(
+            rect: tuple[float, float, float, float],
+            kind: str,
+            *,
+            profile_passes: int = 1,
+            check_locks: bool = True,
+        ) -> None:
             nonlocal profile, alpha, relief, locks
             assert axes is not None
             b = _output_bounds(axes, rect)
@@ -650,30 +713,41 @@ def _estimate(
             if x1 <= x0 or y1 <= y0:
                 return
             if kind != "relief":
-                profile += (x1 - x0) * (y1 - y0)
-            if kind == "far" or (kind == "relief" and relief_sampling == "area"):
+                profile += (x1 - x0) * (y1 - y0) * profile_passes
+            if kind in ("far", "rear") or (kind == "relief" and relief_sampling == "area"):
                 cells = axes.x.cells(x0, x1, rect[0], rect[2]) * axes.y.cells(
                     y0, y1, rect[1], rect[3]
                 )
-                if kind == "far":
-                    alpha += cells
-                else:
+                if kind == "relief":
                     relief += cells
-            locks += _lock_visits(axes, b)
-            if profile + alpha + relief + locks > STARS_MAX_VISITS:
-                raise ProjectError("Stars projection exceeds 100 million work visits")
+                else:
+                    # Rear components also test the exact full-clear bypass.
+                    alpha += cells * (2 if kind == "rear" else 1)
+            if check_locks:
+                locks += _lock_visits(axes, b)
+            check_visits()
 
         if particles_active(settings):
             catalog = catalog or make_star_catalog(settings["seed"], size)
+            if subject_aware:
+                placement = subject_placement_visits(catalog, settings)
+                check_visits()
             for p in _active_points(settings, catalog):
+                rear = subject_aware and not p.far
+                kind = "rear" if rear else "far" if p.far else "base"
                 for _, sx, sy in _components(p):
-                    charge(_component_bounds(p, sx, sy, size), "far" if p.far else "base")
+                    charge(_component_bounds(p, sx, sy, size), kind, check_locks=not rear)
+                if rear:
+                    s = _point_extent(p, True)
+                    # The halo bounds the union for accumulation and lock checks.
+                    charge(_component_bounds(p, s, s, size), "base", profile_passes=2)
+                    charge(_component_bounds(p, p.sigma, p.sigma, size), "base", check_locks=False)
         for oval in _active_ovals(settings):
             charge(oval_native_bounds(oval, size), "relief")
     else:
         _validate_subject_bounds(size, viewport, subject)
     return StarsResourceEstimate(
-        extra, retained + extra, scratch, profile, alpha, relief, locks
+        extra, retained + extra, scratch, profile, alpha, relief, locks, placement
     ), axes
 
 
@@ -686,6 +760,7 @@ def estimate_stars_resources(
     retained_bytes: int = 0,
     additional_native_bytes: int = 0,
     relief_sampling: Literal["area", "native-sample"] = "area",
+    algorithm: str = STARS_ALGORITHM,
 ) -> StarsResourceEstimate:
     """A pre-relieved native sample needs projected lock checks but no oval integration."""
     settings = validate_stars_settings(settings, native_size_wh)
@@ -698,6 +773,7 @@ def estimate_stars_resources(
         additional_native_bytes,
         None,
         relief_sampling,
+        algorithm=algorithm,
     )[0]
 
 
@@ -725,19 +801,23 @@ def _interval_integral(lo: np.ndarray, hi: np.ndarray, center: float, sigma: flo
     return np.clip(mass, 0.0, length)
 
 
-def _far_mean(
+def _visibility_mean(
     point: _Point,
     alpha: np.ndarray,
     xedge: np.ndarray,
     yedge: np.ndarray,
     step: Pair,
     profile: np.ndarray,
+    sigma_x: float,
+    sigma_y: float,
+    *,
+    preserve_clear: bool,
 ) -> np.ndarray:
     sx, sy = step
-    x0 = np.maximum(xedge[:-1], point.x - 3 * point.sigma)
-    x1 = np.minimum(xedge[1:], point.x + 3 * point.sigma)
-    y0 = np.maximum(yedge[:-1], point.y - 3 * point.sigma)
-    y1 = np.minimum(yedge[1:], point.y + 3 * point.sigma)
+    x0 = np.maximum(xedge[:-1], point.x - 3 * sigma_x)
+    x1 = np.minimum(xedge[1:], point.x + 3 * sigma_x)
+    y0 = np.maximum(yedge[:-1], point.y - 3 * sigma_y)
+    y1 = np.minimum(yedge[1:], point.y + 3 * sigma_y)
     xl, xr = np.floor(x0).astype(int), np.ceil(x1).astype(int)
     yl, yr = np.floor(y0).astype(int), np.ceil(y1).astype(int)
     if np.all(xr - xl == 1) and np.all(yr - yl == 1):
@@ -746,11 +826,12 @@ def _far_mean(
     result = np.zeros_like(profile)
     for j, (ya, yb) in enumerate(zip(yl, yr, strict=True)):
         for i, (xa, xb) in enumerate(zip(xl, xr, strict=True)):
+            clear = preserve_clear
             for top in range(ya, yb, STARS_TILE_SIZE):
                 rows = np.arange(top, min(yb, top + STARS_TILE_SIZE))
                 wy = (
                     _interval_integral(
-                        np.maximum(rows, y0[j]), np.minimum(rows + 1, y1[j]), point.y, point.sigma
+                        np.maximum(rows, y0[j]), np.minimum(rows + 1, y1[j]), point.y, sigma_y
                     )
                     / sy
                 )
@@ -761,12 +842,15 @@ def _far_mean(
                             np.maximum(cols, x0[i]),
                             np.minimum(cols + 1, x1[i]),
                             point.x,
-                            point.sigma,
+                            sigma_x,
                         )
                         / sx
                     )
                     cells = alpha[top : top + len(rows), left : left + len(cols)]
+                    clear = clear and not cells.any()
                     result[j, i] += np.einsum("i,ij,j->", wy, 1.0 - cells / 65535.0, wx)
+            if clear:
+                result[j, i] = profile[j, i]
     return result
 
 
@@ -778,15 +862,31 @@ def _component_mean(
     sy: float,
     step: Pair,
     alpha16: np.ndarray | None,
+    subject_rear: bool = False,
 ) -> np.ndarray:
     horizontal = _interval_integral(xx[:-1], xx[1:], p.x, sx) / step[0]
     vertical = _interval_integral(yy[:-1], yy[1:], p.y, sy) / step[1]
     profile = vertical[:, None] * horizontal
-    if p.far:
+    if p.far or subject_rear:
         if alpha16 is None:
-            raise ProjectError("Far Stars need full native alpha")
-        return _far_mean(p, alpha16, xx, yy, step, profile)
+            raise ProjectError("Occluded Stars need full native alpha")
+        return _visibility_mean(
+            p, alpha16, xx, yy, step, profile, sx, sy, preserve_clear=subject_rear
+        )
     return profile
+
+
+def _point_profiles(
+    point: _Point, subject_aware: bool
+) -> Iterator[tuple[float, float, float, bool]]:
+    rear = subject_aware and not point.far
+    foreground = point.foreground_fraction if rear else 0.0
+    if foreground < 1:
+        for weight, sx, sy in _components(point):
+            yield weight * (1 - foreground), sx, sy, rear
+    if foreground:
+        for weight, sx, sy in _foreground_components(point):
+            yield weight * foreground, sx, sy, False
 
 
 def _point_mean(
@@ -795,6 +895,8 @@ def _point_mean(
     bounds: Bounds,
     native_size_wh: Size,
     alpha16: np.ndarray | None,
+    *,
+    subject_aware: bool = False,
 ) -> np.ndarray:
     x0, y0, x1, y1 = bounds
     ox, oy = viewport.native_origin_xy
@@ -802,7 +904,7 @@ def _point_mean(
     x = np.clip(ox + np.arange(x0, x1 + 1) * dx, 0, native_size_wh[0])
     y = np.clip(oy + np.arange(y0, y1 + 1) * dy, 0, native_size_wh[1])
     result = np.zeros((y1 - y0, x1 - x0), np.float64)
-    for weight, sx, sy in _components(p):
+    for weight, sx, sy, subject_rear in _point_profiles(p, subject_aware):
         left, top, right, bottom = _component_bounds(p, sx, sy, native_size_wh)
         if left >= right or top >= bottom:
             continue
@@ -814,7 +916,9 @@ def _point_mean(
         if b <= a or d <= c:
             continue
         xx, yy = x[a : b + 1], y[c : d + 1]
-        component = _component_mean(p, xx, yy, sx, sy, viewport.native_step_xy, alpha16)
+        component = _component_mean(
+            p, xx, yy, sx, sy, viewport.native_step_xy, alpha16, subject_rear
+        )
         result[c:d, a:b] += weight * component
     return np.clip(result, 0.0, 1.0)
 
@@ -831,7 +935,14 @@ def _particle_tile(
     transmission = np.ones((y1 - y0, x1 - x0), np.float64)
     for p, (left, top, right, bottom) in points:
         l, t, r, b = max(left, x0), max(top, y0), min(right, x1), min(bottom, y1)
-        mean = _point_mean(p, viewport, (l, t, r, b), operands.native_size_wh, operands.alpha16)
+        mean = _point_mean(
+            p,
+            viewport,
+            (l, t, r, b),
+            operands.native_size_wh,
+            operands.alpha16,
+            subject_aware=operands.algorithm == SUBJECT_STARS_ALGORITHM,
+        )
         transmission[t - y0 : b - y0, l - x0 : r - x0] *= (
             1.0 - (operands.settings["amount"] * p.intrinsic) * mean
         )
@@ -868,12 +979,24 @@ def blend_stars_into_result(
         _validate_subject_bounds(operands.native_size_wh, viewport, subject_filter_bounds)
         return owned_rgb16
     _, axes = _estimate(
-        settings, operands.native_size_wh, viewport, subject_filter_bounds, 0, 0, operands.catalog
+        settings,
+        operands.native_size_wh,
+        viewport,
+        subject_filter_bounds,
+        0,
+        0,
+        operands.catalog,
+        algorithm=operands.algorithm,
     )
     assert axes is not None
+    fractions = (
+        subject_star_fractions(operands.alpha16, operands.catalog, settings)
+        if operands.algorithm == SUBJECT_STARS_ALGORITHM
+        else None
+    )
     entries = []
-    for p in _active_points(settings, operands.catalog):
-        s = p.sigma * (3 if p.ray else 1)
+    for p in _active_points(settings, operands.catalog, fractions):
+        s = _point_extent(p, p.foreground_fraction > 0)
         rect = _output_bounds(axes, _component_bounds(p, s, s, operands.native_size_wh))
         if rect[2] > rect[0] and rect[3] > rect[1]:
             entries.append((p, rect))

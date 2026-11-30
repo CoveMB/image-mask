@@ -687,6 +687,7 @@ class ReviewServer(ThreadingHTTPServer):
                     validate_stars_settings(stars["settings"], native_wh),
                     native_wh,
                     StarViewport((width, height), (x0, y0), (1, 1)),
+                    algorithm=stars["algorithm"],
                 )
             if estimated_peak_bytes > _PATTERN_PREVIEW_MAX_BYTES:
                 raise ValueError(

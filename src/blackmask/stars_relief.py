@@ -110,6 +110,7 @@ def apply_native_relief(foreground16: np.ndarray, operands: StarsOperands) -> np
         dict(operands.settings, star_count=0),
         operands.native_size_wh,
         viewport,
+        algorithm=operands.algorithm,
         additional_native_bytes=foreground16.nbytes,
     )
     footprints = star_lock_footprints(operands.native_size_wh, viewport)
