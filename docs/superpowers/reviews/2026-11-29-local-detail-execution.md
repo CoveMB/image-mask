@@ -6,9 +6,8 @@ Scope: [Local Texture and Local Exposure plan](../plans/2026-11-28-local-detail.
 and its [design](../specs/2026-11-28-local-detail-design.md).
 
 The supported-native engineering gate, bounded photo trials and editable
-delivery verification are complete. The author still needs to decide which
-photographic results to retain. The historical-view authoring fix below is
-the production change in this branch.
+delivery verification are complete. The historical-view authoring fix below
+is the production change in this branch.
 
 ## Baseline and scope
 
@@ -163,9 +162,7 @@ the saved review for `rev-012` reported:
 
 The flower's brightened surroundings made the hard edge around a protected
 spot visible. On the butterfly the lift gave little whole-frame benefit and
-brightened the noisy wing detail. The suggested disposition is OFF for both
-controls on both photos. The original OFF results and the ON comparisons are
-available for the author's decision.
+brightened the noisy wing detail.
 
 ### Saved area, comparison and replay
 
@@ -193,6 +190,15 @@ exact A16. Areas, support, hard protection, settings and pre-effect RGB16
 are retained separately. The private trial receipts hold the native crop
 coordinates, revision bindings and matching diagnostic files.
 
-The bounded trials found no further contract failure. PR #56 stays in draft
-for the author's photographic disposition. The author can review the local
-OFF and ON comparisons and identify the result to retain for each photo.
+### Author's decision and merge verification
+
+The author chose OFF for both controls on both photos. In each isolated copy,
+`rev-015` keeps Exposure at OFF / 0 EV and disables Texture. The RGB16
+foreground, complete A16 and full-frame Result preview match `rev-010`
+exactly. Both saved effect areas and the pending guidance are recoverable,
+and both copies retain their original acceptance pointers. The `rev-012`
+editable drafts remain available for comparison.
+
+GitHub's proposed merge `653489b` combined `main` at `45a8269` with PR #56
+at `17b3da9`. The six plan modules and the full viewer-page module passed
+**402 native tests** with zero failures or skips (195.81 seconds).
