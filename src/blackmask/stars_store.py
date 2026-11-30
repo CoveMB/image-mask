@@ -6,6 +6,7 @@ import json
 import math
 import re
 import sys
+import tempfile
 import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -514,16 +515,23 @@ def _large_json_tokens(characters: Iterator[str]) -> Iterator[str]:
 
 
 def _large_effect_request_keys(
-    stream: BinaryIO, prefix: bytes, expected_hash: str
+    stream: BinaryIO,
+    prefix: bytes,
+    expected_hash: str | None,
+    *,
+    snapshot: BinaryIO | None = None,
 ) -> frozenset[str]:
-    """Hash and classify the same bounded reads, including escaped and late top-level keys."""
-    checksum = hashlib.sha256()
+    """Classify bounded reads, optionally hashing or retaining the exact bytes."""
+    checksum = hashlib.sha256() if expected_hash is not None else None
     decoder = codecs.getincrementaldecoder(json.detect_encoding(prefix))(errors="surrogatepass")
 
     def decoded_chunks() -> Iterator[str]:
         data = prefix
         while data:
-            checksum.update(data)
+            if checksum is not None:
+                checksum.update(data)
+            if snapshot is not None:
+                snapshot.write(data)
             yield decoder.decode(data)
             data = stream.read(MAX_STARS_REQUEST_BYTES)
         yield decoder.decode(b"", final=True)
@@ -575,9 +583,23 @@ def _large_effect_request_keys(
                 stack.append("object-first" if token == "{" else "array-first")
             elif token not in ("scalar", "string") and token not in _REVIEW_EFFECT_KEYS:
                 raise ProjectError("Invalid saved request value")
-    if stack or checksum.hexdigest() != expected_hash:
+    if stack or (checksum is not None and checksum.hexdigest() != expected_hash):
         raise ProjectError("Incomplete or changed saved effects request")
     return frozenset(keys)
+
+
+def read_operation_request(path: Path) -> bytes:
+    """Reject oversized bounded effects before decoding the generic CLI envelope."""
+    with path.open("rb") as stream:
+        prefix = stream.read(MAX_STARS_REQUEST_BYTES + 1)
+        if len(prefix) <= MAX_STARS_REQUEST_BYTES:
+            return prefix
+        # Keep the originally classified bytes so a rewrite cannot turn the
+        # generic fallback into an unbounded read of a different request.
+        with tempfile.TemporaryFile() as snapshot:
+            _large_effect_request_keys(stream, prefix, None, snapshot=snapshot)
+            snapshot.seek(0)
+            return snapshot.read()
 
 
 def _read_retained_effect_request(

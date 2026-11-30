@@ -73,7 +73,7 @@ from .project import (
     revision_schema_for_effects,
 )
 from .repair import scalar16, validate_support
-from .rim_light import RIM_ALGORITHM, apply_rim
+from .rim_light import RIM_ALGORITHM, apply_rim, make_rim_weight
 from .rim_light_store import (
     RimRequest,
     parse_rim_request,
@@ -2407,6 +2407,20 @@ def run_effects(
             else alpha
         )
 
+    def recheck_snapshots() -> None:
+        for name, data in snapshots.items():
+            if saved_asset(project, name).read_bytes() != data:
+                raise ProjectError(f"Stale effects input: {name}")
+        if (
+            support_path is not None
+            and support_path.read_bytes() != support_bytes
+            or saved_asset(project, f"revisions/{parent}/manifest.json").read_bytes()
+            != parent_bytes
+            or request_file
+            and read_request(request_file) != request_bytes
+        ):
+            raise ProjectError("Stale effects support/request/parent")
+
     def recheck():
         recheck_viewer_authoring()
         for path, data in sharpening_inputs.items():
@@ -2427,18 +2441,7 @@ def run_effects(
         for name, captured in request_inputs.items():
             if _input_file(project, operation[name]).read_bytes() != captured:
                 raise ProjectError("Stale effects referenced input")
-        for name, data in snapshots.items():
-            if saved_asset(project, name).read_bytes() != data:
-                raise ProjectError(f"Stale effects input: {name}")
-        if (
-            support_path is not None
-            and support_path.read_bytes() != support_bytes
-            or saved_asset(project, f"revisions/{parent}/manifest.json").read_bytes()
-            != parent_bytes
-            or request_file
-            and read_request(request_file) != request_bytes
-        ):
-            raise ProjectError("Stale effects support/request/parent")
+        recheck_snapshots()
         read_revision(project, parent, state["developed_id"])
         load_developed(project, state["developed_id"])
         for saved_revision, data in lock_dependencies.items():
@@ -2795,6 +2798,34 @@ def run_effects(
         + (0 if reduction16 is None else reduction16.nbytes)
         + 1024**2,
     )
+    rim_weight = None
+    if rim_request is not None and rim_request["action"] == "apply":
+        rim_inputs = [saved_asset(project, name) for name in snapshots]
+        rim_inputs.append(saved_asset(project, f"revisions/{parent}/manifest.json"))
+        if request_file is not None:
+            rim_inputs.append(request_file)
+        rim_signatures = {path: _file_signature(path) for path in rim_inputs}
+
+        def rim_cancelled() -> bool:
+            try:
+                return any(
+                    _file_signature(path) != signature for path, signature in rim_signatures.items()
+                )
+            except OSError:
+                return True
+
+        # Signatures guard the build only after proving they represent the consumed bytes.
+        recheck_viewer_authoring()
+        recheck_snapshots()
+        rim_weight = make_rim_weight(
+            alpha,
+            hard_protection,
+            rim_request["settings"],
+            rim_request["area"],
+            cancel=rim_cancelled,
+        )
+        if rim_request["settings"]["enabled"] and not rim_weight.any():
+            raise ProjectError("No eligible rim in the authored strokes and light direction")
     revisions = saved_asset(project, "revisions")
     existing = [
         int(p.name[4:]) for p in revisions.iterdir() if re.fullmatch(r"rev-[0-9]{3,}", p.name)
@@ -3286,22 +3317,6 @@ def run_effects(
         current_alpha_role=ALPHA_ROLE,
         current_lock_role=PROTECTION_ROLE,
     )
-    rim_signatures: dict[Path, tuple[int, ...]] = {}
-    if rim_apply:
-        rim_inputs = [saved_asset(project, name) for name in snapshots]
-        rim_inputs.append(saved_asset(project, f"revisions/{parent}/manifest.json"))
-        if request_file is not None:
-            rim_inputs.append(request_file)
-        rim_signatures = {path: _file_signature(path) for path in rim_inputs}
-
-    def rim_cancelled() -> bool:
-        try:
-            return any(
-                _file_signature(path) != signature for path, signature in rim_signatures.items()
-            )
-        except OSError:
-            return True
-
     rim_record = stage_rim(
         project,
         parent,
@@ -3311,8 +3326,9 @@ def run_effects(
         rim_request,
         alpha_role=ALPHA_ROLE,
         lock_role=PROTECTION_ROLE,
-        cancel=rim_cancelled if rim_apply else None,
+        weight=rim_weight,
     )
+    del rim_weight
     rim_receipt_area = (
         read_rim_area(project, stage, {"rim_light": rim_record, "assets": assets})
         if rim_changed and rim_record is not None
@@ -3507,8 +3523,11 @@ def run_effects(
     compare_parent = (
         mist_changed or cloud_changed or stars_changed or pattern_changed or rim_changed
     )
+    before_stale = stale or (rim_changed and effects_stale(manifest))
     if compare_parent and not stale:
-        preflight_stars_review_product([[0, 0, width, height]], stars_record, parent_stars)
+        preflight_stars_review_product(
+            [[0, 0, width, height]], stars_record, None if before_stale else parent_stars
+        )
     review = write_revision_overview(
         stage / "review",
         source,
@@ -3577,9 +3596,7 @@ def run_effects(
     if compare_parent:
         before_options = dict(overview_options)
         before_foreground = appearance
-        before_stale = stale
         if rim_changed:
-            before_stale = stale or effects_stale(manifest)
             before_foreground, _, _ = saved_layers(
                 project, parent, state["developed_id"], effects_off=before_stale
             )

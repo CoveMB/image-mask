@@ -113,9 +113,11 @@ def test_failed_and_empty_rim_apply_preserve_state_and_pending_draft(tmp_path):
     state = read_project(project)
     output_root = project / "revisions"
     published = {path.name for path in output_root.glob("rev-*")}
+    stages = set(output_root.glob(".effects-*"))
     dark_side = rim_request(project, settings=dict(SETTINGS, light_direction_degrees=0.0))
     with pytest.raises(ProjectError, match="No eligible rim"):
         operations.apply_operation(project, dark_side)
+    assert set(output_root.glob(".effects-*")) == stages
     changed = rim_request(project, settings=dict(SETTINGS, amount=0.4))
     with (
         patch("blackmask.export.publish_artifacts", side_effect=OSError("synthetic interruption")),
@@ -406,3 +408,54 @@ def test_staged_rim_review_and_reopened_native_crop_agree(tmp_path):
     for call, rgb, alpha in ((after, new_rgb, new_alpha), (before, old_rgb, old_alpha)):
         np.testing.assert_array_equal(call.args[2], rgb)
         np.testing.assert_array_equal(call.args[3], alpha)
+
+
+def test_rim_apply_rechecks_consumed_draft_before_creating_stage(tmp_path, monkeypatch):
+    from blackmask import effects
+
+    project, _, _ = fixture_project(tmp_path)
+    existing = set((project / "revisions").iterdir())
+    state = (project / "state.json").read_bytes()
+    original = effects._reused_effects_result
+
+    def change_draft_after_consumption(*args, **kwargs):
+        result = original(*args, **kwargs)
+        recipe = project / "recipe.toml"
+        recipe.write_bytes(recipe.read_bytes() + b"\n# intervening draft\n")
+        return result
+
+    monkeypatch.setattr(effects, "_reused_effects_result", change_draft_after_consumption)
+    with pytest.raises(ProjectError, match="Stale effects input: recipe.toml"):
+        operations.apply_operation(project, rim_request(project))
+    assert set((project / "revisions").iterdir()) == existing
+    assert (project / "state.json").read_bytes() == state
+    assert (project / "recipe.toml").read_bytes().endswith(b"# intervening draft\n")
+
+
+def test_rim_rebuild_admits_only_rendered_stars_rows(tmp_path, monkeypatch):
+    import numpy as np
+    from test_stars_lifecycle import stars_request
+    from test_stars_project import settings
+
+    from blackmask import export
+    from blackmask.effects import stale_effect_names
+
+    project, _, _ = fixture_project(tmp_path)
+    stars = operations.apply_operation(
+        project, stars_request(project, dict(settings(lift=True, shade=True), star_count=0))
+    )
+    operations.apply_operation(project, rim_request(project))
+    prepared = repair_guides(project, [2, 1, 4, 3])
+    with patch.object(
+        StubSession,
+        "predict",
+        side_effect=lambda rgb, guide, device: (np.full(guide.shape, 0.75), {}),
+    ):
+        stale = run_repair(project, repair_request(project, prepared, [0, 0, *SIZE], [2, 1, 4, 3]))
+    assert stale_effect_names(stale) == ("Rim Light",)
+    visits = export.preflight_native_views(stars["stars"]["settings"], SIZE, [[0, 0, *SIZE]])
+    assert visits > 0
+    monkeypatch.setattr(export, "STARS_MAX_VISITS", visits)
+    rebuilt = operations.apply_operation(project, rim_request(project))
+    assert stale_effect_names(rebuilt) == ()
+    assert rebuilt["stars"]["settings"] == stars["stars"]["settings"]
