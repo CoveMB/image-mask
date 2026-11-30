@@ -376,6 +376,24 @@ accepted dependencies, failed stages or recovery material automatically.
   Acceptance stays separate. For missing or damaged saved assets, restore an
   intact backup. Keep both the presentation and its native editable companion.
 
+## Rim Light recovery
+
+- **No eligible rim** means the traces and direction had zero effective
+  support. Check the arrow, the saved matte and the selected silhouette at
+  native size. Trace a short edge facing the light and apply it again.
+- **STALE** means current alpha or hard protection differs from the saved
+  build-time inputs. Choose **Apply Rim Light** to rebuild in the complete
+  working view, or **Turn Rim Light OFF** to keep the frozen operands while
+  allowing acceptance and export.
+- After an interrupted Apply, reopen the complete working view and read the
+  saved Rim status. **Rebind pending Rim Light** requires unchanged source,
+  dimensions, saved Rim record, alpha and protection. **Reload saved Rim
+  Light** opens the saved settings and strokes.
+- Rim-bearing revisions require a schema-5 reader. Native editable v12
+  deliveries include frozen `rim_alpha16.png` and `rim_hard_protection.png`.
+  Use current `alpha16.png` for composition. Keep a framed native companion
+  alongside its primary. [Saved Rim Light contract](file-contract.md#saved-rim-light)
+
 ## Stars recovery
 
 - **Count or Amount is zero, but the Result still changes.** These controls
@@ -438,7 +456,7 @@ accepted dependencies, failed stages or recovery material automatically.
   to recipes. HTTP's separate 2 MB ceiling remains; unrelated generic CLI
   requests retain their previous policy.
 - **An older application cannot open the revision.** Stars, including OFF,
-  requires revision schema 4 support. A Stars delivery uses version 11 in both
+  requires revision schema 4 support. A Stars delivery without Rim uses version 11 in both
   version fields. Use the updated reader; do not strip a record, rewrite hashes
   or replace authoritative operands to make an old binary accept it.
 - **Saved Stars or editable delivery validation fails.** Keep the project and

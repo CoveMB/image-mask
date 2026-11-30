@@ -270,6 +270,152 @@ async function ready(){
     assert result.returncode == 0, result.stderr
 
 
+RIM_SETUP = r"""
+servedState.rim_defaults={enabled:false,amount:.35,width_px:2,light_direction_degrees:315};
+Object.assign(servedState.revisions[0],{alpha_sha256:'c'.repeat(64),hard_protection_sha256:'d'.repeat(64),
+ rim_light:null,rim_area:null});
+function authorRimPoints(text){
+ $('rimPoints').value=text;$('rimPoints').oninput();
+}
+async function addRimPoints(text){
+ $('rimStrokes').value='';$('rimStrokes').onchange();
+ authorRimPoints(text);await $('rimAddStroke').onclick();
+}
+function rimPublication(sent){
+ const last=servedState.revisions.at(-1), revision='rev-002', manifest='b'.repeat(64);
+ const area=structuredClone(sent.rim_light.area), settings=structuredClone(sent.rim_light.settings);
+ const record={schema_version:1,algorithm:'linear-srgb-selective-rim-v1',developed_id:sent.developed_id,
+  width:100,height:100,settings,stale:false,area_sha256:'e'.repeat(64),settings_sha256:'f'.repeat(64),
+  weight_sha256:'a'.repeat(64),alpha_sha256:last.alpha_sha256,protection_sha256:last.hard_protection_sha256};
+ servedState.revisions.push({...structuredClone(last),revision,revision_manifest_sha256:manifest,rim_light:record,rim_area:area});
+ servedState.working_revision=revision;
+ servedState.action={running:false,name:'effects',error:null,result:{revision,parent:sent.base_revision,reused:false,
+  developed_id:sent.developed_id,revision_manifest_sha256:manifest,base_manifest_sha256:sent.revision_manifest_sha256,
+  inputs_digest:sent.inputs_digest,rim_light:structuredClone(record),rim_area:structuredClone(area)}};
+}
+"""
+
+
+def test_rim_trace_keyboard_and_crop_pointer_publish_only_after_candidate_opt_in():
+    run_page(
+        RIM_SETUP
+        + r"""
+ await ready();
+ assert.equal($('rimEnabled').checked,false);assert.equal($('rimAmount').value,'35');
+ assert.equal($('rimWidth').value,'2');assert.equal($('rimDirection').value,'315');
+ $('rimEnabled').checked=true;$('rimEnabled').oninput();assert($('rimApply').disabled);
+ await $('rimTrace').onclick();assert.equal($('panel').value,'source');
+ await addRimPoints('15,31\n15,37');
+ authorRimPoints('15.0,32');assert($('rimApply').disabled);
+ authorRimPoints('15,32\n15,38');assert(!$('rimApply').disabled);
+ $('rimWidth').value='3.25';$('rimWidth').oninput();
+ $('rimDirection').value='180';$('rimDirection').oninput();
+ $('crop').value='30,19,75,52';await $('cropApply').onclick();
+ zoom=2;pan=[11,-8];draw();
+ const event=(x,y)=>{
+  const [clientX,clientY]=nativeToScreen([x+.5,y+.5],canvas.getBoundingClientRect(),[canvas.width,canvas.height],transform,crop);
+  return {clientX,clientY,pointerId:1,shiftKey:false};
+ };
+ canvas.onpointerdown(event(45,25));canvas.onpointermove(event(45,30));canvas.onpointerup(event(45,35));
+ assert.equal($('rimPoints').value,'45,25\n45,30\n45,35');
+ servedState.accepted_revision=null;await refresh();
+ assert($('rimApply').disabled);await $('rimApply').onclick();assert.equal(posts.length,0);
+ $('rimCandidate').checked=true;$('rimCandidate').onchange();assert(!$('rimApply').disabled);
+ const originalFetch=fetch;globalThis.fetch=async(path,options)=>{
+  if(path==='/api/action')servedState.action={running:true,name:'effects',error:null,result:null};
+  return originalFetch(path,options);
+ };
+ await $('rimApply').onclick();
+ const sent=posts.at(-1);
+ assert.equal(sent.revision_manifest_sha256,'a'.repeat(64));assert.equal(sent.candidate_comparison,true);
+ assert.deepEqual(sent.scope_xyxy,[0,0,100,100]);
+ assert.deepEqual(sent.rim_light.settings,{enabled:true,amount:.35,width_px:3.25,light_direction_degrees:180});
+ assert.deepEqual(Object.keys(sent.rim_light.area),['regions']);
+ const [keyboard,pointer]=sent.rim_light.area.regions;
+ assert.notEqual(keyboard.id,pointer.id);
+ assert.deepEqual({ ...keyboard,id:null },{id:null,role:'support',shape:'stroke',points:[[15,32],[15,38]],radius_px:4,feather_px:2});
+ assert.deepEqual({ ...pointer,id:null },{id:null,role:'support',shape:'stroke',points:[[45,25],[45,30],[45,35]],radius_px:7,feather_px:3});
+ """
+    )
+
+
+@pytest.mark.parametrize(
+    "receipt", ["matching", "late", "lost", "lost then late", "different area", "rejected"]
+)
+def test_rim_receipt_keeps_unpublished_edits_and_candidate_permission_is_revision_bound(receipt):
+    run_page(
+        RIM_SETUP
+        + f"\nconst receipt={json.dumps(receipt)};\n"
+        + r"""
+ servedState.accepted_revision=null;await ready();
+ $('rimEnabled').checked=true;$('rimEnabled').oninput();
+ await addRimPoints('15,31\n15,37');
+ $('rimCandidate').checked=true;$('rimCandidate').onchange();
+ const originalFetch=fetch;globalThis.fetch=async(path,options)=>{
+  if(path!=='/api/action')return originalFetch(path,options);
+  const reply=await originalFetch(path,options);
+  if(receipt==='lost'){
+   rimPublication(posts.at(-1));throw Error('Synthetic POST response lost');
+  }
+  servedState.action={running:true,name:'effects',error:null,result:null};
+  if(receipt==='lost then late')throw Error('Synthetic POST response lost');
+  return reply;
+ };
+ await $('rimApply').onclick();const sent=posts.at(-1);
+ const late=['late','lost then late'].includes(receipt);
+ if(receipt!=='lost'){
+  if(late){
+   assert(!$('rimPoints').disabled);authorRimPoints('15,32\n15,38');
+  }
+  if(receipt==='rejected')servedState.action={running:false,name:'effects',error:'No eligible rim',result:null};
+  else{
+   rimPublication(sent);
+   if(receipt==='different area')servedState.action.result.rim_area.regions[0].points[0][0]=16;
+  }
+  await refresh();
+ }
+ if(['matching','lost'].includes(receipt)){
+  assert.equal($('viewRevision').value,'rev-002');assert.equal($('rimDraftStatus').textContent,'');
+  assert.equal($('rimCandidate').checked,false);assert($('rimApply').disabled);
+ }else{
+  assert($('rimDraftStatus').textContent.includes('Unapplied'));
+  assert.equal($('rimPoints').value,late?'15,32\n15,38':'15,31\n15,37');
+ }
+ if(late){
+  assert.equal($('message').textContent,'');
+  assert(!$('rimDraftStatus').textContent.includes('Stale'));
+  assert.equal($('rimCandidate').checked,false);assert($('rimApply').disabled);
+ }
+ """
+    )
+
+
+@pytest.mark.parametrize("change", ["none", "alpha_sha256", "hard_protection_sha256", "record"])
+def test_rim_rebind_requires_the_same_native_operands_and_saved_record(change):
+    run_page(
+        RIM_SETUP
+        + f"\nconst change={json.dumps(change)};\n"
+        + r"""
+ await ready();await addRimPoints('18,27\n21,32');
+ const row={...structuredClone(servedState.revisions[0]),revision:'rev-002',revision_manifest_sha256:'b'.repeat(64)};
+ if(change==='record')row.rim_light={settings:{...servedState.rim_defaults,amount:.2},stale:false};
+ else if(change!=='none')row[change]='0'.repeat(64);
+ servedState.revisions.push(row);servedState.working_revision=row.revision;
+ await refresh();assert($('rimApply').disabled);assert($('rimPoints').disabled);
+ $('viewRevision').value=row.revision;await $('viewRevision').onchange();
+ assert.equal($('rimRebind').disabled,change!=='none');
+ if(change==='none'){
+  await $('rimRebind').onclick();assert(!($('rimDraftStatus').textContent.includes('Stale')));
+  assert.equal($('rimPoints').value,'18,27\n21,32');assert.equal($('rimCandidate').checked,false);
+ }else{
+  assert($('rimDraftStatus').textContent.includes('Stale'));assert($('rimApply').disabled);
+ }
+ await $('rimReload').onclick();assert.equal($('rimDraftStatus').textContent,'');
+ assert.equal($('rimPoints').value,'');assert.equal(posts.length,0);
+ """
+    )
+
+
 APPEARANCE_SETUP = r"""
 const appearanceValue={schema_version:1,kind:'appearance-recipe',name:'<img> saved source',reference:null,
  sections:{shadow_fade:{amount:.38,preserve_highlights:.7},local_exposure:{ev:1.25},

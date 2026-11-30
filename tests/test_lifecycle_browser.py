@@ -7,6 +7,7 @@ import re
 import socket
 import uuid
 from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -708,3 +709,122 @@ def test_browser_stars_keyboard_pointer_two_ovals_compare_and_reopen(tmp_path):
             ready(page)
             expect(page.locator("#starsApply")).to_be_disabled()
             expect(page.locator("#starsCompare")).to_be_enabled()
+
+
+def test_browser_rim_keyboard_and_cropped_trace_compare_and_reopen(tmp_path):
+    require_browser_lane()
+    from playwright.sync_api import expect, sync_playwright
+
+    config_file, _, project, _ = imported_project(tmp_path)
+    receipt: dict[str, object] = {}
+    with sync_playwright() as playwright:
+        with (
+            running_process(project, config_file, tmp_path) as server,
+            browser_session(playwright, server, tmp_path, "rim", receipt) as page,
+        ):
+            base = submit(page, "#matte", "matte")["revision"]
+            expect(page.locator("#rimEnabled")).not_to_be_checked()
+            expect(page.locator("#rimAmount")).to_have_value("35")
+            expect(page.locator("#rimDirection")).to_have_value("315")
+            page.locator("#rimEnabled").check()
+            page.locator("#rimAmount").fill("85")
+            page.locator("#rimWidth").fill("3.25")
+            page.locator("#rimDirection").fill("180")
+            page.locator("#rimTrace").press("Enter")
+            ready(page)
+            page.locator("#rimPoints").fill("8,16\n8,23")
+            page.locator("#rimAddStroke").press("Enter")
+            page.locator("#rimClear").press("Enter")
+            expect(page.locator("#rimPoints")).to_have_value("")
+            expect(page.locator("#rimClear")).to_be_disabled()
+            page.locator("#rimPoints").fill("8,15\n8,25")
+            page.locator("#rimAddStroke").press("Enter")
+            page.locator("#rimPoints").fill("8,16\n8,24")
+
+            page.locator("#crop").fill("3,25,40,59")
+            page.locator("#cropApply").click()
+            ready(page)
+            page.locator("#native").click()
+            canvas = page.locator("#canvas")
+            canvas.scroll_into_view_if_needed()
+            bounds = canvas.bounding_box()
+            assert bounds is not None
+            # Pixel centres in the nonzero native crop at 1:1.
+            x = bounds["x"] + bounds["width"] / 2 + 8.5 - 21.5
+            y = bounds["y"] + bounds["height"] / 2 + 37.5 - 42
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x, y + 9, steps=4)
+            page.mouse.up()
+            expect(page.locator("#rimPoints")).to_have_value(
+                re.compile(r"^8,37\n.*8,46$", re.DOTALL)
+            )
+            expect(page.locator("#rimApply")).to_be_disabled()
+            page.locator("#rimCandidate").check()
+            saved = submit(page, "#rimApply", "effects", keyboard=True)
+            revision = saved["revision"]
+            settings, area = saved["rim_light"]["settings"], saved["rim_area"]
+            assert settings == {
+                "enabled": True,
+                "amount": 0.85,
+                "width_px": 3.25,
+                "light_direction_degrees": 180.0,
+            }
+            typed, traced = area["regions"]
+            assert typed["points"] == [[8, 16], [8, 24]]
+            assert traced["points"][0] == [8, 37] and traced["points"][-1] == [8, 46]
+            assert (traced["radius_px"], traced["feather_px"]) == (7, 3)
+            assert read_project(project)["accepted_revision"] is None
+            np.testing.assert_array_equal(alpha(project, revision), alpha(project, base))
+            np.testing.assert_array_equal(foreground(project, revision), foreground(project, base))
+            expect(page.locator("#rimCandidate")).not_to_be_checked()
+            expect(page.locator("#rimDraftStatus")).to_be_empty()
+
+            page.locator("#rimAmount").fill("64")
+            for panel in ("result", "black", "gray", "white"):
+                route = f"/image/{panel}/{revision}/"
+                with page.expect_response(
+                    lambda response, path=route: (
+                        path in response.url and not response.url.endswith("/rim-off")
+                    )
+                ) as normal:
+                    page.locator("#panel").select_option(panel)
+                with page.expect_response(
+                    lambda response, path=route: (
+                        path in response.url and response.url.endswith("/rim-off")
+                    )
+                ) as compared:
+                    page.locator("#rimCompare").check()
+                assert normal.value.status == compared.value.status == 200
+                with (
+                    Image.open(BytesIO(normal.value.body())) as image,
+                    Image.open(BytesIO(compared.value.body())) as without_rim,
+                ):
+                    assert not np.array_equal(np.asarray(image), np.asarray(without_rim))
+                expect(page.locator("#rimAmount")).to_have_value("64")
+                ready(page)
+                page.locator("#rimCompare").uncheck()
+                ready(page)
+
+            page.locator("#rimRemove").press("Enter")
+            expect(page.locator("#rimStrokes").locator("option")).to_have_count(2)
+            page.once("dialog", lambda dialog: dialog.accept())
+            page.locator("#rimReload").press("Enter")
+            expect(page.locator("#rimAmount")).to_have_value("85")
+            expect(page.locator("#rimStrokes").locator("option")).to_have_count(3)
+
+        with (
+            running_process(project, config_file, tmp_path) as server,
+            browser_session(playwright, server, tmp_path, "rim-reopen", receipt) as page,
+        ):
+            expect(page.locator("#rimSavedStatus")).to_contain_text("Saved Rim Light ON")
+            expect(page.locator("#rimPoints")).to_have_value("8,16\n8,24")
+            disabled = submit(page, "#rimDisable", "effects", keyboard=True)
+            assert disabled["rim_light"]["settings"] == dict(settings, enabled=False)
+            assert disabled["rim_area"] == area
+            page.locator("#viewRevision").select_option(revision)
+            page.locator("#panel").select_option("result")
+            ready(page)
+            expect(page.locator("#rimApply")).to_be_disabled()
+            expect(page.locator("#rimPoints")).to_be_disabled()
+            expect(page.locator("#rimCompare")).to_be_enabled()

@@ -329,17 +329,19 @@ correction is warranted, record that limitation rather than changing good detail
    within support** under **Merge**, and choose **Run scoped repair**. Wait for
    completion. On any error, preserve saved work and address the displayed cause;
    success in computation alone does not mean the photograph improved.
-7. If cleanup, shading, Local sharpening, Local exposure, Local tone curve, Local texture, Shadow fade or Fade into
-   background was enabled, changed alpha can make it
+7. If cleanup, shading, Local sharpening, Local exposure, Local tone curve, Local texture,
+   Rim Light, Shadow fade or Fade into background was enabled, changed alpha can make it
    **STALE** and switch comparisons to labelled BASE views. Before accepting or
    exporting the current appearance, rebuild each stale effect from its reviewed
    support/protection or explicitly disable it: **Explicitly disable cleanup**,
    **Explicitly disable shading**, **Reset Local sharpening**, **Reset exposure**,
-   **Disable tone curve**, **Disable texture**, **Reset Shadow fade**, or **Disable fade**. Follow the existing
+   **Disable tone curve**, **Disable texture**, **Turn Rim Light OFF**, **Reset Shadow fade**,
+   or **Disable fade**. Follow the existing
    [cleanup recovery](#compare-accept-and-export),
    [shading recovery](#protected-inward-shading),
    [sharpening recovery](#local-sharpening), [exposure recovery](#local-exposure),
-   [tone curve recovery](#local-tone-curve), [texture recovery](#local-texture), [Shadow fade recovery](#shadow-fade)
+   [tone curve recovery](#local-tone-curve), [texture recovery](#local-texture),
+   [Rim Light recovery](#rim-light), [Shadow fade recovery](#shadow-fade)
    and [spatial fade recovery](#fade-into-background)
    instructions; an amount/opacity change alone
    does not rebuild an alpha dependency. Earlier accepted results/exports stay saved.
@@ -450,7 +452,7 @@ or restore captured sharpness. Final photographic acceptance remains your decisi
    stacks exposure on previous exposure.
 5. **Compare exposure OFF** previews the same alpha with saved cleanup, Local
    sharpening and shading retained. It recalculates Local tone curve, Local
-   texture and Shadow fade from the exposure-OFF input. Source and alpha views
+   texture, Rim Light and Shadow fade from the exposure-OFF input. Source and alpha views
    are unaffected. The BASE checkbox turns all optional effects off. Comparison
    is read-only. [Hide authoring marks](#compare-accept-and-export) before judging
    native black/gray/white views, feather edges, noise and highlights. The clipping
@@ -475,7 +477,7 @@ The exposure-only comparison is distinct from all-effects-off BASE comparison.
 
 Use **Local tone curve** to adjust the brightness of existing detail across a
 selected part of the subject. The curve runs after Local exposure and before
-Local texture and Shadow fade. It uses the same gain for all three linear RGB channels, with less
+Local texture, Rim Light and Shadow fade. It uses the same gain for all three linear RGB channels, with less
 lift where a channel is close to clipping. Alpha is preserved.
 
 1. Load the complete working revision. In **Canvas authoring mode**, choose
@@ -516,7 +518,7 @@ See [Local tone curve settings and replay](file-contract.md#optional-local-tone-
 Use **Local texture** to bring out captured tonal variation at a chosen size,
 such as feather bands. Try a wider [Local sharpening](#local-sharpening) Detail
 size or a restrained [Local tone curve](#local-tone-curve) first when either can
-give the desired separation. Texture runs after the curve and before Shadow fade.
+give the desired separation. Texture runs after the curve, before Rim Light and Shadow fade.
 
 1. On the complete working revision, choose **Canvas authoring mode → Local
    texture area**. Draw **Apply area** or hard **Protect area** shapes with
@@ -547,6 +549,42 @@ give the desired separation. Texture runs after the curve and before Shadow fade
    presentation export. Inspect the result before accepting the photograph.
 
 See the [Local texture settings and replay contract](file-contract.md#optional-local-texture).
+
+## Rim Light
+
+Use **Rim Light** for a few short accents where the saved silhouette faces the
+photographed light. Keep the existing matte and trace the portions you want to
+accent. Open holes and gaps in the matte can receive Rim Light. A crease or the
+edge between two opaque subject parts shares the matte interior and receives zero.
+
+1. Open the complete working revision. Choose **Trace on Source** and draw short
+   strokes over the silhouette. With the keyboard, choose **New stroke** in
+   **Draft strokes**, enter native integer `x,y` pairs separated by spaces or line
+   breaks, then choose **Add typed stroke**. Select an existing stroke to edit its
+   points. **Remove selected stroke** and **Clear draft strokes** edit the draft.
+2. Use **Amount (%)** from 0 to 100, initially 35%. **Width (native pixels)** is
+   from 1 through the smaller of 64 and the image's short side. Its suggested
+   starting value is based on the short side. Set **Light direction** clockwise
+   from right. Right is 0°, down is 90°, left is 180°, and up is 270°. The initial
+   315° arrow is a manual starting point. Point it toward the photographed light.
+3. Turn on **Rim Light ON**, then choose **Apply Rim Light**. Enable **Explicitly
+   compare Rim Light on this unaccepted candidate** for an unaccepted working
+   revision. The enabled draft needs at least one trace over an eligible lit edge.
+   With no eligible samples, Apply reports the problem and preserves saved work.
+4. Choose **Compare Rim Light OFF** on Result, Black, Gray or White. Other saved
+   adjustments stay active, including downstream Shadow fade. Check the same
+   crop and the intended output size. Pay attention to thin antennae, saturated
+   tips, the opposite edge and edges between overlapping subjects.
+5. **Turn Rim Light OFF** keeps the saved strokes and build-time dependencies.
+   Changed alpha or hard protection makes enabled Rim Light stale. Apply the
+   traces again to rebuild, or turn it off before accepting or exporting.
+   **Rebind pending Rim Light** requires the same source, dimensions, saved Rim
+   record, current alpha and hard protection. **Reload saved Rim Light** replaces
+   the draft. Saved history is available for comparison.
+
+Native editable exports include the pre-Rim RGB16 and frozen Rim operands.
+Keep the native editable companion with Add margins or Match series.
+See the [saved Rim Light contract](file-contract.md#saved-rim-light).
 
 ## Fade into background
 

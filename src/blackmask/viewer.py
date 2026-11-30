@@ -63,6 +63,8 @@ from .project import (
     read_revision,
 )
 from .review import review_panels
+from .rim_light import default_rim_settings
+from .rim_light_store import parse_rim_request, read_rim_area
 from .series_framing import (
     SeriesSaveUncertain,
     _unique_object,
@@ -276,6 +278,10 @@ class ReviewServer(ThreadingHTTPServer):
                         "background_light": manifest.get("background_light"),
                         "background_pattern": manifest.get("background_pattern"),
                         "stars": manifest.get("stars"),
+                        "rim_light": manifest.get("rim_light"),
+                        "rim_area": read_rim_area(self.project, path, manifest)
+                        if "rim_light" in manifest
+                        else None,
                         "alpha_sha256": revision_hashes(manifest).get("base_alpha16.png")
                         if manifest["final_acceptable"]
                         else None,
@@ -296,6 +302,7 @@ class ReviewServer(ThreadingHTTPServer):
                 )
         state["revisions"] = revisions
         state["stars_defaults"] = default_stars_settings()
+        state["rim_defaults"] = default_rim_settings((width, height))
         state["texture_defaults"] = TEXTURE_DEFAULTS
         if any(
             saved_asset(self.project, name).read_bytes() != raw for name, raw in captured.items()
@@ -1068,7 +1075,9 @@ class ReviewServer(ThreadingHTTPServer):
                 "background_light",
                 "background_pattern",
             }
-            exclusive = next((field for field in ("mist", "cloud", "stars") if field in data), None)
+            exclusive = next(
+                (field for field in ("mist", "cloud", "stars", "rim_light") if field in data), None
+            )
             fields["effects"] |= {exclusive} if exclusive else set(data) & optional
             if any(
                 field in data
@@ -1082,6 +1091,7 @@ class ReviewServer(ThreadingHTTPServer):
                     "mist",
                     "cloud",
                     "stars",
+                    "rim_light",
                 )
             ):
                 fields["effects"].add("revision_manifest_sha256")
@@ -1113,17 +1123,18 @@ class ReviewServer(ThreadingHTTPServer):
     def execute(self, data: dict[str, Any]) -> dict[str, Any]:
         action = data["action"]
         if action == "effects":
-            if "stars" in data:
-                from .effects import preflight_stars_operation
+            if "stars" in data or "rim_light" in data:
+                from .effects import preflight_rim_operation, preflight_stars_operation
 
                 operation = {
                     key: value
                     for key, value in data.items()
                     if key not in {"action", "authoring_digest", "revision_manifest_sha256"}
                 }
-                preflight_stars_operation(
-                    self.project, dict(operation, kind="effects", schema_version=2)
+                preflight = (
+                    preflight_rim_operation if "rim_light" in data else preflight_stars_operation
                 )
+                preflight(self.project, dict(operation, kind="effects", schema_version=2))
             # Reject invalid or oversized geometry before reading the master.
             for field, validate in (
                 ("mist", validate_mist_request),
@@ -1370,6 +1381,7 @@ class ReviewServer(ThreadingHTTPServer):
                         "mist",
                         "cloud",
                         "stars",
+                        "rim_light",
                     )
                     if k in data
                 }
@@ -1393,6 +1405,7 @@ class ReviewServer(ThreadingHTTPServer):
                 "mist",
                 "cloud",
                 "stars",
+                "rim_light",
             )
         )
         expected_manifest = data.get("revision_manifest_sha256") if bound_action else None
@@ -1414,6 +1427,7 @@ class ReviewServer(ThreadingHTTPServer):
                     "mist",
                     "cloud",
                     "stars",
+                    "rim_light",
                     "background_pattern",
                 }
                 & request.keys()
@@ -1499,7 +1513,7 @@ class ReviewServer(ThreadingHTTPServer):
         match = re.fullmatch(
             r"/image/(source|result|black|gray|white|alpha)/([a-f0-9]{64}|rev-[0-9]{3,})/"
             r"([0-9]+,[0-9]+,[0-9]+,[0-9]+)"
-            r"(/base|/background-light-off|/background-pattern-off|/mist-off|/cloud-off|/stars-off|/stars-relief-off|/stars-depth-off|/exposure-off|/tone-curve-off|/texture-off|/shadow-fade-off|/sharpening-off|/p(?:0|0.12|0.24))?",
+            r"(/base|/background-light-off|/background-pattern-off|/mist-off|/cloud-off|/stars-off|/stars-relief-off|/stars-depth-off|/exposure-off|/tone-curve-off|/texture-off|/rim-off|/shadow-fade-off|/sharpening-off|/p(?:0|0.12|0.24))?",
             path,
         )
         if not match:
@@ -1532,6 +1546,7 @@ class ReviewServer(ThreadingHTTPServer):
                 exposure_off=base == "/exposure-off",
                 tone_curve_off=base == "/tone-curve-off",
                 texture_off=base == "/texture-off",
+                rim_off=base == "/rim-off",
                 shadow_fade_off=base == "/shadow-fade-off",
             )
             weight, opacity = saved_shading(
@@ -1864,7 +1879,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
                     json.dumps(self.server.validate_series_preset(data), allow_nan=False).encode(),
                 )
             else:
-                if isinstance(data, dict) and "stars" in data:
+                if isinstance(data, dict) and "rim_light" in data:
+                    data = parse_rim_request(body)
+                elif isinstance(data, dict) and "stars" in data:
                     from .stars_store import parse_stars_json
 
                     data = parse_stars_json(body)
