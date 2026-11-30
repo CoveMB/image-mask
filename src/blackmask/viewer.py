@@ -359,7 +359,7 @@ class ReviewServer(ThreadingHTTPServer):
                         "stars": manifest.get("stars"),
                         "rim_light": manifest.get("rim_light"),
                         "rim_area": read_rim_area(self.project, path, manifest)
-                        if "rim_light" in manifest
+                        if path.name == state["working_revision"] and "rim_light" in manifest
                         else None,
                         "alpha_sha256": revision_hashes(manifest).get("base_alpha16.png")
                         if manifest["final_acceptable"]

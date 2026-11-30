@@ -25,8 +25,8 @@ same-size PNG8 viewing copies. Run matting directly after preparation to review
 the actual masked photograph.
 
 New projects use developed-image identities and schema-2 state and recipes.
-Stars-bearing revisions use schema 4, including Stars OFF. Without Stars,
-Cloud-bearing revisions use schema 3 and other revisions retain schema 2.
+Rim Light revisions use schema 5, including Rim Light OFF. Otherwise Stars
+uses schema 4, Cloud uses schema 3, and other revisions use schema 2.
 Immutable masks, RGB16 layers and effect
 operands are shared within the project. Revisions retain text and a small
 overview. Old schema-1 projects are preserved and rejected without migration.

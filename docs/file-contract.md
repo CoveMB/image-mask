@@ -1418,9 +1418,10 @@ Native editable deliveries retain `untextured_foreground_rgb16.tif` and
 `texture_{support16.png,protection16.png,alpha16.png,settings.json,area.json}`,
 including when disabled. Verify the derived RGB16 input against the saved
 revision when writing or reusing a delivery. Replay Texture once from untextured
-RGB16, then Shadow fade and applicable shading or spatial fade. Compose with
-the delivered `alpha16.png`. Unfaded RGB already includes Texture. Selected
-foreground already includes both Texture and Shadow fade. Add margins and Match
+RGB16, then apply enabled Rim Light, Shadow fade and applicable shading or
+spatial fade. Compose with the delivered `alpha16.png`. Unfaded RGB includes
+Texture and Rim Light when enabled. Selected foreground also includes Shadow
+fade when enabled. Add margins and Match
 series bind the verified native companion when editable layers are requested.
 Texture adds no compact delivery files. Replay uses the recorded numerical runtime.
 
@@ -1530,8 +1531,9 @@ rejects replacement fields. Enabled selections need nonempty eligible pixels,
 even at amount 0. Explicit disable works without a previous area and with stale
 alpha; it retains saved operands. UI whole-adjustment requests use full-image scope.
 
-Fade follows cleanup, Local sharpening, Local exposure, Local tone curve and Local texture,
-before shading or spatial fade and alpha composition.
+Fade follows cleanup, Local sharpening, Local exposure, Local tone curve, Local
+texture and Rim Light when enabled. Shading or spatial fade and alpha
+composition follow Fade.
 Start every render from unfaded RGB16, never from flattened or previously faded
 pixels. Decode normalized sRGB with threshold .04045. In float64, compute linear
 luminance `Y = .2126 R + .7152 G + .0722 B`, `t = clip((Y-.10)/.65,0,1)`,
@@ -1572,21 +1574,26 @@ pointer replacement. Interrupted pointer replacement may retain a complete orpha
 only state is authoritative. Explicit restore/retry preserves accepted work.
 
 `shadow_fade_off=true` in layer selection and `/image/.../shadow-fade-off` in
-review retain cleanup, sharpening, exposure, the curve, texture and shading.
-Exposure-OFF recomputes the curve, texture and fade using exposure-OFF RGB.
+review retain cleanup, sharpening, exposure, the curve, texture, Rim Light and
+shading.
+Exposure-OFF recomputes the curve, Texture, Rim Light and Shadow fade from the
+exposure-OFF RGB when those stages are enabled.
 BASE disables all optional effects.
 The UI selects one comparison at a time. Comparison writes no revision.
 Reset saves fade OFF / amount 0, retaining area, other effects and pending area edits.
 
-Exports retain selected `foreground_rgb16.tif` (exposure, curve, texture and fade applied once),
-`unfaded_foreground_rgb16.tif` (cleanup, sharpening, exposure, curve and texture),
-`unexposed_foreground_rgb16.tif` (cleanup and sharpening before exposure, even
-when there is no saved Exposure record),
-`base_foreground_rgb16.tif`, source/alpha and all existing exposure/shading operands.
+Exports retain selected `foreground_rgb16.tif` with enabled exposure, curve,
+texture, Rim Light and Shadow fade applied once. The
+`unfaded_foreground_rgb16.tif` includes enabled cleanup, sharpening, exposure,
+curve, texture and Rim Light.
+Other layers include `unexposed_foreground_rgb16.tif` (cleanup and sharpening
+before exposure, even when there is no saved Exposure record),
+`base_foreground_rgb16.tif`, source, alpha and existing exposure and shading operands.
 Fade operands are `shadow_fade_support16.png`, `shadow_fade_protection16.png`,
 `shadow_fade_alpha16.png`, `shadow_fade_settings.json`, optional
-`shadow_fade_area.json`. Replay unexposed -> exposure -> curve -> texture -> unfaded -> fade
--> selected -> encoded-sRGB shading/alpha once. Alternatively render selected RGB
+`shadow_fade_area.json`. From unexposed RGB, apply enabled exposure, curve,
+texture and Rim Light in that order. Apply enabled Shadow fade to the resulting
+unfaded RGB, then apply encoded-sRGB shading and alpha once. Render selected RGB
 directly with shading/alpha; applying fade again is incorrect. RGB8/RGBA8 views
 remain reduced-precision, with baked shading labelled. Retain all dependencies;
 saved-only reopen/reconstruction needs no models, original locator or network.

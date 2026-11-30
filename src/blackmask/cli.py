@@ -7,7 +7,7 @@ import shutil
 import sys
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import rawpy
 
@@ -43,6 +43,10 @@ from .project import (
     read_project,
 )
 from .review import review_cycle, review_project
+
+
+class _RimOperationBytes(TypedDict, total=False):
+    classified_rim_bytes: bytes
 
 
 def doctor(path: Path, model_cache: Path | None = None, model: str = "sam") -> dict[str, Any]:
@@ -595,14 +599,18 @@ def main() -> int:
             else:
                 result = refresh_result_preview(arguments.project, config)
         elif arguments.command == "run":
-            raw_request = arguments.request.read_bytes()
+            from .stars_store import read_operation_request
+
+            raw_request = read_operation_request(arguments.request)
             request = json.loads(raw_request)
             if not isinstance(request, dict):
                 raise ProjectError("Operation request must be a JSON object")
+            rim_bytes: _RimOperationBytes = {}
             if "rim_light" in request:
                 from .rim_light_store import parse_rim_request
 
                 request = parse_rim_request(raw_request)
+                rim_bytes["classified_rim_bytes"] = raw_request
             elif "stars" in request:
                 from .stars_store import parse_stars_json
 
@@ -635,7 +643,7 @@ def main() -> int:
                 request_file=arguments.request,
                 classified_stars_bytes=raw_request if "stars" in request else None,
                 storage_config=config,
-                **({"classified_rim_bytes": raw_request} if "rim_light" in request else {}),
+                **rim_bytes,
             )
         else:
             result = doctor(
