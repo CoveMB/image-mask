@@ -423,7 +423,7 @@ def _record_settings(
     return settings
 
 
-_REVIEW_EFFECT_KEYS = frozenset({"stars", "mist", "background_pattern"})
+_REVIEW_EFFECT_KEYS = frozenset({"stars", "mist", "background_pattern", "rim_light"})
 _MAX_EFFECT_KEY_LENGTH = max(map(len, _REVIEW_EFFECT_KEYS))
 
 
@@ -548,6 +548,8 @@ def _large_effect_request_keys(
                         # A positive classification always rejects this oversized body.
                         # Do not read its remaining bytes, even for the checksum.
                         raise ProjectError("Stars JSON exceeds 65536 bytes")
+                    if token == "rim_light":
+                        raise ProjectError("Rim Light JSON exceeds 65536 bytes")
                     keys.add(token)
                 stack[-1] = "colon"
             else:
@@ -583,13 +585,16 @@ def _read_retained_effect_request(
     expected_sha256: str,
     *,
     known_stars: bool = False,
+    known_rim: bool = False,
 ) -> tuple[frozenset[str], dict[str, Any] | None]:
-    """Return hash-attested key classification and the small strict Stars envelope, if present."""
+    """Return hash-attested keys and the strict bounded Stars or Rim envelope, if present."""
     with path.open("rb") as stream:
         raw = stream.read(MAX_STARS_REQUEST_BYTES + 1)
         if len(raw) > MAX_STARS_REQUEST_BYTES:
             if known_stars:
                 raise ProjectError("Stars JSON exceeds 65536 bytes")
+            if known_rim:
+                raise ProjectError("Rim Light JSON exceeds 65536 bytes")
             return _large_effect_request_keys(stream, raw, expected_sha256), None
     if digest(raw) != expected_sha256:
         raise ProjectError("Changed saved effects request hash")
@@ -599,11 +604,17 @@ def _read_retained_effect_request(
     keys = _REVIEW_EFFECT_KEYS.intersection(generic)
     if known_stars and "stars" not in keys:
         raise ProjectError("Missing Stars operation in retained request")
+    if known_rim and "rim_light" not in keys:
+        raise ProjectError("Missing Rim Light operation in retained request")
+    if "rim_light" in keys:
+        from .rim_light_store import parse_rim_request
+
+        return keys, parse_rim_request(raw)
     return keys, parse_stars_json(raw) if "stars" in keys else None
 
 
 def retained_effect_request_keys(path: Path, expected_sha256: str) -> frozenset[str]:
-    """Return only the attested top-level Stars, Mist and Background pattern flags used by review."""
+    """Return the attested top-level effect flags used by native review."""
     try:
         keys, _ = _read_retained_effect_request(path, expected_sha256)
         return keys
@@ -617,6 +628,7 @@ def _effects_request(
     project: Path,
     directory: Path,
     manifest: dict[str, Any],
+    donor: dict[str, Any],
     size: tuple[int, int],
     *,
     changed_settings: bool,
@@ -628,11 +640,17 @@ def _effects_request(
         reuse = {}
     if not isinstance(reuse, dict) or not isinstance(reuse.get("request", {}), dict):
         raise ProjectError("Invalid saved effects reuse request")
-    _, operation = _read_retained_effect_request(
+    keys, operation = _read_retained_effect_request(
         path,
         manifest["files"]["request.json"],
         known_stars=changed_settings or "stars" in reuse.get("request", {}),
+        known_rim="rim_light" in reuse.get("request", {}),
     )
+    from .rim_light_store import validate_rim_parent
+
+    validate_rim_parent(manifest, donor, operation if "rim_light" in keys else None, size)
+    if "rim_light" in keys:
+        return None
     if operation is None:
         return None
     if legacy_null_reuse:
@@ -649,6 +667,8 @@ def _effects_request(
 
 
 def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) -> None:
+    from .rim_light_store import validate_rim_bindings, validate_rim_parent
+
     source = _read_json(project, "source.json")
     size = (source["metadata"]["width"], source["metadata"]["height"])
     checks = _HistoryVerification(project, size, manifest["assets"].get(PROTECTION_ROLE))
@@ -680,6 +700,7 @@ def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) 
                 break
             if (
                 current is not None
+                or "rim_light" in manifest
                 or kind == "effects"
                 or (kind == "prepare" and manifest.get("parent_manifest_sha256") is not None)
             ):
@@ -705,6 +726,7 @@ def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) 
                 project,
                 directory,
                 manifest,
+                donor,
                 size,
                 changed_settings=(
                     manifest.get("stars", {}).get("settings_sha256")
@@ -716,6 +738,8 @@ def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) 
             current is None
             and change is None
             and "stars" not in donor
+            and "rim_light" not in manifest
+            and "rim_light" not in donor
             and kind != "prepare"
             and donor.get("kind") != "prepare"
         ):
@@ -727,6 +751,10 @@ def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) 
             or digest(raw) != manifest.get("parent_manifest_sha256")
         ):
             raise ProjectError("Invalid Stars parent manifest binding")
+        if kind != "effects":
+            validate_rim_parent(manifest, donor, None, size)
+        if "rim_light" in manifest or "rim_light" in donor:
+            validate_rim_bindings(parent_dir, donor)
         if (
             kind == "effects"
             and (current is not None or change is not None)

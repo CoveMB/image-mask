@@ -1,10 +1,50 @@
 # Verification
 
+## Rim Light
+
+The [Rim Light file contract](file-contract.md#saved-rim-light) specifies the
+native geometry, bounds, saved roles and delivery versions. The automated
+checks use synthetic inputs:
+
+- [Geometry and RGB16](../tests/test_rim_light.py) compare full-native reference
+  results with bounded tiles, including cropped borders, true holes, thin
+  structures and overlapping strokes. Resource and cancellation checks exercise
+  admission. The RGB test verifies exact bypass, common gain and single-alpha
+  composition.
+- [Saved revisions](../tests/test_rim_light_project.py) exercise frozen roles,
+  prepared inheritance, stale alpha and lock changes, strict ingress, repeat
+  Apply and recovery. [Viewer checks](../tests/test_rim_light_viewer.py) verify
+  saved diagnostics, exact lock capture and provisional edge comparisons.
+- [Delivery checks](../tests/test_rim_light_delivery.py) cover detached replay,
+  effect order, mixed Stars, v12 native and framed output, and cache rejection
+  of substituted pre-Rim pixels.
+- The isolated [Chrome lane](#reusable-isolated-browser-setup) uses the existing
+  installed Chrome and locked Playwright packages. The Rim journey covers
+  keyboard and cropped pointer tracing, candidate permission, Compare OFF,
+  Apply, history and reopening.
+
+On November 30, 2026, the native default suite reported 3,424 passed, 11 skipped
+and one failure. The same installed runtime reproduced that failure on pinned
+main `4e9a660`. The existing Stars relief reference exceeds its `1e-15` tolerance
+by reaching an absolute difference of `1.11022302e-15` in one projected value.
+Its native and cropped RGB16 assertions passed. Twelve additional Rim integrity
+cases and all five journeys in the separate Chrome lane passed. Repository-wide
+Ruff lint, formatting and mypy passed. Independent review and scoped follow-up
+resolved the bounded request, replay and donor regression findings. A pinned
+prior reader opened its earlier revision and rejected a saved schema-5 Rim revision.
+
+Photographic calibration requires a selected native photograph. Compare Rim
+OFF with two short light-facing strokes in the same native crop and at the
+intended output size. Check the dark silhouette, thin antennae, saturated
+petal tips, the opposite edge and opaque subject-on-subject boundaries.
+Engineering checks leave photographic acceptance with the photographer.
+
 ## Continuous Stars
 
-The implemented scope is continuous base stars/stardust, independent Lift/Shade
-surface relief and optional near/far accents. It does not add selective rim
-light or change Local exposure/Local texture. The [Stars file contract](file-contract.md#saved-stars)
+This scope covers continuous base stars/stardust, independent Lift/Shade
+surface relief and optional near/far accents. See the separate
+[Rim Light](#rim-light) and [Local texture](#local-texture) checks.
+The [Stars file contract](file-contract.md#saved-stars)
 defines the analytical equations, stable catalog, coordinate conventions,
 closed saved formats, exact replay with the recorded runtime and transformed
 approximations. The [manual workflow](workflow.md#stars) defines controls and
@@ -138,10 +178,9 @@ the native photo to assess anatomy and native preservation.
 
 Use the existing [Local exposure](workflow.md#local-exposure) and
 [Local texture](#local-texture) checks for their separate tonal/detail questions.
-A future selective rim effect belongs before Stars relief in the foreground
-order; this verification does not implement or approve it. Computational
-correctness, actual browser usability and human photographic acceptance remain
-separate decisions.
+The separate [Rim Light](#rim-light) check exercises upstream foreground
+selection. Computational correctness, browser usability and human
+photographic acceptance remain separate decisions.
 
 ## Refine edge
 

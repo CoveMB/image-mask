@@ -446,9 +446,8 @@ unrecorded detail. Near/far accents provide pictorial occlusion through the
 existing alpha; they do not estimate real distance between subject parts.
 Do not replace Local exposure or Local texture settings to emulate Stars.
 Their [independent evaluation](validation.md#local-texture) remains useful when
-the user intends an actual tonal/detail adjustment. A future selective rim
-effect would belong after Local texture and before Shadow fade and Stars
-relief; this Stars implementation does not add that control.
+the user intends a tonal or detail adjustment. [Rim Light](workflow.md#rim-light)
+is an independent control between Local texture and Shadow fade.
 
 Keep **Stars ON** for the paired native crop comparison. For F-only, use a
 positive **Number of stars** and **Amount (%)**, with **Surface relief** OFF
@@ -640,6 +639,58 @@ additional private photographs without authority. Export a clearly labelled DRAF
 with complete editable layers, including unsharpened input and sharpening operands,
 and verify saved-only replay. Human photographic acceptance remains separate from
 engineering checks and assistant judgment.
+
+## Explicit Rim Light
+
+Use Rim Light for explicit, source-supported accents. Start with two short
+light-facing traces on the selected native photo and use the actual light
+direction. Keep the original, matte, authored base foreground, hard locks and
+acceptance. Compare the saved result with Rim OFF on the same native crop and
+at the intended output size. Consult the [manual controls](workflow.md#rim-light)
+and [saved contract](file-contract.md#saved-rim-light) for limits and recovery.
+
+The existing `blackmask run PROJECT --request FILE` route takes the current
+developed ID, working revision and draft digest in an exclusive full-image
+schema-2 effects request. For a 600 × 400 image, an example is
+
+```json
+{
+  "schema_version": 2,
+  "kind": "effects",
+  "developed_id": "DEVELOPED_ID",
+  "base_revision": "rev-002",
+  "inputs_digest": "INPUTS_DIGEST",
+  "scope_xyxy": [0, 0, 600, 400],
+  "candidate_comparison": false,
+  "rim_light": {
+    "action": "apply",
+    "settings": {
+      "enabled": true,
+      "amount": 0.35,
+      "width_px": 2.0,
+      "light_direction_degrees": 315.0
+    },
+    "area": {
+      "regions": [
+        {
+          "id": "lit-edge",
+          "role": "support",
+          "shape": "stroke",
+          "points": [[204, 160], [215, 152]],
+          "radius_px": 4,
+          "feather_px": 2
+        }
+      ]
+    }
+  }
+}
+```
+
+Use `"rim_light": {"action": "disable"}` to keep the saved geometry OFF.
+Apply or Disable under the same working identity and check the returned
+revision before reporting the result. Rim Light is photo-specific and stays
+outside portable Appearance recipes. A rendered preview supplies evidence for
+human photographic review.
 
 ## Local texture assistance
 

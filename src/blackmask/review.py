@@ -545,7 +545,7 @@ def _native_review_parent(project: Path, manifest: dict[str, Any]) -> dict[str, 
     if manifest["kind"] != "repair":
         if (
             manifest["kind"] != "effects"
-            or not {"mist", "background_pattern", "stars"} & manifest.keys()
+            or not {"mist", "background_pattern", "stars", "rim_light"} & manifest.keys()
         ):
             return None
         from .stars_store import retained_effect_request_keys
@@ -765,6 +765,14 @@ def _review_project_locked(
             base_comparison or effects_stale(revision_manifest)
         )
         record["label"] += f"; Local texture {'ON' if texture_on else 'OFF'}"
+    from .rim_light_store import RIM_SETTINGS_ROLE, rim_enabled
+
+    rim = revision_manifest.get("rim_light")
+    if rim is not None:
+        if rim_enabled(rim) and rim["stale"]:
+            stale.append("rim_light_stale")
+        rim_on = rim_enabled(rim) and not (base_comparison or effects_stale(revision_manifest))
+        record["label"] += " · Rim Light " + ("ON" if rim_on else "OFF")
     from .exposure import selected_exposure
 
     unexposed = saved_layers(
@@ -774,6 +782,7 @@ def _review_project_locked(
         exposure_off=True,
         tone_curve_off=True,
         texture_off=True,
+        rim_off=True,
         shadow_fade_off=True,
         effects_off=base_comparison,
     )[0]
@@ -871,6 +880,7 @@ def _review_project_locked(
                 if texture is not None
                 else {}
             ),
+            **({"rim_light": f"{prefix}/{RIM_SETTINGS_ROLE}"} if rim is not None else {}),
             "shadow_fade": f"{prefix}/effects/shadow-fade/settings.json"
             if "shadow_fade" in revision_manifest
             else None,
@@ -881,6 +891,7 @@ def _review_project_locked(
             ),
             "foreground_selection": "base, optional cleanup, Local sharpening, Local exposure, Local tone curve, "
             + ("Local texture, " if texture is not None else "")
+            + ("Rim Light, " if rim is not None else "")
             + "Shadow fade; shading or spatial fade at render",
             "base_foreground_rgb16": str(
                 saved_asset(project, f"{prefix}/foreground_rgb16.tif").relative_to(project)
@@ -901,6 +912,7 @@ def _review_project_locked(
             if tone_curve is not None
             else {"enabled": False, "stale": False},
             **({"local_texture": texture} if texture is not None else {}),
+            **({"rim_light": rim} if rim is not None else {}),
             "shadow_fade": revision_manifest.get("shadow_fade", {"enabled": False, "stale": False}),
             **(
                 {"spatial_fade": revision_manifest["spatial_fade"]}

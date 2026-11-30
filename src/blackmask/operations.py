@@ -61,6 +61,7 @@ from .project import (
     revision_schema_for_effects,
 )
 from .recipe import Recipe
+from .rim_light_store import rim_enabled, stage_rim
 from .stars_store import (
     ALPHA_ROLE,
     PROTECTION_ROLE,
@@ -338,6 +339,7 @@ def apply_operation(
     expected_revision_manifest_sha256: str | None = None,
     expected_authoring_digest: str | None = None,
     classified_stars_bytes: bytes | None = None,
+    classified_rim_bytes: bytes | None = None,
     storage_config: StorageConfig | None = None,
 ) -> dict[str, Any]:
     """Validate a prepare request, process snapshots, return actual identities and review paths."""
@@ -359,7 +361,7 @@ def apply_operation(
                 # Bounded effect requests must be admitted before opening native rasters.
                 state = (
                     _read_json(project, "state.json")
-                    if any(name in operation for name in ("mist", "cloud", "stars"))
+                    if any(name in operation for name in ("mist", "cloud", "stars", "rim_light"))
                     else read_project(project)
                 )
                 parent = state["working_revision"]
@@ -390,6 +392,11 @@ def apply_operation(
                         expected_revision_manifest_sha256=expected_revision_manifest_sha256,
                         expected_authoring_digest=expected_authoring_digest,
                         classified_stars_bytes=classified_stars_bytes,
+                        **(
+                            {"classified_rim_bytes": classified_rim_bytes}
+                            if classified_rim_bytes is not None
+                            else {}
+                        ),
                     ),
                     storage_config,
                     generated=True,
@@ -733,6 +740,15 @@ def _prepare(
         current_alpha_role=None,
         current_lock_role=PROTECTION_ROLE,
     )
+    rim_record = stage_rim(
+        project,
+        parent,
+        stage,
+        assets,
+        parent_manifest or {},
+        alpha_role=None,
+        lock_role=PROTECTION_ROLE,
+    )
     (stage / "result.json").write_bytes(
         _json_bytes(
             {
@@ -797,6 +813,7 @@ def _prepare(
         **({"mist": mist_record} if mist_record is not None else {}),
         **({"cloud": cloud_record} if cloud_record is not None else {}),
         **({"stars": stars_record} if stars_record is not None else {}),
+        **({"rim_light": rim_record} if rim_record is not None else {}),
     }
     manifest["schema_version"] = revision_schema_for_effects(manifest)
     (stage / "manifest.json").write_bytes(_json_bytes(manifest))
@@ -807,7 +824,7 @@ def _prepare(
     for path in sorted((p for p in stage.rglob("*") if p.is_dir()), reverse=True):
         _sync_directory(path)
     _sync_directory(stage)
-    if cloud_record is not None or stars_record is not None:
+    if cloud_record is not None or stars_record is not None or rim_record is not None:
         _validate_revision_directory(
             project, revision, state["developed_id"], str(stage.relative_to(project))
         )
@@ -1545,7 +1562,10 @@ def _matte(
         "local_texture",
         "shadow_fade",
     )
-    if repairing and any(manifest.get(name, {}).get("enabled") for name in rgb_effects):
+    if repairing and (
+        rim_enabled(manifest.get("rim_light"))
+        or any(manifest.get(name, {}).get("enabled") for name in rgb_effects)
+    ):
         from .effects import saved_effect_lock_layers
 
         # The write boundary preserves the saved selected appearance, which may
@@ -1568,7 +1588,9 @@ def _matte(
         )
         if name:
             values = tifffile.imread(saved_asset(project, f"revisions/{rev}/{name}"))
-            if any(locked_manifest.get(effect, {}).get("enabled") for effect in rgb_effects):
+            if rim_enabled(locked_manifest.get("rim_light")) or any(
+                locked_manifest.get(effect, {}).get("enabled") for effect in rgb_effects
+            ):
                 from .effects import saved_effect_lock_layers
 
                 values, _, _ = saved_effect_lock_layers(project, rev, state["developed_id"])
@@ -1763,7 +1785,8 @@ def _matte(
                 {
                     name: dict(record, stale=True)
                     for name, record in manifest.items()
-                    if isinstance(record, dict) and record.get("enabled")
+                    if isinstance(record, dict)
+                    and (rim_enabled(record) if name == "rim_light" else record.get("enabled"))
                 }
             )
             if not np.array_equal(before, merged)
@@ -1950,6 +1973,15 @@ def _matte(
         current_alpha_role=ALPHA_ROLE,
         current_lock_role=PROTECTION_ROLE,
     )
+    rim_record = stage_rim(
+        project,
+        parent,
+        stage,
+        assets,
+        manifest,
+        alpha_role=ALPHA_ROLE,
+        lock_role=PROTECTION_ROLE,
+    )
     # Preparation snapshots requested drafts. A completed matte applies those
     # guides/matting settings but only inherits the previously generated effects.
     pending_recipe = tomllib.loads(snapshots["recipe.toml"].decode())
@@ -1984,6 +2016,10 @@ def _matte(
                 effective_recipe[name] = defaults[name]
             else:
                 effective_recipe.pop(name)
+    if rim_record is None:
+        effective_recipe.pop("rim_light", None)
+    else:
+        effective_recipe["rim_light"] = rim_record["settings"]
     effective_recipe_bytes = (
         snapshots["recipe.toml"]
         if _same_effective_recipe(effective_recipe, pending_recipe, (width, height))
@@ -1999,6 +2035,7 @@ def _matte(
             "local_exposure": exposure or {},
             "local_tone_curve": tone_curve or {},
             "local_texture": texture or {},
+            **({"rim_light": rim_record} if rim_record is not None else {}),
             "shadow_fade": fade or {},
             "spatial_fade": spatial or {},
         }
@@ -2052,6 +2089,7 @@ def _matte(
             "assets": assets,
             **({"local_tone_curve": tone_curve} if tone_curve else {}),
             **({"local_texture": texture} if texture else {}),
+            **({"rim_light": rim_record} if rim_record is not None else {}),
             **({"shadow_fade": fade} if fade else {}),
         },
         effects_off=stale_effects,
@@ -2163,7 +2201,9 @@ def _matte(
             before_foreground = read_rgb16(
                 saved_asset(project, f"revisions/{parent}/corrected_rgb16.tif")
             )
-        if (sharpening or exposure or tone_curve or texture or fade) and not stale_effects:
+        if (
+            sharpening or exposure or tone_curve or texture or fade or rim_record
+        ) and not stale_effects:
             from .effects import saved_effect_lock_layers
 
             before_foreground, _, _ = saved_effect_lock_layers(
@@ -2199,7 +2239,8 @@ def _matte(
             ),
             align_result=mist_record is not None
             or cloud_record is not None
-            or stars_record is not None,
+            or stars_record is not None
+            or rim_record is not None,
         )
     if cleanup:
         for review_name in ("review", "review-before") if repairing else ("review",):
@@ -2277,6 +2318,16 @@ def _matte(
                 else f"; {label} {'ON' if appearance['enabled'] else 'OFF'}"
             )
             path.write_bytes(_json_bytes(record))
+    if rim_record is not None:
+        for review_name in ("review", "review-before") if repairing else ("review",):
+            path = stage / review_name / "manifest.json"
+            record = json.loads(path.read_bytes())
+            rim = before_manifest.get("rim_light") if review_name == "review-before" else rim_record
+            record["rim_light"] = rim
+            record["label"] += " · Rim Light " + (
+                "ON" if rim_enabled(rim) and not stale_effects else "OFF"
+            )
+            path.write_bytes(_json_bytes(record))
     if spatial:
         for review_name in ("review", "review-before") if repairing else ("review",):
             path = stage / review_name / "manifest.json"
@@ -2326,6 +2377,7 @@ def _matte(
         **({"mist": mist_record} if mist_record is not None else {}),
         **({"cloud": cloud_record} if cloud_record is not None else {}),
         **({"stars": stars_record} if stars_record is not None else {}),
+        **({"rim_light": rim_record} if rim_record is not None else {}),
     }
     (stage / "result.json").write_bytes(_json_bytes(result))
     collect_stage_assets(project, stage, assets)
@@ -2355,7 +2407,7 @@ def _matte(
     for path in sorted((p for p in stage.rglob("*") if p.is_dir()), reverse=True):
         _sync_directory(path)
     _sync_directory(stage)
-    if cloud_record is not None or stars_record is not None:
+    if cloud_record is not None or stars_record is not None or rim_record is not None:
         _validate_revision_directory(
             project, revision, state["developed_id"], str(stage.relative_to(project))
         )

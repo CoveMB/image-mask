@@ -983,6 +983,8 @@ def _validate_cloud_semantics(
 
 def revision_schema_for_effects(records: dict[str, Any]) -> int:
     """Optional immutable effects determine the minimum readable revision schema."""
+    if "rim_light" in records:
+        return 5
     if "stars" in records:
         return 4
     return 3 if "cloud" in records else 2
@@ -1045,6 +1047,7 @@ def _validate_revision_files(
     from .background_pattern import read_background_pattern, validate_background_pattern_bindings
     from .cloud_store import parse_cloud_json, validate_cloud_bindings, validate_cloud_revision
     from .mist import parse_mist_json, validate_mist_bindings, validate_mist_revision
+    from .rim_light_store import validate_rim_revision
     from .shadow_fade import validate_shadow_fade_bindings
     from .spatial_fade import validate_spatial_bindings
     from .stars_store import validate_stars_revision
@@ -1098,6 +1101,7 @@ def _validate_revision_files(
     pattern_directory = _asset(project, directory)
     validate_background_pattern_bindings(pattern_directory, manifest)
     validate_mist_bindings(_asset(project, directory), manifest)
+    validate_rim_revision(project, pattern_directory, manifest)
     validate_stars_revision(project, pattern_directory, manifest)
     validate_cloud_bindings(pattern_directory, manifest)
     if "cloud" in manifest and _json_bytes(
