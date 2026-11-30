@@ -4,7 +4,7 @@ import json
 import math
 import re
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -25,7 +25,7 @@ from .assets import (
     revision_hashes,
     stage_asset,
 )
-from .project import ProjectError, _file_signature, _json_bytes, _read_json, check_space, digest
+from .project import ProjectError, _file_signature, _json_bytes, _read_json, digest
 from .rim_light import (
     RIM_ALGORITHM,
     RimArea,
@@ -455,7 +455,7 @@ def stage_rim(
     *,
     alpha_role: str | None,
     lock_role: str,
-    cancel: Callable[[], bool] | None = None,
+    weight: np.ndarray | None = None,
 ) -> RimRecord | None:
     old: RimRecord | None = manifest.get("rim_light")
     if old is None and (request is None or request["action"] == "disable"):
@@ -470,20 +470,11 @@ def stage_rim(
     if request is not None and request["action"] == "apply":
         source = _read_json(project, "source.json")
         size = (source["metadata"]["width"], source["metadata"]["height"])
-        preflight_rim_build(request, size)
-        check_space(project, rim_disk_bytes(size))
         if manifest["developed_id"] != source["developed_id"] or manifest.get("kind") == "prepare":
             raise ProjectError("Rim Light needs a completed base on the same developed image")
-        alpha = _read_plane(
-            stage_asset(project, stage, assets, alpha_role), size, categorical=False
-        )
-        protection = _read_plane(
-            stage_asset(project, stage, assets, lock_role), size, categorical=True
-        )
+        if weight is None or weight.shape != size[::-1] or weight.dtype != np.uint16:
+            raise ProjectError("Rim Light Apply requires aligned frozen weight16")
         settings, area = request["settings"], request["area"]
-        weight = make_rim_weight(alpha, protection, settings, area, cancel=cancel)
-        if settings["enabled"] and not weight.any():
-            raise ProjectError("No eligible rim in the authored strokes and light direction")
         (stage / RIM_PREFIX).mkdir(parents=True)
         raw_settings, raw_area = _json_bytes(dict(settings)), _json_bytes(dict(area))
         (stage / RIM_SETTINGS_ROLE).write_bytes(raw_settings)

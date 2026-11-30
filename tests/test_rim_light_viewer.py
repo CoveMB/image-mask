@@ -90,7 +90,7 @@ def test_rim_raw_cli_and_http_limits(tmp_path, monkeypatch, capsys):
     assert "Duplicate Rim Light" in capsys.readouterr().err
     with running(project) as server:
         action = _json_bytes(viewer_action(project, operation))
-        connection = HTTPConnection("127.0.0.1", server.server_port)
+        connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
         try:
             for body, expected_status in (
                 (action.ljust(65_536, b" "), 202),
@@ -116,6 +116,39 @@ def test_rim_raw_cli_and_http_limits(tmp_path, monkeypatch, capsys):
                 assert response.status == expected_status, payload
         finally:
             connection.close()
+
+
+def test_oversized_escaped_rim_cli_key_avoids_unbounded_read(tmp_path, monkeypatch, capsys):
+    from blackmask.cli import main
+
+    project, _, _ = fixture_project(tmp_path)
+    path = tmp_path / "oversized.json"
+    path.write_bytes(b'{"notes":"' + b"x" * 131_072 + b'","rim_\\u006cight":{"action":"disable"}}')
+    monkeypatch.setattr(sys, "argv", ["blackmask", "run", str(project), "--request", str(path)])
+    original = Path.read_bytes
+
+    def read_bytes(source):
+        if source == path:
+            raise AssertionError("Oversized Rim request entered the unbounded CLI reader")
+        return original(source)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert main() == 1
+    assert "Rim Light JSON exceeds 65536 bytes" in capsys.readouterr().err
+
+
+def test_rim_snapshot_only_sends_working_strokes(tmp_path):
+    project, _, _, first = applied_rim(tmp_path)
+    second = operations.apply_operation(
+        project, rim_request(project, settings=dict(SETTINGS, amount=0.4))
+    )
+    with running(project) as server:
+        snapshot = server.snapshot()
+    saved = {row["revision"]: row for row in snapshot["revisions"]}
+    assert saved[first["revision"]]["rim_light"] == first["rim_light"]
+    assert saved[first["revision"]]["rim_area"] is None
+    assert saved[second["revision"]]["rim_light"] == second["rim_light"]
+    assert saved[second["revision"]]["rim_area"] == AREA
 
 
 @pytest.mark.parametrize(("other_effects", "repair"), [(False, False), (True, False), (True, True)])
