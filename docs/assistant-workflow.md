@@ -442,8 +442,9 @@ no model download, and is not part of portable Appearance recipes.
 
 Treat Lift and Shade as authored regions on photographed colour, not inferred
 three-dimensional surfaces. They neither repair an unwanted matte nor recover
-unrecorded detail. Near/far accents provide pictorial occlusion through the
-existing alpha; they do not estimate real distance between subject parts.
+unrecorded detail. **Apply Stars** uses the saved matte automatically. Evaluate
+the quietness of the subject interior, the soft glints near protruding tips and
+clear background on matching crops. Particle depth controls optional accents.
 Do not replace Local exposure or Local texture settings to emulate Stars.
 Their [independent evaluation](validation.md#local-texture) remains useful when
 the user intends a tonal or detail adjustment. [Rim Light](workflow.md#rim-light)
@@ -456,8 +457,8 @@ with a configured oval and positive EV, and set **Number of stars** or
 **Amount (%)** to zero. Compare both against the combined base particles and
 relief on the same crop. At a fixed seed, Count and positive depth amount,
 compare Near, Far and Both, then inspect the intended delivery scale. Watch
-focal insect detail, bright flecks, flattened folds, oval transitions, weak
-occlusion and disappearing dust. Explicit hard locks protect detail in both
+focal insect detail, bright flecks, flattened folds, oval transitions, soft
+edges and disappearing dust. Explicit hard locks protect detail in both
 stages. A neutral or adverse result can remain OFF.
 
 The three OFF comparisons are mutually exclusive, read-only views of the

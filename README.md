@@ -135,8 +135,9 @@ detail. Apply or compare the saved layer offline. Native editable exports keep t
 settings, and both framing modes support editable delivery. [Mist workflow](docs/workflow.md#mist)
 
 **Stars** adds a continuous, seeded field ranging from sparse points to fine
-stardust. Optional near and far accents provide pictorial depth; far accents
-follow the saved matte's occlusion. Independent Lift and Shade ovals provide
+stardust. **Apply Stars** uses the saved matte to preserve the clear-background
+field and favor a few soft foreground glints near the subject's tips. Optional
+Near and Far accents add pictorial depth. Independent Lift and Shade ovals provide
 mild surface relief on the Result without changing Local exposure or saved
 foreground pixels. Apply the draft explicitly and compare saved Stars, relief
 or depth OFF. Hard locks protect both stages. Native editable deliveries retain

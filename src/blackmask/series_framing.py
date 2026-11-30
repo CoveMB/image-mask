@@ -46,6 +46,7 @@ from .spatial_fade import (
     uses_lit_fade_target,
 )
 from .stars import (
+    STARS_ALGORITHM,
     STARS_TILE_SIZE,
     StarLockFootprints,
     StarsOperands,
@@ -518,6 +519,7 @@ def preflight_series_stars(
     native_wh: tuple[int, int],
     settings: StarsSettings,
     *,
+    algorithm: str = STARS_ALGORITHM,
     retained_bytes: int = 0,
     additional_native_bytes: int = 0,
     decode_protection: bool = True,
@@ -583,6 +585,7 @@ def preflight_series_stars(
         settings,
         native_wh,
         viewport,
+        algorithm=algorithm,
         subject_filter_bounds=support,
         retained_bytes=baseline["estimated_peak_bytes"],
         additional_native_bytes=extra,
@@ -1050,6 +1053,7 @@ def render_series(
             sampling,
             native_wh,
             stars.settings,
+            algorithm=stars.algorithm,
             retained_bytes=foreground.nbytes + alpha16.nbytes,
             decode_protection=False,
             additional_native_bytes=stars.protection.nbytes,

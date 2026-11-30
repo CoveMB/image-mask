@@ -965,6 +965,9 @@ Keep the native companion with a framed delivery. See the
 ## Stars
 
 Stars adds optional continuous points and fine stardust to the saved **Result**.
+New applications use the saved matte to occlude rear stars and favor a few
+foreground glints near tips and other protruding shapes. Their soft halos
+can cross the subject edge. The existing field shows through clear background.
 Its Surface relief section shapes existing subject colour with one Lift oval
 and one Shade oval. Particle depth adds a few soft near/far accents. These are
 authored appearance controls; they do not infer a petal surface, reconstruct
@@ -978,9 +981,9 @@ comparisons when deciding whether the photographed detail needs adjustment.
    and **Seed**. **Next star pattern** increments the seed, wrapping after
    4,294,967,295. Changing the pattern leaves your relief ovals in place.
 3. For depth accents, raise **Particle depth (%)** and select **Near**, **Far** or
-   **Both**. Far accents use the saved matte for occlusion; near accents may cross
-   the silhouette. Their placement is seeded, so a particular seed may have few
-   visible overlaps with the subject.
+   **Both**. Near uses the same glint placement as base stars. Far follows the
+   matte's occlusion. The seed and local matte shape can yield zero foreground
+   glints. Partial alpha lets some rear light through.
 4. For relief, choose **Lift** or **Shade** in **Oval to edit**, select
    **Add selected oval**, and enable **Surface relief**. Use canvas
    placement/handles, or enter native centre, radii, rotation and softness
@@ -990,6 +993,8 @@ comparisons when deciding whether the photographed detail needs adjustment.
    that role unconfigured. A missing oval never means the entire image. This
    geometry is independent of Background light.
 5. Select **Apply Stars**. Form edits remain unapplied until this action succeeds.
+   Applying the same settings on a historical Stars result creates a new
+   subject-aware revision. Reopening the older revision uses its saved renderer.
    Inspect matching native crops, then the intended delivery size. **Compare
    Stars OFF** bypasses both stages; **Compare Relief OFF** retains all particles;
    **Compare Depth OFF** retains base stars and relief. Only one comparison is
@@ -1022,7 +1027,8 @@ comparisons when deciding whether the photographed detail needs adjustment.
 | Oval rotation / softness | Per authored oval | [0,360) degrees and 0.05–1 |
 
 Count 0 and Amount 0 disable **particles only**. Relief can remain visible with
-either at zero. Depth 0 removes only the additional accents. The first 192 base
+either at zero. Depth 0 removes only the additional accents. Base stars still
+use the matte. The first 192 base
 entries are ordinary points, with only three possible ray profiles; increasing
 Count beyond 192 adds fine dust without moving or renormalizing existing stars.
 The selected count is not a promise of that many individually visible points.
@@ -1054,10 +1060,16 @@ natively before resizing. Native aligned rendering remains the reference for
 exact bypasses; thumbnails and lossy viewing files are not pixel-preservation
 proofs.
 
+Use **Preview saved placement** to inspect a named member's placed draft.
+Its integer translation preserves aligned native overlap and keeps the
+mask editable in native coordinates. [Library placement and finals](library.md)
+
 Choose `editable` for a reconstructable final delivery. A Stars-bearing delivery
-uses version 11 even when OFF and retains the exact alpha asset, hard protection,
-settings, pre-relief foreground and remaining composition operands. Framed
-editable output also needs its native companion folder. Keep both together.
+retains the exact alpha asset, hard protection, settings, pre-relief foreground
+and remaining composition operands. New subject-aware Stars uses delivery
+version 13, including OFF. Historical deliveries use the version associated
+with their saved algorithm and Rim Light presence. Keep any framed primary
+with its native editable companion.
 
 Large Count, broad regions, extreme layouts or extensive review evidence can
 exceed the bounded work/memory allowance. The operation fails with its existing

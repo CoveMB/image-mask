@@ -1,6 +1,8 @@
 """Versioned portable Stars operands, publication guards and permanent delivery validation."""
 
+import base64
 import copy
+import gzip
 import io
 import json
 import math
@@ -52,6 +54,48 @@ def load_record(directory):
     return json.loads((directory / "manifest.json").read_bytes())
 
 
+def historical_stars(tmp_path, version="v11"):
+    fixture = Path(__file__).with_name("fixtures") / "stars-v1.json"
+    capture = json.loads(fixture.read_bytes())[version]
+    project = tmp_path / "project"
+    project.mkdir(parents=True)
+    files = json.loads(gzip.decompress(base64.b64decode(capture["project_gzip"])))
+    for name, data in files.items():
+        dest = project / name
+        assert dest.resolve().is_relative_to(project)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(base64.b64decode(data))
+    (tmp_path / "source.tif").write_bytes(base64.b64decode(capture["source"]))
+    return project, capture
+
+
+@pytest.mark.parametrize("version", ["v11", "v12"])
+def test_legacy_stars_delivery_replays_original_pixels_and_notes(tmp_path, monkeypatch, version):
+    project, capture = historical_stars(tmp_path, version)
+    result = deliver(project, capture["revision"], variants=("editable",))
+    directory = Path(result["directory"])
+    record = load_record(directory)
+    assert (
+        record["export_version"] == record["encoding"]["version"] == f"requested-result-{version}"
+    )
+    assert record["stars"] == capture["record"]["stars"]
+    assert export._delivery_notes(capture["record"]) == capture["notes"].encode()
+    assert (directory / "README.txt").read_text() == capture["notes"]
+    expected = export.read_rgb16(directory / "result_rgb16.tif")
+    assert digest(expected.tobytes()) == capture["rgb16_sha256"]
+    snippet = (
+        capture["notes"].split("BEGIN PYTHON REPLAY\n", 1)[1].split("\nEND PYTHON REPLAY", 1)[0]
+    )
+    runner = tmp_path / "replay.py"
+    runner.write_text(snippet)
+    detached = tmp_path / "editable"
+    shutil.copytree(directory, detached)
+    project.rename(tmp_path / "offline")
+    (tmp_path / "source.tif").unlink()
+    monkeypatch.chdir(detached)
+    np.testing.assert_array_equal(runpy.run_path(str(runner))["result"], expected)
+
+
 def test_off_stars_is_versioned_and_editable(tmp_path, monkeypatch):
     save = Image.Image.save
 
@@ -67,7 +111,7 @@ def test_off_stars_is_versioned_and_editable(tmp_path, monkeypatch):
     off = operations.apply_operation(project, stars_request(project, disable=True))
     output = Path(deliver(project, off["revision"], variants=("editable",))["directory"])
     record = load_record(output)
-    assert record["export_version"] == record["encoding"]["version"] == "requested-result-v11"
+    assert record["export_version"] == record["encoding"]["version"] == "requested-result-v13"
     assert record["stars"] == off["stars"]
     assert json.loads((output / "stars_settings.json").read_bytes()) == dict(
         config(), enabled=False
@@ -279,6 +323,13 @@ def reference_particles(incoming, alpha, locked, value):
     # Scalar unit-cell reference, including the compact profile antiderivative
     # and the independent catalog domains. Uses no production Stars code.
     h, w = alpha.shape
+
+    def integrated(x, y, centre_x, centre_y, sx, sy):
+        return integral(x, x + 1, centre_x, sx, w) * integral(y, y + 1, centre_y, sy, h)
+
+    # This tiny fixture fits the midpoint grid at full resolution.
+    assert w <= 128 and h <= 128
+    r = max(1.0, 0.4 * math.sqrt(float(alpha.sum()) / (65535 * math.pi)))
     survival = np.ones((h, w))
     mask = 2**32 - 1
     for name, count, salt in (
@@ -290,12 +341,13 @@ def reference_particles(incoming, alpha, locked, value):
             continue
         for i in range(count):
             uniforms = []
-            for channel in range(4):
+            for channel in range(5):
                 bits = ((i * 0x9E3779B1) ^ (channel * 0x85EBCA77) ^ value["seed"] ^ salt) & mask
                 bits = ((bits ^ (bits >> 16)) * 0x7FEB352D) & mask
                 bits = ((bits ^ (bits >> 15)) * 0x846CA68B) & mask
                 uniforms.append(((bits ^ (bits >> 16)) + 0.5) / 2**32)
-            u, v, us, ua = uniforms
+            u, v, us, ua, ticket = uniforms
+            centre_x, centre_y = w * u, h * v
             if name == "base":
                 sigma, amplitude = (
                     (0.40 + 0.50 * us, 0.40 + 0.60 * ua)
@@ -310,16 +362,45 @@ def reference_particles(incoming, alpha, locked, value):
             components: list[tuple[float, float, float]] = [(1, 1, 1)]
             if name == "base" and i in (0, 64, 128):
                 components = [(0.8, 1, 1), (0.1, 3, 0.16), (0.1, 0.16, 3)]
+            front = 0.0
+            centre = alpha[int(centre_y), int(centre_x)]
+            if name != "far" and centre:
+                coverage = vector_x = vector_y = 0.0
+                for ring in range(8):
+                    radius = r * math.sqrt((ring + 0.5) / 8)
+                    for spoke in range(32):
+                        angle = math.tau * (spoke + (ring % 2) / 2) / 32
+                        dx, dy = math.cos(angle), math.sin(angle)
+                        col = min(w - 1, max(0, math.floor(centre_x + radius * dx)))
+                        row = min(h - 1, max(0, math.floor(centre_y + radius * dy)))
+                        a = int(alpha[row, col]) / 65535
+                        coverage += a
+                        vector_x += a * dx
+                        vector_y += a * dy
+
+                def smooth(t):
+                    z = min(1, max(0, t))
+                    return z**2 * (3 - 2 * z)
+
+                bias = math.hypot(vector_x, vector_y) / coverage if coverage else 0.0
+                if ticket < 0.01 + 0.69 * smooth((0.85 - coverage / 256) / 0.50) * smooth(
+                    (bias - 0.20) / 0.59
+                ):
+                    front = int(centre) / 65535
+            energy = sum(k * sx * sy for k, sx, sy in components)
             for y, x in np.ndindex(alpha.shape):
-                mean = sum(
-                    k
-                    * integral(x, x + 1, w * u, sigma * sx, w)
-                    * integral(y, y + 1, h * v, sigma * sy, h)
+                profile = sum(
+                    k * integrated(x, y, centre_x, centre_y, sigma * sx, sigma * sy)
                     for k, sx, sy in components
                 )
-                visibility = 1 - alpha[y, x] / 65535 if name == "far" else 1
+                visibility = 1 - alpha[y, x] / 65535
+                mean = (1 - front) * visibility * profile
+                if front:
+                    core = integrated(x, y, centre_x, centre_y, sigma, sigma)
+                    halo = integrated(x, y, centre_x, centre_y, 3 * sigma, 3 * sigma)
+                    mean += front * energy * (0.8 * core + 0.2 / 9 * halo)
                 strength = value["depth"]["amount"] if name != "base" else 1
-                survival[y, x] *= 1 - value["amount"] * strength * amplitude * mean * visibility
+                survival[y, x] *= 1 - value["amount"] * strength * amplitude * mean
     result = incoming.copy()
     for y, x in np.ndindex(alpha.shape):
         if survival[y, x] < 1 and not locked[y, x]:

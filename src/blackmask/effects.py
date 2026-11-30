@@ -107,14 +107,15 @@ from .spatial_fade import (
     spatial_fade_files,
     validate_spatial_fade,
 )
-from .stars import STARS_ALGORITHM
 from .stars_store import (
     ALPHA_ROLE,
     PROTECTION_ROLE,
     parse_stars_json,
     read_stars_request_bytes,
     stage_stars,
+    stars_execution_version,
     stars_settings_to_recipe,
+    target_stars_algorithm,
     validate_stars_operation,
 )
 from .texture import (
@@ -192,8 +193,14 @@ def preflight_stars_operation(project: Path, operation: dict[str, Any]) -> dict[
     if operation["developed_id"] != source["developed_id"]:
         raise ProjectError("Stale Stars developed source")
     if change["action"] == "apply":
+        algorithm = target_stars_algorithm(change, None)
+        assert algorithm is not None
         preflight_native_views(
-            change["settings"], size, [[0, 0, *size]], extra_result_panel="overview"
+            change["settings"],
+            size,
+            [[0, 0, *size]],
+            algorithm=algorithm,
+            extra_result_panel="overview",
         )
     return change
 
@@ -2607,12 +2614,17 @@ def run_effects(
     if identity["execution"] is not None and (cloud_changed or parent_cloud is not None):
         identity["execution"]["version"] = "validated-effects-v12-cloud"
         identity["execution"]["algorithms"]["cloud"] = CLOUD_ALGORITHM
-    if identity["execution"] is not None and (stars_changed or parent_stars is not None):
-        identity["execution"]["version"] = "validated-effects-v13-stars"
-        identity["execution"]["algorithms"]["stars"] = STARS_ALGORITHM
+    stars_algorithm = target_stars_algorithm(stars_request, parent_stars)
+    if stars_apply:
+        identity["inputs"]["stars_algorithm"] = stars_algorithm
     if identity["execution"] is not None and (rim_changed or parent_rim is not None):
         identity["execution"]["version"] = "validated-effects-v14-rim-light"
         identity["execution"]["algorithms"]["rim_light"] = RIM_ALGORITHM
+    if identity["execution"] is not None and stars_algorithm is not None:
+        identity["execution"]["version"] = stars_execution_version(
+            stars_algorithm, rim_present=rim_changed or parent_rim is not None
+        )
+        identity["execution"]["algorithms"]["stars"] = stars_algorithm
     for name, changed, applying, previous in (
         ("mist", mist_changed, mist_apply, parent_mist),
         ("cloud", cloud_changed, cloud_apply, parent_cloud),

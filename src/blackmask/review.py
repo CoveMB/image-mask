@@ -60,7 +60,7 @@ from .project import (
 )
 from .series_framing import SeriesSamplingPlan, SeriesSettings
 from .spatial_fade import SpatialFadeOperands
-from .stars import StarsOperands, StarsSettings, stars_active
+from .stars import STARS_ALGORITHM, StarsOperands, StarsSettings, stars_active
 
 
 def review_panels(
@@ -189,6 +189,7 @@ def write_review(
             stars.settings,
             stars.native_size_wh,
             validated,
+            algorithm=stars.algorithm,
             retained_bytes=source.nbytes
             + foreground.nbytes
             + stars.alpha16.nbytes
@@ -330,6 +331,7 @@ def write_revision_overview(
             stars.settings,
             stars.native_size_wh,
             boxes,
+            algorithm=stars.algorithm,
             retained_bytes=source.nbytes
             + foreground.nbytes
             + stars.alpha16.nbytes
@@ -1055,7 +1057,11 @@ def _series_preview_sampling(alpha16: np.ndarray, settings: SeriesSettings) -> S
 
 
 def preflight_presentation_stars_visits(
-    alpha16: np.ndarray, stars_settings: StarsSettings, presentation: dict[str, Any]
+    alpha16: np.ndarray,
+    stars_settings: StarsSettings,
+    presentation: dict[str, Any],
+    *,
+    algorithm: str = STARS_ALGORITHM,
 ) -> int:
     """Charge an entire comparison presentation before rendering any of its other views."""
     from .framing import preflight_margin_stars, validate_margins
@@ -1067,20 +1073,14 @@ def preflight_presentation_stars_visits(
     if presentation["mode"] == "add-margins":
         margins = validate_margins(presentation["margins"], size)
         _, visits = preflight_margin_stars(
-            size, margins, stars_settings, retained_bytes=alpha16.nbytes
+            size, margins, stars_settings, algorithm=algorithm, retained_bytes=alpha16.nbytes
         )
         return visits
     if presentation["mode"] == "match-series":
         plan = _series_preview_sampling(alpha16, validate_series_settings(presentation["settings"]))
-        estimate = preflight_series_stars(
-            plan, size, stars_settings, retained_bytes=alpha16.nbytes
-        ).estimate
-        return (
-            estimate.profile_visits
-            + estimate.alpha_intersections
-            + estimate.relief_cell_visits
-            + estimate.lock_pixel_visits
-        )
+        return preflight_series_stars(
+            plan, size, stars_settings, algorithm=algorithm, retained_bytes=alpha16.nbytes
+        ).estimate.total_visits
     raise ProjectError("Unknown presentation preview mode")
 
 
@@ -1112,8 +1112,7 @@ def render_presentation_preview(
     weight, opacity = saved_shading(project, revision, alpha, loaded_manifest)
     spatial = saved_spatial_fade(project, revision, alpha, loaded_manifest)
     directory = saved_asset(project, f"revisions/{revision}")
-    stars_settings = loaded_manifest.get("stars", {}).get("settings")
-    active_stars = stars_settings is not None and stars_active(stars_settings)
+    stars_record = loaded_manifest.get("stars")
     native_wh = (foreground.shape[1], foreground.shape[0])
     retained = foreground.nbytes + alpha.nbytes + (0 if weight is None else weight.nbytes)
     stars = None
@@ -1137,8 +1136,14 @@ def render_presentation_preview(
         layout = sampling.layout
         width, height = layout.output_dimensions_wh
         display = sampling.display_dimensions_wh
-        if active_stars and stars_settings is not None:
-            preflight_series_stars(sampling, native_wh, stars_settings, retained_bytes=retained)
+        if stars_record is not None and stars_active(stars_record["settings"]):
+            preflight_series_stars(
+                sampling,
+                native_wh,
+                stars_record["settings"],
+                algorithm=stars_record["algorithm"],
+                retained_bytes=retained,
+            )
             stars = saved_stars(project, directory, loaded_manifest, alpha16=alpha)
         backdrop_only = None
         if dither_background:
@@ -1180,8 +1185,14 @@ def render_presentation_preview(
         margins = validate_margins(
             presentation["margins"], (foreground.shape[1], foreground.shape[0])
         )
-        if active_stars and stars_settings is not None:
-            preflight_margin_stars(native_wh, margins, stars_settings, retained_bytes=retained)
+        if stars_record is not None and stars_active(stars_record["settings"]):
+            preflight_margin_stars(
+                native_wh,
+                margins,
+                stars_record["settings"],
+                algorithm=stars_record["algorithm"],
+                retained_bytes=retained,
+            )
             stars = saved_stars(project, directory, loaded_manifest, alpha16=alpha)
         base_background, background = saved_backgrounds(project, directory, loaded_manifest)
         shown = display_background(background, saved_pattern(project, directory, loaded_manifest))
@@ -1683,7 +1694,12 @@ def _comparison_project_locked(
             else []
         )
         presentation_visits = (
-            preflight_presentation_stars_visits(alpha, selected_stars["settings"], presentation)
+            preflight_presentation_stars_visits(
+                alpha,
+                selected_stars["settings"],
+                presentation,
+                algorithm=selected_stars["algorithm"],
+            )
             if presentation is not None and selected_stars is not None
             else 0
         )

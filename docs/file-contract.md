@@ -1492,9 +1492,9 @@ OFF. A later authored RGB lock can capture the donor's selected appearance.
 That captured value is part of the new base and stays protected in Rim ON,
 Rim OFF and BASE. The donor revision retains its historical pre-Rim values.
 
-Both delivery version fields use `requested-result-v12` whenever Rim is
-present. The record includes the verified Rim settings and bindings, the
-geometry algorithm and SciPy runtime identity. It binds the current alpha file
+Rim Light deliveries follow the [delivery version precedence](#requested-result-deliveries).
+The record includes the verified Rim settings and bindings, the geometry
+algorithm and SciPy runtime identity. It binds the current alpha file
 and the decoded selected and pre-Rim RGB16 independently of the frozen geometry.
 Native editable deliveries add
 `pre_rim_foreground_rgb16.tif`, `rim_weight16.png`, `rim_settings.json`,
@@ -1855,10 +1855,11 @@ saved bytes for recovery.
 
 Stars has two optional stages in one photo-specific record: temporary surface
 relief before Result composition, and continuous particles after Cloud and
-Mist/Vapor. The algorithm is `linear-srgb-continuous-stars-depth-relief-v1`.
-No earlier experimental Stars schema is a supported saved format. Existing
-schema-2/3 projects remain readable without migration; an older reader that
-does not support revision schema 4 rejects Stars revisions, including OFF.
+Mist/Vapor. The original renderer is `linear-srgb-continuous-stars-depth-relief-v1`.
+New applications use `linear-srgb-subject-aware-stars-v2`. The saved algorithm
+selects the renderer, including on reopening and replay. Stars requires revision
+schema 4, or schema 5 when Rim Light is present. Existing schema-2/3 projects
+remain readable without migration.
 
 ### Settings, requests and recipe representation
 
@@ -1954,15 +1955,23 @@ including an equivalent PNG encoding. The ancestry walk rejects cycles and
 substitution in an intermediate prepare. These are independent parent/operand
 witnesses; they cannot authenticate a wholly rewritten project history.
 
-Only a completed donor can supply a Stars-bearing effects edge, including
-Disable or an unrelated inherited effect. Matte/repair completes a prepare by
-retaining saved settings and binding validated new alpha/protection; it does not
-silently apply the pending Stars draft. Restore preserves the normal recovery
-and acceptance rules. Source or dimension changes cannot transfer Stars.
-Pending viewer bindings also include alpha, so incompatible draft rebinds fail.
-Stars-bearing effects use execution identity `validated-effects-v13-stars`,
-which takes precedence over earlier effect identities and includes SciPy for
-the analytic Gaussian integral even without Local texture.
+Only a completed donor can supply a Stars-bearing effects edge. An explicit
+new Apply selects v2, even with identical settings or the master OFF.
+`effects_reuse.inputs.stars_algorithm` binds this choice to the retained Apply
+request. A historical Apply without that marker selects v1. Disable, unrelated
+effects (including Rim Light), prepare, matte and repair inherit the donor
+algorithm. Matte/repair also binds the current alpha and lock. Restore retains
+the normal recovery and acceptance rules. Viewer draft rebind requires matching
+alpha, source, dimensions and protection.
+
+When runtime metadata is available, record the algorithm at
+`effects_reuse.execution.algorithms.stars`. Execution versions are
+`validated-effects-v15-subject-stars` for v2 with or without Rim Light,
+`validated-effects-v14-rim-light` for v1 with Rim Light, and
+`validated-effects-v13-stars` for v1 without Rim Light. Rim Light keeps its
+own algorithm entry. Missing runtime metadata disables reuse. A valid saved
+Apply still keeps its algorithm. The numerical runtime includes SciPy for the
+analytic Gaussian integral.
 
 ### Native composition and exact bypasses
 
@@ -2024,10 +2033,32 @@ components, and divide by the **full** footprint area, including any part
 outside native bounds. For far accents, integrate within each intersected
 native cell, multiply by that cell's visibility `(1-alpha16/65535)`, and sum
 before dividing by the full area. This preserves the correlation between
-profile and alpha. Base and near profiles are independent of alpha.
+profile and alpha. In v1, base and Near profiles are independent of alpha.
 
-Let `profile_mean_i` denote that footprint average, with visibility included
-for far accents. Each point's emission is
+V2 keeps the same native catalogue. For base and Near, take centre coverage
+`a=alpha16[floor(y),floor(x)]/65535`. Estimate the subject area using up to
+128 samples per axis at positions `floor((2j+1)*L/(2*n))`, where
+`n=min(L,128)`. Multiply their mean coverage by the native pixel area
+`W*H`. For positive `a` and estimated area, use radius
+`R=max(1,0.4*sqrt(area/pi))`. Sample eight equal-area rings at
+`R*sqrt((j+0.5)/8)` and 32 directions per ring at
+`2*pi*(k+(j%2)/2)/32`. Floor and clamp the coordinates to the native
+image. Let `c` be mean coverage and `b` the length of the coverage-weighted
+sum of unit directions divided by total coverage, using zero for an empty
+sum. With `S(t)=z*z*(3-2*z)` and `z=clip(t,0,1)`, use `g=a` when the
+uniform hash at channel 4 falls strictly below
+`0.01+0.69*S((0.85-c)/0.50)*S((b-0.20)/0.59)`. Otherwise use `g=0`.
+
+For each v2 base or Near point, integrate its original profile against
+`(1-g)*(1-alpha16/65535)` inside each native cell. Add a foreground
+profile with peak weights `g*H*0.80` at sigma `s` and `g*H*(0.20/9)`
+at sigma `3s`, where `H=sum(weight*sx*sy/s**2)` over original components.
+The profile has finite support and the halo reaches `9s` along each axis.
+The foreground profile preserves integrated energy before clipping,
+compositing and locks. Far retains its original occluded profile.
+
+Let `profile_mean_i` denote the combined visible footprint average using the
+saved algorithm. Each point's emission is
 `e_i=Amount*intrinsic_i*profile_mean_i*depth_factor`, where `depth_factor` is
 one for base points and `depth.amount` for a selected accent class. Combine
 these averages in ascending base, near, far order with `e=1-product(1-e_i)`.
@@ -2072,11 +2103,14 @@ native piecewise-constant weights over the full footprint. This is an explicit
 approximation to native relief followed by resizing. Every projected change is
 blocked by a categorical lock anywhere in its optical or contributing subject
 filter support; negative filter weights cannot cancel a lock. Exact aligned
-native placement uses the native lock without filter expansion.
+native placement uses the native lock without filter expansion. A named
+member's saved-placement preview and delivery use the same registered native
+geometry. A frozen presentation checks its approved revision, settings,
+algorithm and exact output pixels.
 
 Additional Stars memory is limited to 512 MiB, catalog to less than 1 MiB,
 projection axes/prefix scratch to 16 MiB, working colour/emission tiles to
-512×512, and combined profile, far-alpha, relief-cell and lock work to
+512×512, and combined placement, profile, visibility, relief and lock work to
 100 million visits. Newly decoded operands, codec scratch, owned Result/relief
 copies and projected iterator buffers are charged before allocation. Retained
 baseline memory is reported separately. Three grouped channel iterators retain
@@ -2087,18 +2121,18 @@ the application does not silently reduce Count or quality. Disk-space checks
 are separate from memory admission. Both the viewer and the effects operation
 admit native Apply geometry and work using saved source metadata before full
 project, layer or developed-image reads. Full validation and writer-lock
-rechecks still follow. A Match series export can first need validated native
+rechecks still follow. Match series and saved-placement can first need validated native
 alpha, layout and sampling to estimate Stars work. This estimate precedes
 Stars rendering, composed-output allocation and publication of either delivery.
 A framed editable request sums the visits for its missing renders. A fresh Add
-margins pair decorates the native rectangle twice. A fresh Match series pair
+margins pair decorates the native rectangle twice. A fresh Match series or saved-placement pair
 charges the native companion and the projected primary at their respective
 geometries. An intact validated companion contributes zero new visits, and a
 fully validated pair requires no new rendering. The memory limit applies to
 each render phase separately.
 
-Stars-bearing deliveries, including OFF, use `requested-result-v11` in both
-version fields when Rim Light is absent. Native editable carries `stars_settings.json`, categorical
+See the [delivery version precedence](#requested-result-deliveries) for
+Stars, including OFF. Native editable carries `stars_settings.json`, categorical
 `stars_hard_protection.png`, the exact authoritative alpha asset bytes in
 `alpha16.png`, and the selected **pre-relief** foreground in
 `foreground_rgb16.tif`. The decoded foreground pixel digest is bound to
@@ -2108,11 +2142,13 @@ from the validated revision. Re-encoding alpha is not interchangeable with
 copying its bound PNG bytes. Replay notes describe both stages and include
 executable native reconstruction from the delivered upstream operands.
 Normal reuse and processing-cache validation derive expected Stars metadata and
-versions from the selected revision. A framed editable companion is resolved
+versions from the selected revision. With Rim Light, the pre-relief TIFF already
+includes saved Rim Light and Shadow fade. Its current alpha and Stars lock are
+independent of the frozen Rim alpha and lock. A framed editable companion is resolved
 and validated at its independently derived canonical destination; a primary's
 own child claim is not its witness. Exact reconstruction is scoped to the
-recorded runtime, including SciPy; a different numerical runtime can
-conservatively block v11 cache validation.
+recorded runtime, including SciPy. A different numerical runtime can
+conservatively block cache validation.
 
 For a plain or cleanup-selected foreground, cache validation derives the
 expected pixel digest from the authoritative saved TIFF. If an analytic
@@ -2528,9 +2564,10 @@ Delivery manifests remain schema 2. Without Rim Light, Stars or Cloud, they iden
 `requested-result-v6` for Mist, `requested-result-v7` for a saved Lit backdrop
 target, `requested-result-v8` for the original Vapor pattern, or
 `requested-result-v9` for Vapor pattern 2. Cloud uses `requested-result-v10`
-in both version fields. A Stars record takes precedence over Cloud and uses
-`requested-result-v11`. A [Rim Light record](#saved-rim-light), including OFF,
-takes precedence over all other versions and uses `requested-result-v12`.
+in both version fields. A v1 Stars record takes precedence over Cloud and
+uses `requested-result-v11`. A [Rim Light record](#saved-rim-light) on its own
+or with v1 Stars uses `requested-result-v12`. A v2 Stars record with or without
+Rim Light uses `requested-result-v13`. These rules include saved OFF records.
 They also identify the selected revision,
 raw source/revision-manifest hashes, effective recipe hash, explicit draft status,
 mode/settings/geometry/algorithm, requested variants, native asset/effect identities,

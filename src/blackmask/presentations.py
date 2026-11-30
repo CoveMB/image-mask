@@ -46,10 +46,12 @@ from .series_framing import (
     SeriesLayout,
     estimate_series_resources,
     nonzero_alpha_bounds,
+    preflight_series_stars,
     render_series,
     series_sampling_plan,
     validate_series_cloud_work,
 )
+from .stars import stars_active
 from .stars_store import saved_stars
 
 TIFF = "result_rgb16.tif"
@@ -183,6 +185,16 @@ def _render_placed(
     directory = saved_asset(project, f"revisions/{revision}")
     w, h = placement.output_dimensions_wh
     dither = placement.rgb8_encoding == "backdrop-coordinate-dither-v1"
+    stars = manifest.get("stars")
+    if stars is not None and stars_active(stars["settings"]):
+        preflight_series_stars(
+            sampling,
+            (alpha.shape[1], alpha.shape[0]),
+            stars["settings"],
+            algorithm=stars["algorithm"],
+            retained_bytes=foreground.nbytes + alpha.nbytes,
+            additional_native_bytes=w * h if dither else 0,
+        )
     if "cloud" in manifest:
         validate_series_cloud_work(
             sampling, (alpha.shape[1], alpha.shape[0]), manifest["cloud"]["settings"]
@@ -216,9 +228,7 @@ def _render_placed(
         background_pattern_settings=manifest.get("background_pattern", {}).get("settings"),
         mist=saved_mist(project, directory, manifest),
         cloud=saved_cloud(project, directory, manifest),
-        stars=saved_stars(project, directory, manifest, alpha16=alpha)
-        if "stars" in manifest
-        else None,
+        stars=saved_stars(project, directory, manifest, alpha16=alpha),
         backdrop_only=backdrop,
     )
     return pixels, backdrop

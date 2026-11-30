@@ -406,7 +406,7 @@ def test_crop_retains_support_of_near_particle_centered_outside(tmp_path):
 
 
 def test_multi_crop_combined_work_is_rejected_before_decode(tmp_path):
-    from blackmask.stars import StarViewport, estimate_stars_resources
+    from blackmask.stars import STARS_ALGORITHM, StarViewport, estimate_stars_resources
 
     size = (800, 800)
     alpha = np.broadcast_to(np.uint16(65535), size)
@@ -417,7 +417,13 @@ def test_multi_crop_combined_work_is_rejected_before_decode(tmp_path):
     visits = one.relief_cell_visits + one.lock_pixel_visits
     assert 0 < visits < 100_000_000
     manifest = {
-        "stars": {"width": 800, "height": 800, "settings": config, "alpha_sha256": "a" * 64}
+        "stars": {
+            "width": 800,
+            "height": 800,
+            "settings": config,
+            "alpha_sha256": "a" * 64,
+            "algorithm": STARS_ALGORITHM,
+        }
     }
     with pytest.raises(ProjectError, match="100 million"):
         export.load_native_stars(

@@ -442,7 +442,7 @@ def test_rim_rebuild_admits_only_rendered_stars_rows(tmp_path, monkeypatch):
 
     project, _, _ = fixture_project(tmp_path)
     stars = operations.apply_operation(
-        project, stars_request(project, dict(settings(lift=True, shade=True), star_count=0))
+        project, stars_request(project, dict(settings(lift=True, shade=True), star_count=24))
     )
     operations.apply_operation(project, rim_request(project))
     prepared = repair_guides(project, [2, 1, 4, 3])
@@ -453,7 +453,12 @@ def test_rim_rebuild_admits_only_rendered_stars_rows(tmp_path, monkeypatch):
     ):
         stale = run_repair(project, repair_request(project, prepared, [0, 0, *SIZE], [2, 1, 4, 3]))
     assert stale_effect_names(stale) == ("Rim Light",)
-    visits = export.preflight_native_views(stars["stars"]["settings"], SIZE, [[0, 0, *SIZE]])
+    visits = export.preflight_native_views(
+        stars["stars"]["settings"],
+        SIZE,
+        [[0, 0, *SIZE]],
+        algorithm=stars["stars"]["algorithm"],
+    )
     assert visits > 0
     monkeypatch.setattr(export, "STARS_MAX_VISITS", visits)
     rebuilt = operations.apply_operation(project, rim_request(project))

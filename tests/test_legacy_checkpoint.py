@@ -217,6 +217,10 @@ def test_checkpoint_descendants_require_bound_root_and_historical_evidence(
         ),
     )["revision"]
     descendants = (first, second, stars)
+    assert (
+        read_revision(project, stars, developed)["stars"]["algorithm"]
+        == "linear-srgb-subject-aware-stars-v2"
+    )
     for revision in descendants:
         assert read_revision(project, revision, developed)["revision"] == revision
     manifest = project / "revisions" / root / "manifest.json"

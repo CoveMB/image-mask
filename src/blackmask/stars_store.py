@@ -39,9 +39,11 @@ from .project import (
 )
 from .stars import (
     STARS_ALGORITHM,
+    SUBJECT_STARS_ALGORITHM,
     StarsOperands,
     make_star_catalog,
     stars_active,
+    validate_stars_algorithm,
     validate_stars_settings,
 )
 
@@ -60,6 +62,20 @@ _RECORD_FIELDS = {
     "alpha_sha256",
     "protection_sha256",
 }
+
+
+def target_stars_algorithm(
+    change: dict[str, Any] | None, donor: dict[str, Any] | None
+) -> str | None:
+    if change is not None and change["action"] == "apply":
+        return SUBJECT_STARS_ALGORITHM
+    return validate_stars_algorithm(donor["algorithm"]) if donor is not None else None
+
+
+def stars_execution_version(algorithm: str, *, rim_present: bool) -> str:
+    if algorithm == SUBJECT_STARS_ALGORITHM:
+        return "validated-effects-v15-subject-stars"
+    return "validated-effects-v14-rim-light" if rim_present else "validated-effects-v13-stars"
 
 
 def parse_stars_json(raw: bytes, *, bounded: bool = True) -> dict[str, Any]:
@@ -391,7 +407,6 @@ def _record_settings(
         or set(record) != _RECORD_FIELDS
         or type(record["schema_version"]) is not int
         or record["schema_version"] != 1
-        or record["algorithm"] != STARS_ALGORITHM
         or record["developed_id"] != manifest["developed_id"]
         or type(record["width"]) is not int
         or type(record["height"]) is not int
@@ -399,6 +414,7 @@ def _record_settings(
         or manifest.get("kind") not in _KINDS
     ):
         raise ProjectError("Invalid saved Stars identity, dimensions, algorithm or schema")
+    validate_stars_algorithm(record["algorithm"])
     settings = validate_stars_settings(record["settings"], size)
     raw = read_stars_request_bytes(revision_asset(project, directory, manifest, SETTINGS_ROLE))
     hashes = revision_hashes(manifest)
@@ -688,6 +704,44 @@ def _effects_request(
     return change
 
 
+def _validate_algorithm_edge(
+    manifest: dict[str, Any], donor: dict[str, Any], change: dict[str, Any] | None
+) -> None:
+    reuse = manifest.get("effects_reuse")
+    if reuse is None:
+        reuse = {}
+    if not isinstance(reuse, dict) or not isinstance(reuse.get("inputs", {}), dict):
+        raise ProjectError("Invalid saved Stars algorithm witness")
+    inputs = reuse.get("inputs", {})
+    applying = change is not None and change["action"] == "apply"
+    witnessed = "stars_algorithm" in inputs
+    if witnessed and (not applying or inputs["stars_algorithm"] != SUBJECT_STARS_ALGORITHM):
+        raise ProjectError("Invalid saved Stars algorithm Apply witness")
+    expected = (
+        STARS_ALGORITHM
+        if applying and not witnessed
+        else target_stars_algorithm(change, donor.get("stars"))
+    )
+    algorithm = manifest.get("stars", {}).get("algorithm")
+    if algorithm != expected:
+        raise ProjectError(
+            "Saved Stars algorithm differs from the bound parent or retained request"
+        )
+    execution = reuse.get("execution")
+    if (
+        execution is not None
+        and algorithm is not None
+        and (
+            not isinstance(execution, dict)
+            or not isinstance(execution.get("algorithms"), dict)
+            or execution["algorithms"].get("stars") != algorithm
+            or execution.get("version")
+            != stars_execution_version(algorithm, rim_present="rim_light" in manifest)
+        )
+    ):
+        raise ProjectError("Saved Stars algorithm differs from the execution identity")
+
+
 def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) -> None:
     from .legacy_checkpoint import has_checkpoint_history, validate_checkpoint_root
     from .rim_light_store import validate_rim_bindings, validate_rim_parent
@@ -717,6 +771,8 @@ def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) 
         kind = manifest.get("kind")
         parent = manifest.get("parent")
         if parent is None:
+            if current is None:
+                _validate_algorithm_edge(manifest, {}, None)
             if kind == "effects" and current is None and "checkpoint.json" in manifest["files"]:
                 validate_checkpoint_root(project, directory, manifest)
                 break
@@ -757,6 +813,7 @@ def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) 
                     != inherited.get("settings_sha256")
                 ),
             )
+        _validate_algorithm_edge(manifest, donor, change)
         # Ordinary legacy effects can end this walk. Checkpoint descendants must
         # also bind every intervening edge back to the historical evidence.
         if (
@@ -854,13 +911,12 @@ def stage_stars(
     size = (source["metadata"]["width"], source["metadata"]["height"])
     if source["developed_id"] != manifest.get("developed_id"):
         raise ProjectError("Stars cannot transfer across developed sources")
-    if old is not None and (
-        old["algorithm"] != STARS_ALGORITHM
-        or old["developed_id"] != source["developed_id"]
-        or (old["width"], old["height"]) != size
-    ):
-        raise ProjectError("Invalid Stars donor algorithm, dimensions or developed source")
+    if old is not None:
+        validate_stars_algorithm(old["algorithm"])
+        if old["developed_id"] != source["developed_id"] or (old["width"], old["height"]) != size:
+            raise ProjectError("Invalid Stars donor dimensions or developed source")
     change = validate_stars_request(request, size) if request is not None else None
+    algorithm = target_stars_algorithm(change, old)
     if change is not None and change["action"] == "apply":
         settings = change["settings"]
     elif old is None:
@@ -869,6 +925,7 @@ def stage_stars(
         settings = validate_stars_settings(old["settings"], size)
         if change is not None:
             settings["enabled"] = False
+    assert algorithm is not None
 
     def bound_hash(role: str) -> str:
         path = stage_asset(project, stage, assets, role)
@@ -885,7 +942,7 @@ def stage_stars(
     (stage / SETTINGS_ROLE).write_bytes(raw)
     return {
         "schema_version": 1,
-        "algorithm": STARS_ALGORITHM,
+        "algorithm": algorithm,
         "developed_id": source["developed_id"],
         "width": size[0],
         "height": size[1],
@@ -940,5 +997,10 @@ def saved_stars(
                 raise ProjectError("Invalid Stars native dimensions or protection precision")
             protection = np.array(raster, dtype=np.uint8)
     return StarsOperands(
-        settings, make_star_catalog(settings["seed"], size), size, alpha16, protection
+        settings,
+        make_star_catalog(settings["seed"], size),
+        size,
+        alpha16,
+        protection,
+        algorithm=record["algorithm"],
     )

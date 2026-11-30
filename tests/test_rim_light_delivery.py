@@ -150,7 +150,7 @@ def test_rim_delivery_versions_against_revision(tmp_path):
     off = operations.apply_operation(project, rim_request(project, disable=True))
     output = Path(deliver(project, off["revision"])["directory"])
     record = load_record(output)
-    assert record["export_version"] == record["encoding"]["version"] == "requested-result-v12"
+    assert record["export_version"] == record["encoding"]["version"] == "requested-result-v13"
     assert record["stars"] == with_stars["stars"]
     assert record["rim_light"]["settings"]["enabled"] is False
     assert (
@@ -211,7 +211,9 @@ def test_delivered_foreground_intermediates_with_rim_and_stars(tmp_path):
             f"{name}_foreground_rgb16.tif" if name != "foreground" else "foreground_rgb16.tif"
         )
         np.testing.assert_array_equal(export.read_rgb16(delivered / filename), pixels)
-    assert load_record(delivered)["export_version"] == "requested-result-v12"
+    mixed = load_record(delivered)
+    assert mixed["export_version"] == mixed["encoding"]["version"] == "requested-result-v13"
+    assert mixed["pre_relief_pixel_sha256"] == mixed["selected_foreground_pixel_sha256"]
     recovery = (delivered / "README.txt").read_text()
     assert "then exposure, Local tone curve, Local texture, Rim Light, Shadow fade" in recovery
     assert "Apply Local texture, then Rim Light, then Shadow fade next" in recovery

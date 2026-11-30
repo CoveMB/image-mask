@@ -173,7 +173,7 @@ def test_far_uses_integral_of_profile_times_alpha_visibility(alpha):
         assert actual == 0
 
 
-def operands(value, size=(48, 40), *, alpha=None, protection=None):
+def operands(value, size=(48, 40), *, alpha=None, protection=None, algorithm=stars.STARS_ALGORITHM):
     shape = size[::-1]
     return stars.StarsOperands(
         value,
@@ -181,6 +181,7 @@ def operands(value, size=(48, 40), *, alpha=None, protection=None):
         size,
         np.zeros(shape, np.uint16) if alpha is None else alpha,
         np.zeros(shape, bool) if protection is None else protection,
+        algorithm=algorithm,
     )
 
 
@@ -341,7 +342,8 @@ def test_average_each_point_before_product():
     np.testing.assert_array_equal(incoming[0, 0], [screen(code) for code in before])
 
 
-def test_instrumented_profile_alpha_locks_and_allocations(monkeypatch):
+@pytest.mark.parametrize("algorithm", [stars.STARS_ALGORITHM, stars.SUBJECT_STARS_ALGORITHM])
+def test_instrumented_profile_alpha_locks_and_allocations(monkeypatch, algorithm):
     class CountReads(np.ndarray):
         reads = 0
 
@@ -354,9 +356,9 @@ def test_instrumented_profile_alpha_locks_and_allocations(monkeypatch):
     value = settings(star_count=193, amount=1, depth={"amount": 1, "placement": "both"})
     alpha = np.full(size[::-1], 32768, np.uint16).view(CountReads)
     lock = np.zeros(size[::-1], bool).view(CountReads)
-    op = operands(value, size, alpha=alpha, protection=lock)
+    op = operands(value, size, alpha=alpha, protection=lock, algorithm=algorithm)
     v = stars.StarViewport((8, 6), (-0.25, -0.25), (4.2, 4.2))
-    estimate = stars.estimate_stars_resources(value, size, v)
+    estimate = stars.estimate_stars_resources(value, size, v, algorithm=algorithm)
     visits = 0
     original = stars._component_mean
 
@@ -375,7 +377,7 @@ def test_instrumented_profile_alpha_locks_and_allocations(monkeypatch):
         tracemalloc.stop()
     assert np.any(result != 813)
     assert 0 < visits <= estimate.profile_visits
-    assert 0 < alpha.reads <= estimate.alpha_intersections
+    assert 0 < alpha.reads <= estimate.alpha_intersections + estimate.placement_visits
     assert 0 < lock.reads <= estimate.lock_pixel_visits
     assert peak < estimate.peak_extra_bytes
 
