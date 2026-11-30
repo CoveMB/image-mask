@@ -1231,13 +1231,15 @@ effect produces a labelled BASE comparison; acceptance/export is blocked.
 Review metadata reports `local_exposure_clipping`: `clipped_pixels` counts
 eligible pixels with any *unclamped* linear channel above 1; `eligible_pixels`
 counts nonzero-area, nonzero-alpha, unprotected pixels. Counts use cleanup- and
-sharpening-selected RGB before exposure. The curve and Shadow fade follow the clipping count. These are warnings, not a
-quality score or a promise of highlight recovery. A current review also exposes
+sharpening-selected RGB before exposure. Local tone curve, Local texture and
+Shadow fade run after the clipping count. These are warnings, not a quality
+score or a promise of highlight recovery. A current review also exposes
 `local_exposure_stale` and the effect record with clipping. The viewer reuses saved
 clipping metadata rather than reprocessing the photograph on every status poll.
-`/image/.../exposure-off` recomputes the curve and fade from exposure-OFF RGB,
-retaining saved cleanup and sharpening. `/base` disables all optional effects. Source and alpha
-panels remain unaffected. Comparison creates no revision.
+`/image/.../exposure-off` recomputes Local tone curve, Local texture and Shadow fade
+from exposure-OFF RGB, retaining saved cleanup and sharpening. `/base` disables
+all optional effects. Source and alpha panels remain unaffected. Comparison
+creates no revision.
 
 When exposure is present, native exports with `--variant editable` retain selected `foreground_rgb16.tif`,
 `unexposed_foreground_rgb16.tif`, `base_foreground_rgb16.tif`, source/alpha,
@@ -1461,8 +1463,9 @@ pointer replacement. Interrupted pointer replacement may retain a complete orpha
 only state is authoritative. Explicit restore/retry preserves accepted work.
 
 `shadow_fade_off=true` in layer selection and `/image/.../shadow-fade-off` in
-review retain cleanup, sharpening, exposure, the curve and shading. Exposure-OFF
-recomputes the curve and fade using exposure-OFF RGB. BASE disables all optional effects.
+review retain cleanup, sharpening, exposure, the curve, texture and shading.
+Exposure-OFF recomputes the curve, texture and fade using exposure-OFF RGB.
+BASE disables all optional effects.
 The UI selects one comparison at a time. Comparison writes no revision.
 Reset saves fade OFF / amount 0, retaining area, other effects and pending area edits.
 

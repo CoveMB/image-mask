@@ -1909,6 +1909,61 @@ assert.equal(exposureArea.regions[0].radius_px,3);assert.equal(dirty,false);
 """)
 
 
+@pytest.mark.parametrize(
+    ("entrypoint", "role"), [("keyboard", "regions"), ("pointer", "protection")]
+)
+def test_historical_exposure_geometry_cannot_enter_working_replacement(entrypoint, role):
+    run_page(
+        f"const entrypoint={entrypoint!r},role={role!r};"
+        + r"""
+const working = 'rev-002', historical = 'rev-001';
+servedState.revisions.push({...servedState.revisions[0], revision: working,
+  revision_manifest_sha256: 'b'.repeat(64)});
+servedState.working_revision = servedState.accepted_revision = working;
+await ready();
+$('panel').value = 'black';
+$('viewRevision').value = working;
+await $('viewRevision').onchange();
+$('authorMode').value = 'exposure';
+$('exposureRole').value = 'regions';
+$('exposureFeather').value = '0';
+$('exposureRectangle').value = '10,10,40,40';
+await $('exposureAddRectangle').onclick();
+assert.deepEqual(exposureArea.regions[0].xyxy, [10,10,40,40]);
+const pendingArea = structuredClone(exposureArea);
+$('exposureEV').value = '0.5';
+$('exposureEV').oninput();
+
+$('viewRevision').value = historical;
+await $('viewRevision').onchange();
+assert.equal(loadedNativeView.revision, historical);
+$('exposureRole').value = role;
+if (entrypoint === 'keyboard') {
+  $('exposureRectangle').value = '10,20,70,80';
+  await $('exposureAddRectangle').onclick();
+} else {
+  $('exposureShape').value = 'stroke';
+  $('exposureRadius').value = '3';
+  canvas.onpointerdown({clientX:70,clientY:20,pointerId:1,shiftKey:false});
+  canvas.onpointermove({clientX:90,clientY:40});
+  canvas.onpointerup({clientX:90,clientY:40,pointerId:1});
+}
+const authoringFeedback = $('message').textContent;
+assert.equal(posts.length, 0);
+
+$('viewRevision').value = working;
+await $('viewRevision').onchange();
+await $('exposureApply').onclick();
+assert.equal(posts.length, 1, $('message').textContent);
+assert.equal(posts[0].base_revision, working);
+assert.deepEqual(posts[0].local_exposure, {enabled:true, ev:0.5});
+assert.deepEqual(posts[0].exposure_area, pendingArea,
+  'The replacement must contain only geometry authored on the working revision');
+assert.match(authoringFeedback, /working revision/i);
+"""
+    )
+
+
 def test_exposure_prepare_transition_keeps_review_controls_and_current_identity():
     run_page(r"""
 servedState.revisions[0].local_exposure={enabled:true,stale:false,settings:{enabled:true,ev:.5},clipping:{clipped_pixels:2,eligible_pixels:100}};
