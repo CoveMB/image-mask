@@ -800,15 +800,17 @@ class _HistoryVerification:
     def admit_edit_scans(self) -> None:
         pixels = math.prod(self.size)
         alpha_bytes = pillow_mask_decode_bytes(self.size, "I;16")
-        for geometries in self.layouts.values():
+        # A layout can reuse its alpha from the first catalogue that reads it.
+        catalogue_alphas = {key[0] for key in self.catalogues}
+        for alpha_key, geometries in self.layouts.items():
             self.charge(
-                len(geometries) * pixels,
+                (len(geometries) + int(alpha_key not in catalogue_alphas)) * pixels,
                 max(alpha_bytes, 3 * pixels + 128 * self.size[0] + 4 * 2**20),
             )
         for (_, _, algorithm, seed), witnesses in self.catalogues.items():
             settings = _catalogue_lookup_settings(seed, {target for target, _geometry in witnesses})
             self.charge(
-                star_selection_visits(settings, self.size, algorithm),
+                2 * pixels + star_selection_visits(settings, self.size, algorithm),
                 max(alpha_bytes, 2 * pixels + pillow_mask_decode_bytes(self.size, "L"), 3 * pixels)
                 + 4 * 2**20,
             )

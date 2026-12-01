@@ -73,6 +73,45 @@ def per_star(target, size=50, warmth=65):
     return {"target": target, "size_percent": size, "warmth_percent": warmth}
 
 
+@pytest.mark.parametrize("contents", [b"{", b"[]"])
+def test_stars_edit_preflight_reports_invalid_donor_as_project_error(tmp_path, contents):
+    from blackmask.effects import preflight_stars_operation
+
+    project, _, _ = fixture_project(tmp_path)
+    operation = stars_edit(project, settings(), [], pattern="new")
+    revision = operation["base_revision"]
+    (project / "revisions" / revision / "manifest.json").write_bytes(contents)
+    with pytest.raises(ProjectError, match=f"Invalid or incomplete revisions/{revision}/manifest"):
+        preflight_stars_operation(project, operation)
+
+
+def test_stars_generated_edit_admits_both_historical_operand_reads(tmp_path, monkeypatch):
+    from blackmask import stars_store
+    from blackmask.stars import star_points
+
+    project, _, _ = fixture_project(tmp_path)
+    config = dict(settings(seed=157), star_count=12)
+    result = operations.apply_operation(project, stars_edit(project, config, [], pattern="new"))
+    revision, developed = result["revision"], result["developed_id"]
+    donor = read_revision(project, revision, developed)
+    directory = project / "revisions" / revision
+    point = next(star_points(stars_store.saved_stars(project, directory, donor)))
+    assert point.glow
+    request = appearance_edit(project, config, [], [per_star(point.target.record())])
+    change = stars_store.validate_stars_operation(request, SIZE)
+    edit = stars_store.effective_stars_edit(change, donor["stars"], SIZE, developed, None)
+    assert len(edit.generated_targets) == 1
+    # One witness, the generated selection scan, and one native read of each operand.
+    required = 1 + stars_store.generated_edit_visits(edit, donor, SIZE) + 2 * SIZE[0] * SIZE[1]
+    monkeypatch.setattr(stars_store, "_MAX_HISTORY_VISITS", required - 1)
+    with pytest.raises(ProjectError, match="budget"):
+        stars_store.preflight_stars_edit_history(
+            project, directory, donor, edit, None, extended=True
+        )
+    monkeypatch.setattr(stars_store, "_MAX_HISTORY_VISITS", required)
+    stars_store.preflight_stars_edit_history(project, directory, donor, edit, None, extended=True)
+
+
 @pytest.mark.parametrize("generator", ["legacy", "subject", "varied"])
 def test_single_star_edit_keeps_generator_and_reopens_through_cli(tmp_path, monkeypatch, generator):
     from test_stars_delivery import historical_stars

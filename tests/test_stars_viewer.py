@@ -200,6 +200,30 @@ def test_star_selection_uses_registered_padding_and_admits_before_decode(tmp_pat
         assert server.snapshot()["working_revision"] == changed["revision"]
 
 
+def test_star_selection_admits_cold_exposure_operand_decodes(tmp_path, monkeypatch):
+    project, _, _ = fixture_project(tmp_path)
+    operations.apply_operation(project, exposure_request(project))
+    operations.apply_operation(project, exposure_request(project, enabled=False))
+    operations.apply_operation(project, stars_request(project, dict(settings(), star_count=1)))
+    with running(project) as server:
+        initial = server.snapshot()
+        revision = initial["working_revision"]
+        assert not _row(initial, revision)["local_exposure"]["enabled"]
+        source_file = project / "source.json"
+        source = json.loads(source_file.read_bytes())
+        # Test admission using large native metadata without allocating large test rasters.
+        source["metadata"].update(width=8000, height=10000)
+        source_file.write_bytes(project_store._json_bytes(source))
+        query = selection_request(initial, (0.5, 0.5))
+
+        def forbidden(*args):
+            pytest.fail("selection reached revision validation before admitting exposure decodes")
+
+        monkeypatch.setattr(server, "_validated_revision", forbidden)
+        with pytest.raises(project_store.ProjectError, match="memory budget"):
+            server.select_star_point(query)
+
+
 def test_padding_edit_tracks_which_working_matte_fits_the_placement(tmp_path):
     from test_matte_operations import approve, run_matte
     from test_member_presentations import write_placement

@@ -480,15 +480,18 @@ Apply until the desired position and role are clear.
 For individual size or warmth, use **Select star** or the [bound Stars
 lookup](file-contract.md#per-star-appearance) to resolve the rendered centre.
 Use the returned target exactly, including the native anchor witness for an
-automatic foreground glow. Copy the saved scalar settings and surviving
-authored IDs, reuse the generator and seed with `pattern: "keep"`, and keep
-the other saved adjustments in the sparse list. The Edit uses the exact
-current donor manifest SHA-256 and the normal full-native candidate rules.
-Change only the intended star's size or warmth.
+automatic foreground glow. Reuse the generator and seed with `pattern: "keep"`.
+Copy the saved settings, with `authored` and `appearance` supplied separately as
+shown below. For every placed star you want to keep, include only its `id`,
+`center_xy` and `role`. In `appearance.overrides`, carry forward every unchanged
+override and update only the intended star's size or warmth. The Edit uses the
+exact current donor manifest SHA-256 and the normal full-native candidate rules.
 
 This example shows just the `stars` object of a `blackmask run` request. It
 uses the synthetic donor settings from the CLI coverage. Replace the donor
 hash, settings and target with the values from the intended working Result.
+Use an empty `authored` list only when the Result has no placed stars to keep.
+The single override shown assumes there are no other saved adjustments.
 
 ```json
 {

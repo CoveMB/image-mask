@@ -1366,15 +1366,16 @@ class ReviewServer(ThreadingHTTPServer):
             work = star_selection_visits(values, size, record["algorithm"]) + (
                 pixels if geometry else 0
             )
-            peak = (
-                max(
-                    pillow_mask_decode_bytes(size, "I;16"),
-                    2 * pixels + pillow_mask_decode_bytes(size, "L"),
-                    3 * pixels + (128 * size[0] if geometry else 0),
-                )
-                + 8 * 2**20
+            matte_decode_bytes = pillow_mask_decode_bytes(size, "I;16")
+            peak = max(
+                matte_decode_bytes,
+                2 * pixels + pillow_mask_decode_bytes(size, "L"),
+                3 * pixels + (128 * size[0] if geometry else 0),
             )
-            if work > STARS_MAX_VISITS or peak > 512 * 2**20:
+            if metadata.get("local_exposure") is not None:
+                # Cold validation retains three scalar16 planes while decoding the fourth.
+                peak = max(peak, 6 * pixels + matte_decode_bytes)
+            if work > STARS_MAX_VISITS or peak + 8 * 2**20 > 512 * 2**20:
                 raise ProjectError("Stars selection exceeds its work or memory budget")
             manifest, checked = self._validated_revision(revision, developed)
             if checked != raw:

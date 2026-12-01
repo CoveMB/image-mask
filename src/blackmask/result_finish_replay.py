@@ -70,6 +70,8 @@ def _receipt(directory: Path) -> tuple[dict[str, Any], str]:
         or record.get("export_version") != RESULT_FINISH_EXPORT_VERSION
     ):
         raise ProjectError("Invalid Result finishing delivery manifest")
+    if not isinstance(record.get("encoding"), dict):
+        raise ProjectError("Result finishing delivery encoding must be an object")
     identity = {
         key: value
         for key, value in record.items()

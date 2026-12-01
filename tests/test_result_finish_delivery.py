@@ -344,6 +344,9 @@ def test_extended_stars_and_finish_bind_detached_appearance_operand(tmp_path, en
     assert record["export_version"] == "result-finish-v1"
     assert record["encoding"]["stars_appearance"] == record["stars"]["appearance_profile"]
     assert record["stars"]["settings"]["enabled"] is enabled
+    write_bound_manifest(manifest, dict(record, encoding=[]))
+    with pytest.raises(ProjectError, match="encoding"):
+        export.replay_result_finish_delivery(path)
     record["stars"]["settings"]["appearance"]["overrides"][0]["warmth_percent"] = 30
     record["effects"]["stars"]["record_sha256"] = digest(_json_bytes(record["stars"]))
     write_bound_manifest(manifest, record)

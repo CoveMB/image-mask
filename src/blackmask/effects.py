@@ -231,10 +231,18 @@ def preflight_stars_operation(project: Path, operation: dict[str, Any]) -> dict[
         if state["working_revision"] != operation["base_revision"]:
             raise ProjectError("Stale Stars base revision; reload the selected Result")
         directory = saved_asset(project, f"revisions/{operation['base_revision']}")
-        donor_path = saved_asset(project, f"revisions/{operation['base_revision']}/manifest.json")
-        donor_raw = donor_path.read_bytes()
-        validate_stars_edit_donor(change, digest(donor_raw))
-        donor_manifest = json.loads(donor_raw)
+        donor_name = f"revisions/{operation['base_revision']}/manifest.json"
+        donor_path = saved_asset(project, donor_name)
+        try:
+            donor_raw = donor_path.read_bytes()
+            validate_stars_edit_donor(change, digest(donor_raw))
+            donor_manifest = json.loads(donor_raw)
+            if not isinstance(donor_manifest, dict):
+                raise TypeError("expected object")
+        except ProjectError:
+            raise
+        except (OSError, ValueError, TypeError) as error:
+            raise ProjectError(f"Invalid or incomplete {donor_name}: {error}") from error
         donor = donor_manifest.get("stars")
         algorithm = target_stars_algorithm(change, donor)
         assert algorithm is not None

@@ -54,13 +54,22 @@ def submit(page, control, action, *, keyboard=False, error=None):
         else:
             page.locator(control).click()
     assert response.value.status == 202, response.value.text()
+    submitted = response.value.request.timing
+    acknowledged_at = submitted["startTime"] + submitted["responseStart"]
+
+    def completed_action(state_response):
+        # A poll already in flight can report the previous action with the same name.
+        if (
+            not state_response.url.endswith("/api/state")
+            or state_response.request.timing["startTime"] < acknowledged_at
+        ):
+            return False
+        state_action = state_response.json()["action"]
+        return state_action.get("name") == action and not state_action["running"]
+
     completed = page.wait_for_event(
         "response",
-        predicate=lambda response: (
-            response.url.endswith("/api/state")
-            and response.json()["action"].get("name") == action
-            and not response.json()["action"]["running"]
-        ),
+        predicate=completed_action,
         timeout=60000,
     ).json()
     expect(page.locator("#matte")).to_be_enabled()
@@ -878,6 +887,17 @@ def test_browser_selects_and_adjusts_one_generated_star_on_registered_result(tmp
         with page.expect_response(selector) as keyboard:
             find.press("Enter")
         assert keyboard.value.json()["candidates"][0]["target"] == point["target"]
+        candidates = page.locator("#starsCandidates")
+        expect(candidates).to_be_enabled()
+        held = []
+        page.route("**/api/stars-point/select", lambda route: held.append(route))
+        with page.expect_request(lambda req: req.url.endswith("/api/stars-point/select")):
+            find.press("Enter")
+        expect(candidates).to_be_disabled()
+        with page.expect_response(selector):
+            held[0].continue_()
+        page.unroute("**/api/stars-point/select")
+        expect(candidates).to_be_enabled()
         size, warmth = (
             page.get_by_label("Size (%)", exact=True),
             page.get_by_label("Warmth (%)", exact=True),
@@ -908,15 +928,34 @@ def test_browser_selects_and_adjusts_one_generated_star_on_registered_result(tmp
         page.locator("#zoom").fill("2")
         x.fill(str(px + 0.5))
         y.fill(str(py + 0.5))
+        # A response event only observes headers. Wait until the page has used the body.
+        page.evaluate("""() => {
+          const fetch = window.fetch.bind(window);
+          window.fetch = async (url, ...args) => {
+            const response = await fetch(url, ...args);
+            if (url === '/api/stars-point/select') {
+              const read = response.json.bind(response);
+              response.json = async () => {
+                const body = await read();
+                setTimeout(() => { window.starLookupSettled = true; }, 0);
+                return body;
+              };
+            }
+            return response;
+          };
+        }""")
         held = []
         page.route("**/api/stars-point/select", lambda route: held.append(route))
         with page.expect_request(lambda req: req.url.endswith("/api/stars-point/select")):
             find.press("Enter")
         x.fill("1")
-        with page.expect_response(selector):
+        with page.expect_response(selector) as discarded:
             held[0].continue_()
+        assert discarded.value.json()["candidates"][0]["target"] == point["target"]
+        page.wait_for_function("window.starLookupSettled === true")
         page.unroute("**/api/stars-point/select")
         expect(size).to_be_disabled()
+        expect(page.locator("#starsSelectedStatus")).to_be_empty()
         page.locator("#fit").click()
         ready(page)
         x.fill("0.5")

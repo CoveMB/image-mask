@@ -1119,10 +1119,12 @@ mask editable in native coordinates. [Library placement and finals](library.md)
 
 Choose `editable` for a reconstructable final delivery. A Stars-bearing delivery
 retains the exact alpha asset, hard protection, settings, pre-relief foreground
-and remaining composition operands. Versioned Stars edits use delivery version
-14, including OFF. Historical deliveries retain versions 11–13 according to their
-saved algorithm and Rim Light presence. Keep any framed primary
-with its native editable companion.
+and remaining composition operands. Schema-3 Stars uses `requested-result-v15`,
+including saved OFF and resets that leave no individual adjustments. Schema-2
+Stars uses `requested-result-v14`, including saved OFF. Historical deliveries
+retain versions 11–13 according to their saved algorithm and Rim Light presence.
+Result finishing uses `result-finish-v1` and records the Stars delivery version as
+its upstream version. Keep any framed primary with its native editable companion.
 
 Large Count, broad regions, extreme layouts or extensive review evidence can
 exceed the bounded work/memory allowance. The operation fails with its existing

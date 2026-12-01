@@ -4991,7 +4991,7 @@
       $("starsSelectPoint").disabled = !ready || !geometry;
       $("starsFindPoint").disabled = !ready || !geometry || !!starsPointLookup;
       const currentPage = !!starsSelectionPage && starsSelectionPage.binding === starsSelectionBinding();
-      $("starsCandidates").disabled = !ready || !geometry || !currentPage || !starsSelectionPage?.points.length;
+      $("starsCandidates").disabled = !ready || !geometry || !currentPage || !!starsSelectionLookup || !starsSelectionPage?.points.length;
       for (const [id, offset] of [["starsPreviousCandidates", starsSelectionPage?.previous], ["starsMoreCandidates", starsSelectionPage?.next]]) {
         $(id).hidden = offset == null;
         $(id).disabled = !ready || !geometry || !currentPage || !!starsSelectionLookup;
@@ -5122,7 +5122,7 @@
     $("starsFindPoint").onclick = guarded(() => findStarsNear(currentStarsCoordinates()));
     $("starsCandidates").onchange = guarded(() => {
       const value = $("starsCandidates").value, page = starsSelectionPage;
-      if (value !== "" && page?.binding === starsSelectionBinding() && starsSelectionReady())
+      if (!starsSelectionLookup && value !== "" && page?.binding === starsSelectionBinding() && starsSelectionReady())
         useStarsCandidate(page.points[Number(value)], page.geometry);
     });
     for (const [id, direction] of [["starsPreviousCandidates", "previous"], ["starsMoreCandidates", "next"]]) {
