@@ -1911,7 +1911,7 @@ working base and either acceptance of that base or
   on a record that still accepts the historical Apply contract.
 - Versioned Edit has exactly `action: "edit"`, `schema_version: 1`,
   `pattern: "keep" | "new"`, `view`, the complete scalar and relief `settings`
-  above, and `authored`. Example point in `authored`:
+  above, and `authored`. A Background point in verified padding can be written as
   `{"id":"sky-point","center_xy":[-4.25,420.5],"role":"background"}`.
   The list replaces the previous list and contains at most 64 points.
 - `{"action":"disable"}` keeps saved settings, ovals and points while switching
@@ -1924,6 +1924,8 @@ new centre is checked against the declared `view`. Use `"native"` for the captur
 or the SHA-256 of the current verified member-placement record for the centered
 view. The local viewer supplies this as `stars_placement.sha256` in its state.
 The digest uses the canonical JSON bytes and binds the placement's native revision.
+New and moved points in a placed view also require the current working matte
+to fit its saved placement, using the same layout as the preview renderer.
 Only Background can be centered in placement padding. Foreground requires
 positive alpha and categorical protection zero at the center cell.
 The viewer's read-only point lookup checks the bound current Result and reports

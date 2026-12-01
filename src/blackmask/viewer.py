@@ -786,7 +786,6 @@ class ReviewServer(ThreadingHTTPServer):
         return {key: data[key] for key in keys}, (master.shape[1], master.shape[0]), captured
 
     @_validation_scope()
-    @_validation_scope()
     def preview_star_point(self, data: Any) -> dict[str, Any]:
         """Classify a point against the bound working Result without editing the project."""
         from .presentations import member_placement_from_record
@@ -830,27 +829,33 @@ class ReviewServer(ThreadingHTTPServer):
                 else member_placement_from_record(placement, data["developed_id"])
             )
             native = star_position_in_view((x, y), size, geometry)
-            if native and (
-                2 * size[0] * size[1] > STARS_MAX_VISITS
-                or pillow_mask_decode_bytes(size, "I;16", numpy_copy=False)
-                + pillow_mask_decode_bytes(size, "L", numpy_copy=False)
-                > 512 * 2**20
+            placed = geometry is not None
+            raster_passes = 2 + int(native and placed)
+            matte_bytes = pillow_mask_decode_bytes(size, "I;16", numpy_copy=placed)
+            lock_bytes = pillow_mask_decode_bytes(size, "L", numpy_copy=False) if native else 0
+            layout_scratch = 128 * size[0] if placed else 0
+            if (
+                raster_passes * size[0] * size[1] > STARS_MAX_VISITS
+                or matte_bytes + lock_bytes + layout_scratch > 512 * 2**20
             ):
                 raise ProjectError("Stars point preview exceeds its work or memory budget")
             manifest, raw = self._validated_revision(data["revision"], data["developed_id"])
             if not manifest["final_acceptable"] or digest(raw) != data["revision_manifest_sha256"]:
                 raise ProjectError("Stale Stars revision or incomplete Result")
             alpha, protected = 0, False
-            if native:
-                directory = saved_asset(self.project, f"revisions/{data['revision']}")
-                pixel = int(x), int(y)
-                with open_mask_pixels(
-                    revision_asset(self.project, directory, manifest, "base_alpha16.png")
-                ) as mask:
+            directory = saved_asset(self.project, f"revisions/{data['revision']}")
+            pixel = int(x), int(y)
+            with open_mask_pixels(
+                revision_asset(self.project, directory, manifest, "base_alpha16.png")
+            ) as mask:
+                if geometry is not None:
+                    geometry.layout(np.array(mask, dtype=np.uint16))
+                if native:
                     sample = mask.getpixel(pixel)
                     if type(sample) is not int:
                         raise ProjectError("Invalid Stars preview matte sample")
                     alpha = sample
+            if native:
                 with open_mask_pixels(
                     revision_asset(self.project, directory, manifest, PROTECTION_ROLE)
                 ) as mask:
@@ -873,6 +878,7 @@ class ReviewServer(ThreadingHTTPServer):
         finally:
             self.framing_preview_lock.release()
 
+    @_validation_scope()
     def preview_framing(self, data: Any, *, series_mode: bool = False) -> dict[str, Any]:
         """Read-only final-result preview; never author or publish native assets."""
         if (

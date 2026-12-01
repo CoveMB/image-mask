@@ -684,7 +684,7 @@
         <button id="starsNextPattern">Next star pattern</button>
         <label>Particle depth (%) <input id="starsDepthAmount" type="number" min="0" max="100" step="any" /></label>
         <label>Depth placement <select id="starsPlacement"><option value="near">Near</option><option value="far">Far</option><option value="both">Both</option></select></label>
-        <fieldset>
+        <fieldset id="starsPointControls">
           <legend>Star placement</legend>
           <button id="starsAddPoint" type="button" aria-pressed="false">Add star here</button>
           <button id="starsPlaced" type="button" hidden>Open saved placement for Stars</button>
@@ -4058,7 +4058,7 @@
         if (!starsDraft.dirty) return storage.removeItem(key);
         const form = Object.fromEntries(starsScalarIds.map(id => [id,
           id === "starsEnabled" || id === "starsReliefEnabled" ? $(id).checked : $(id).value]));
-        storage.setItem(key, JSON.stringify({draft: starsDraft, form}));
+        storage.setItem(key, starsJSON({draft: starsDraft, form, submission: starsSubmission}));
       } catch {
         // The live editor still retains the draft if this browser disables tab storage.
       }
@@ -4069,6 +4069,8 @@
         if (!value?.draft?.dirty || !value.form || value.draft.base?.developed_id !== state.developed_id
           || !Array.isArray(value.draft.points)) return;
         starsDraft = {...value.draft, armed:false};
+        if (value.submission?.base?.developed_id === state.developed_id)
+          starsSubmission = {...value.submission, restored:true};
         for (const id of starsScalarIds) {
           const input = value.form[id];
           if (typeof input === "boolean") $(id).checked = input;
@@ -4135,8 +4137,10 @@
       saveStarsDraft(); updateStarsControls(); draw(); drawPlacedStarsPoints();
     }
     function syncStars(row, actionState, completed) {
+      if (!starsDraft) loadSavedStars(row);
       const target = starsBinding(row), submission = starsSubmission, base = submission?.base, result = actionState.result;
-      const verified = completed && submission && !actionState.error && actionState.name === "effects"
+      const settled = completed || submission?.restored && !actionState.running;
+      const verified = settled && submission && !actionState.error && actionState.name === "effects"
         && row?.stars && result?.developed_id === state.developed_id && result.revision === row.revision
         && result.revision_manifest_sha256 === target.revision_manifest_sha256
         && result.base_manifest_sha256 === base.revision_manifest_sha256
@@ -4160,11 +4164,11 @@
         }
         else starsDraft.publishedRecord = target.record;
         if (target.base_revision !== base.base_revision) $("starsCandidate").checked = false;
-        saveStarsDraft();
       }
-      if (completed) starsSubmission = null;
-      if (clean || !starsDraft || !starsDraft.dirty && !starsSubmission
+      if (settled) starsSubmission = null;
+      if (clean || !starsDraft.dirty && !starsSubmission
         && fadeReductionAreaIdentity(starsDraft.base) !== fadeReductionAreaIdentity(target)) loadSavedStars(row);
+      else if (settled) saveStarsDraft();
       updateStarsControls();
     }
     async function submitStars(apply) {
@@ -4181,12 +4185,13 @@
       if (apply && starsPointLookup) throw Error("Wait for the Stars point location check");
       starsSubmission = {apply, base, version:starsDraft.version, seedVersion:starsDraft.seedVersion,
         settings:starsJSON(settings), points:starsJSON(points)};
+      saveStarsDraft();
       try {
         await action("effects", {...effectCurrentIdentity(), revision_manifest_sha256:base.revision_manifest_sha256,
           scope_xyxy:[0, 0, ...state.dimensions_wh], candidate_comparison:candidate,
           stars:apply ? {action:"edit", schema_version:1, pattern:starsDraft.pattern,
             view:starsDraft.pointView ?? "native", settings, authored:points} : {action:"disable"}});
-      } catch (error) { starsSubmission = null; updateStarsControls(); throw error; }
+      } catch (error) { starsSubmission = null; saveStarsDraft(); updateStarsControls(); throw error; }
     }
     function starsCanvasReady() {
       const row = workingEffectRevision();
@@ -4253,10 +4258,11 @@
       return state.stars_placement.sha256;
     }
     function pointVisibility(info, role) {
-      if (info.protected) return "Blocked by hard protection.";
+      if (info.protected) return role === "foreground"
+        ? "In front suppressed by hard protection." : "Centre blocked by hard protection.";
       if (info.padding) return "Background in saved placement padding.";
       if (role === "foreground" && !info.alpha) return "In front suppressed until subject support returns.";
-      if (role === "background" && info.alpha === 65535) return "Background hidden behind the opaque subject.";
+      if (role === "background" && info.alpha === 65535) return "Background centre behind the opaque subject.";
       return role === "foreground" ? "In front of the subject." : "Background.";
     }
     async function requestStarsPoint(centre, view) {
@@ -4265,7 +4271,7 @@
         revision:current.revision, revision_manifest_sha256:current.revision_manifest_sha256,
         view, center_xy:centre})).json();
     }
-    async function setStarsPoint(centre, pointer = false) {
+    async function setStarsPoint(centre) {
       if (!starsPointReady() || authoringBusy() && !starsSubmission)
         throw Error("Load the editable working Result before placing Stars");
       if (starsPointLookup) return;
@@ -4280,7 +4286,7 @@
         if (starsPointLookup !== request || starsDraft !== draft
           || fadeReductionAreaIdentity(request.base) !== fadeReductionAreaIdentity(starsBinding(workingEffectRevision()))
           || !starsPointReady() || pointViewToken() !== view) return;
-        const role = pointer ? info.suggested_role : $("starsPointRole").value || info.suggested_role;
+        const role = $("starsPointRole").value || info.suggested_role;
         if (role === "foreground" && info.suggested_role !== "foreground")
           throw Error("In front needs an unprotected subject pixel");
         const point = {id:selected?.id ?? crypto.randomUUID(), center_xy:centre.map(value => value || 0), role};
@@ -4378,6 +4384,12 @@
       $("starsAddPoint").focus?.();
     }
     $("starsCancelPoint").onclick = guarded(cancelStarsPoint);
+    $("starsPointControls").onkeydown = event => {
+      if (event.key === "Escape" && starsDraft?.armed) {
+        event.preventDefault();
+        cancelStarsPoint();
+      }
+    };
     function drawStarsOvals(scale) {
       if (!starsCanvasReady()) return;
       for (const role of ["lift", "shade"]) {
@@ -5730,7 +5742,7 @@
       const image = $("libraryPlacedImage");
       const point = screenToPlacedNative([event.clientX, event.clientY], image.getBoundingClientRect(),
         [image.naturalWidth,image.naturalHeight], state.stars_placement);
-      if (point) void setStarsPoint(point, true).catch(error => message(error.message));
+      if (point) void setStarsPoint(point).catch(error => message(error.message));
     };
     function wholePixels(id) {
       const text = String($(id).value).trim(), value = Number(text);
@@ -6264,7 +6276,7 @@
     canvas.onpointerdown = (event) => {
       if (starsDraft?.armed && !event.shiftKey && event.button === 0) {
         const point = $("starsPointView").value === "native" ? nativePosition(event) : null;
-        if (point) void setStarsPoint(point, true).catch(error => message(error.message));
+        if (point) void setStarsPoint(point).catch(error => message(error.message));
         return;
       }
       const spatialMode=$("authorMode").value==="spatial";

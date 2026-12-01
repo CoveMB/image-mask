@@ -107,7 +107,7 @@ from .spatial_fade import (
     spatial_fade_files,
     validate_spatial_fade,
 )
-from .stars import AUTHORED_STARS_PROFILE, foreground_star_supported
+from .stars import AUTHORED_STARS_PROFILE, STARS_MAX_VISITS, foreground_star_supported
 from .stars_store import (
     ALPHA_ROLE,
     PROTECTION_ROLE,
@@ -205,21 +205,24 @@ def preflight_stars_operation(project: Path, operation: dict[str, Any]) -> dict[
         algorithm = target_stars_algorithm(change, donor)
         assert algorithm is not None
         settings = change["settings"]
+        placed_changes = False
         if change["action"] == "edit":
-            settings, _ = effective_stars_edit(
+            settings, _, placed_changes = effective_stars_edit(
                 change,
                 donor,
                 size,
                 source["developed_id"],
                 current_stars_placement(project, change["view"]),
             )
-        preflight_native_views(
+        visits = preflight_native_views(
             settings,
             size,
             [[0, 0, *size]],
             algorithm=algorithm,
             extra_result_panel="overview",
         )
+        if placed_changes and visits + size[0] * size[1] > STARS_MAX_VISITS:
+            raise ProjectError("Stars placement and native preview exceed 100 million work visits")
     return change
 
 
@@ -1538,6 +1541,7 @@ def run_effects(
     stars_changed = "stars" in operation
     stars_request = None
     stars_placement = None
+    stars_layout_visits = 0
     rim_changed = "rim_light" in operation
     rim_request = None
     if rim_changed and set(operation) != required | {"rim_light"}:
@@ -2050,13 +2054,16 @@ def run_effects(
     if stars_edit:
         assert stars_request is not None
         stars_placement = current_stars_placement(project, stars_request["view"])
-        _, changed_centres = effective_stars_edit(
+        _, changed_centres, placed_changes = effective_stars_edit(
             stars_request,
             manifest.get("stars"),
             (width, height),
             state["developed_id"],
             stars_placement,
+            alpha16=alpha,
         )
+        if placed_changes:
+            stars_layout_visits = width * height
         if any(not foreground_star_supported(xy, alpha, hard_protection) for xy in changed_centres):
             raise ProjectError("Stars foreground points require unprotected subject support")
     guides = json.loads(saved_asset(project, f"revisions/{parent}/guides.json").read_bytes())
@@ -3580,7 +3587,10 @@ def run_effects(
     before_stale = stale or (rim_changed and effects_stale(manifest))
     if compare_parent and not stale:
         preflight_stars_review_product(
-            [[0, 0, width, height]], stars_record, None if before_stale else parent_stars
+            [[0, 0, width, height]],
+            stars_record,
+            None if before_stale else parent_stars,
+            presentation_visits=stars_layout_visits,
         )
     review = write_revision_overview(
         stage / "review",

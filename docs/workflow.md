@@ -1042,7 +1042,8 @@ reduce the number of visible lights.
 Choose the working **Result**, or select **Open saved placement for Stars** to
 work on the centered view. Select **Add star here**, then click or tap the image.
 Black placement padding accepts a Background point. An unprotected subject
-pixel suggests **In front**. You can choose **Background** behind the subject.
+pixel suggests **In front**. Set **Star role** before clicking to use an explicit
+role, including **Background** behind the subject.
 The selected point reports hidden, blocked or unsupported placement.
 
 For keyboard placement, enter **Star X (native pixels)** and **Star Y (native
@@ -1063,7 +1064,8 @@ Source, Alpha, Black, Gray, White, transparent views, saved foreground and
 captured RGB locks keep their established inputs. Spatial-fade highlight
 strength is computed from the foreground before relief.
 
-Apply receipts preserve edits made while processing. Preparing, completing a
+Apply receipts preserve edits made while processing, including after reloading
+the same browser tab with a matching receipt. Preparing, completing a
 matte, repairing or restoring does not quietly apply a pending Stars draft.
 When a changed alpha or protection makes a draft incompatible, reload and
 re-enter the intended settings. No Stars action supplies photographic acceptance.

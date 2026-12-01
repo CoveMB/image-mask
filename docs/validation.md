@@ -86,7 +86,11 @@ recovery.
   and rays, separated glows at Depth zero, narrow subject support and
   hard-protected centres. Authored point tests exercise strict edit round trips,
   exact donor pixels outside a point's support, deletion, stale padding,
-  projected filter locks and native-companion admission before publication.
+  a working matte that no longer fits its saved placement, projected filter
+  locks and native-companion admission before publication. Viewer tests cover
+  explicit pointer roles, keyboard cancellation and draft recovery after
+  reloading during Apply. Framing previews share one validated developed TIFF
+  per request.
 - [Native rendering tests](../tests/test_stars_rendering.py) cover Result-only
   composition, frozen pre-relief fade, unchanged saved foreground/alpha/locks,
   diagnostic bypass, gallery/review/export and owned relief-only panels.

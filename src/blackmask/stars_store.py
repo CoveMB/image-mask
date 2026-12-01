@@ -208,7 +208,9 @@ def effective_stars_edit(
     size: tuple[int, int],
     developed_id: str,
     placement: dict[str, Any] | None,
-) -> tuple[dict[str, Any], tuple[Pair, ...]]:
+    *,
+    alpha16: np.ndarray | None = None,
+) -> tuple[dict[str, Any], tuple[Pair, ...], bool]:
     """Resolve edit intent using the donor and placement captured by the writer."""
     from .presentations import member_placement_from_record
 
@@ -220,6 +222,7 @@ def effective_stars_edit(
         point["id"]: point for point in (donor or {}).get("settings", {}).get("authored", ())
     }
     points, new_foreground = [], []
+    placed_changes = False
     for draft in change["authored"]:
         old = previous.get(draft["id"])
         if old is not None and all(old[key] == value for key, value in draft.items()):
@@ -227,6 +230,10 @@ def effective_stars_edit(
             continue
         x, y = draft["center_xy"]
         native = star_position_in_view((x, y), size, geometry)
+        if geometry is not None and not placed_changes:
+            if alpha16 is not None:
+                geometry.layout(alpha16)
+            placed_changes = True
         point = dict(draft, profile_version=1)
         if not native:
             assert geometry is not None
@@ -241,7 +248,7 @@ def effective_stars_edit(
             new_foreground.append((x, y))
         points.append(point)
     settings = validate_stars_settings(dict(change["settings"], authored=points), size)
-    return settings, tuple(new_foreground)
+    return settings, tuple(new_foreground), placed_changes
 
 
 def validate_stars_operation(operation: Any, native_size_wh: tuple[int, int]) -> dict[str, Any]:
@@ -1039,7 +1046,7 @@ def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) 
             placement = (
                 (manifest.get("effects_reuse") or {}).get("inputs", {}).get("stars_placement")
             )
-            expected, new_foreground = effective_stars_edit(
+            expected, new_foreground, _ = effective_stars_edit(
                 change, donor.get("stars"), size, source["developed_id"], placement
             )
             if placement is not None:
@@ -1118,7 +1125,7 @@ def stage_stars(
     change = validate_stars_request(request, size) if request is not None else None
     algorithm = target_stars_algorithm(change, old)
     if change is not None and change["action"] == "edit":
-        settings, _ = effective_stars_edit(change, old, size, source["developed_id"], placement)
+        settings, _, _ = effective_stars_edit(change, old, size, source["developed_id"], placement)
     elif change is not None and change["action"] == "apply":
         settings = change["settings"]
     elif old is None:
