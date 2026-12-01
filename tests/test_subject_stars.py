@@ -145,6 +145,90 @@ def test_subject_halo_crop_matches_native_and_respects_a_halo_only_lock():
     np.testing.assert_array_equal(locked[~lock], native[~lock])
 
 
+def flower_alpha(size):
+    width, height = size
+    row, col = np.ogrid[:height, :width]
+    x, y = (col + 0.5 - width / 2) / height, (row + 0.5 - height / 2) / height
+    angle = np.arctan2(y, x)
+    edge = 0.27 + 0.095 * np.cos(5 * angle) - np.hypot(x, y)
+    return np.rint(np.clip(edge * height + 0.5, 0, 1) * 65535).astype(np.uint16)
+
+
+@pytest.mark.parametrize("seed", [17, 157, 492])
+def test_default_depth_glows_have_separated_supported_centres(seed):
+    from blackmask.stars_subject import foreground_star_centres
+
+    size = (768, 512)
+    alpha = flower_alpha(size)
+    lock = np.zeros_like(alpha, dtype=bool)
+    lock[:, :380] = True
+    centres = foreground_star_centres(alpha, lock, seed)
+    assert 2 <= len(centres) <= 4
+    assert centres == foreground_star_centres(alpha, lock, seed)
+    for index, (x, y) in enumerate(centres):
+        assert alpha[int(y), int(x)] >= 32768 and not lock[int(y), int(x)]
+        assert all(math.dist((x, y), other) >= 12 for other in centres[:index])
+    assert not foreground_star_centres(alpha, np.ones_like(lock), seed)
+    assert not foreground_star_centres(np.zeros_like(alpha), lock, seed)
+    # A single thin row between legacy placement grid samples still has support.
+    narrow = np.zeros_like(alpha)
+    narrow[40, 400:534] = 42000
+    lock[40, 400:501] = True
+    tiny = foreground_star_centres(narrow, lock, seed)
+    assert 1 <= len(tiny) <= 2
+    assert all(int(y) == 40 and 501 <= int(x) < 534 for x, y in tiny)
+
+
+def test_varied_depth_zero_glows_are_larger_and_visible_in_reduced_footprints():
+    from blackmask.stars_subject import foreground_star_centres
+
+    algorithm = stars.VARIED_STARS_ALGORITHM
+    size = (1024, 1024)
+    alpha = flower_alpha(size)
+    lock = np.zeros_like(alpha, bool)
+    value = settings(seed=157, star_count=128)
+    catalog = stars.make_star_catalog(157, size, algorithm=algorithm)
+    centres = foreground_star_centres(alpha, lock, 157)
+    points = list(stars._active_points(value, catalog, front_centres=centres))
+    assert [(point.x, point.y) for point in points[: len(centres)]] == list(centres)
+    assert (
+        points
+        == list(stars._active_points(dict(value, star_count=192), catalog, front_centres=centres))[
+            :128
+        ]
+    )
+    with_depth = dict(value, star_count=8192, depth={"amount": 1.0, "placement": "both"})
+    background = list(stars._active_points(with_depth, catalog))
+    # Check the full set of possible profile shapes at their widest sigma.
+    broadest = [
+        max((point for point in background if point.ray == ray), key=lambda p: p.sigma)
+        for ray in (False, True)
+    ]
+    clear = np.zeros_like(alpha)
+    fine = stars.StarViewport((800, 1), (492, 511.975), (0.05, 0.05))
+
+    def diameter(point):
+        centred = point._replace(x=512, y=512)
+        samples = stars._point_mean(centred, fine, (0, 0, 800, 1), size, clear)[0]
+        return np.count_nonzero(samples >= 0.10 * samples.max()) * 0.05
+
+    assert min(map(diameter, points[: len(centres)])) >= 1.5 * max(map(diameter, broadest))
+    # At normal preview scale a bright textured subject still shows a wide core and halo.
+    x, y = centres[0]
+    view = stars.StarViewport((19, 19), (x - 19, y - 19), (2, 2))
+    operand = stars.StarsOperands(value, catalog, size, alpha, lock, algorithm=algorithm)
+    rgb = np.full((19, 19, 3), 47000, np.uint16)
+    stars.blend_stars_into_result(rgb, operand, view)
+    assert rgb[9, 9, 0] > 50000 and rgb[9, 13, 0] > 48000
+    locked_x, locked_y = int(x) + 2, int(y)
+    lock[locked_y, locked_x] = True
+    locked = stars.blend_stars_into_result(np.full_like(rgb, 47000), operand, view)
+    assert locked[9, 10, 0] == 47000 < rgb[9, 10, 0]
+    for changed in (dict(value, star_count=0), dict(value, amount=0)):
+        muted = stars.StarsOperands(changed, catalog, size, alpha, lock, algorithm=algorithm)
+        assert np.all(stars.blend_stars_into_result(np.full_like(rgb, 47000), muted, view) == 47000)
+
+
 @pytest.mark.parametrize(
     "view",
     [

@@ -17,6 +17,52 @@ _RINGS = 8
 _SPOKES = 32
 _BATCH = 32
 PLACEMENT_SCRATCH_BYTES = 2**20
+MAX_FOREGROUND_STARS = 4
+_ANCHOR_TILE = 128
+_ANCHOR_GRID = 12
+_ANCHOR_SALT = 0x474C4F57
+
+
+def foreground_star_centres(
+    alpha16: np.ndarray, protection: np.ndarray, seed: int
+) -> tuple[tuple[float, float], ...]:
+    """Rank supported native pixels in bounded tiles, then keep separated centres."""
+    height, width = alpha16.shape
+    columns, rows = min(width, _ANCHOR_GRID), min(height, _ANCHOR_GRID)
+    candidates: list[tuple[int, int, int]] = []
+    for row in range(rows):
+        y0, y1 = row * height // rows, (row + 1) * height // rows
+        for column in range(columns):
+            x0, x1 = column * width // columns, (column + 1) * width // columns
+            best = None
+            for top in range(y0, y1, _ANCHOR_TILE):
+                for left in range(x0, x1, _ANCHOR_TILE):
+                    box = np.s_[
+                        top : min(top + _ANCHOR_TILE, y1), left : min(left + _ANCHOR_TILE, x1)
+                    ]
+                    y, x = np.nonzero((alpha16[box] >= 32768) & (protection[box] == 0))
+                    if not x.size:
+                        continue
+                    tickets = coordinate_hash32(
+                        x.astype(np.uint32) + left, y.astype(np.uint32) + top, seed ^ _ANCHOR_SALT
+                    )
+                    index = int(tickets.argmax())
+                    candidate = (int(tickets[index]), left + int(x[index]), top + int(y[index]))
+                    if best is None or candidate > best:
+                        best = candidate
+            if best is not None:
+                candidates.append(best)
+
+    wanted = 2 + seed % (MAX_FOREGROUND_STARS - 1)
+    separation = max(2.0, min(width, height) / 25)
+    centres: list[tuple[float, float]] = []
+    for _, x, y in sorted(candidates, reverse=True):
+        centre = (x + 0.5, y + 0.5)
+        if all(math.dist(centre, other) >= separation for other in centres):
+            centres.append(centre)
+            if len(centres) == wanted:
+                break
+    return tuple(centres)
 
 
 def _candidate_counts(catalog: "StarCatalog", settings: "StarsSettings") -> tuple[int, int]:
