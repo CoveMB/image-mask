@@ -35,6 +35,11 @@ _MATERIAL_BLOCK_PIXELS = 262_144
 _MATERIAL_DIMENSION_LIMIT = 4096
 _MATERIAL_PIXEL_LIMIT = 4_194_304
 _TIFF_ORIENTATION = "{http://ns.adobe.com/tiff/1.0/}Orientation"
+_RDF = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}"
+_RDF_DESCRIPTION = _RDF + "Description"
+_RDF_VALUE = _RDF + "value"
+_RDF_PARSE_TYPE = _RDF + "parseType"
+_RDF_RESOURCE = _RDF + "resource"
 _INVALID_ORIENTATION = "Invalid Surface material PNG orientation metadata"
 _NONIDENTITY_ORIENTATION = "Surface material PNG must have identity orientation"
 _FINE_PAPER_HASH = "f83d2636c184811c49691c29093066a894b3454ac655f38fcc840db61fc40270"
@@ -174,29 +179,113 @@ def _check_exif(data: bytes) -> None:
         raise ProjectError(_NONIDENTITY_ORIENTATION)
 
 
-class _XMPOrientation:
-    """Check the TIFF property as XML is parsed without retaining a metadata tree."""
+class _XMPIdentityInteger:
+    """Read the decimal spelling of 1 across XML text callbacks."""
 
     def __init__(self) -> None:
-        self._has_value: bool | None = None  # None outside an Orientation element.
+        self.started = False
+        self._seen_one = False
+
+    def feed(self, text: str) -> None:
+        if self._seen_one:
+            if text.strip():
+                raise ProjectError(_NONIDENTITY_ORIENTATION)
+            return
+        if not self.started:
+            text = text.lstrip()
+            if not text:
+                return
+            self.started = True
+            text = text.removeprefix("+")
+        significant = text.lstrip("0")
+        if significant:
+            if significant.rstrip() != "1":
+                raise ProjectError(_NONIDENTITY_ORIENTATION)
+            self._seen_one = True
+
+    def require_identity(self) -> None:
+        if not self._seen_one:
+            raise ProjectError(_NONIDENTITY_ORIENTATION)
+
+
+class _XMPOrientation:
+    """Check TIFF Orientation without storing its XML or qualifier subtrees."""
+
+    def __init__(self) -> None:
+        # Depths are relative to the current TIFF Orientation property element.
+        self._depth: int | None = None
+        self._qualifier_depth: int | None = None
+        self._text_depth: int | None = None
+        self._integer = _XMPIdentityInteger()
+
+    def _start_property(self, attributes: dict[str, str]) -> None:
+        parse_type = attributes.get(_RDF_PARSE_TYPE)
+        value_attribute = attributes.get(_RDF_VALUE)
+        if (
+            _RDF_RESOURCE in attributes
+            or parse_type not in (None, "Resource")
+            or parse_type == "Resource"
+            and value_attribute is not None
+        ):
+            raise ProjectError(_NONIDENTITY_ORIENTATION)
+        self._depth = 0
+        self._qualifier_depth = 0 if parse_type == "Resource" else None
+        self._text_depth = 0 if parse_type is None and value_attribute is None else None
+        self._integer = _XMPIdentityInteger()
+        if value_attribute is not None:
+            self._integer.feed(value_attribute)
+            self._integer.require_identity()
 
     def start(self, tag: str, attributes: dict[str, str]) -> None:
-        if self._has_value is not None or attributes.get(_TIFF_ORIENTATION, "1").strip() != "1":
+        if (orientation := attributes.get(_TIFF_ORIENTATION)) is not None:
+            integer = _XMPIdentityInteger()
+            integer.feed(orientation)
+            integer.require_identity()
+        if self._depth is None:
+            if tag == _TIFF_ORIENTATION:
+                self._start_property(attributes)
+            return
+
+        self._depth += 1
+        if tag == _TIFF_ORIENTATION or self._text_depth not in (None, 0):
             raise ProjectError(_NONIDENTITY_ORIENTATION)
-        if tag == _TIFF_ORIENTATION:
-            self._has_value = False
+        if self._qualifier_depth is None:
+            if (
+                tag != _RDF_DESCRIPTION
+                or self._integer.started
+                or _RDF_RESOURCE in attributes
+                or _RDF_PARSE_TYPE in attributes
+            ):
+                raise ProjectError(_NONIDENTITY_ORIENTATION)
+            self._qualifier_depth = self._depth
+            self._text_depth = None
+            if (value_attribute := attributes.get(_RDF_VALUE)) is not None:
+                self._integer.feed(value_attribute)
+                self._integer.require_identity()
+        elif self._depth <= self._qualifier_depth:
+            raise ProjectError(_NONIDENTITY_ORIENTATION)
+        elif self._depth == self._qualifier_depth + 1 and tag == _RDF_VALUE:
+            if self._integer.started or any(
+                key in attributes for key in (_RDF_VALUE, _RDF_RESOURCE, _RDF_PARSE_TYPE)
+            ):
+                raise ProjectError(_NONIDENTITY_ORIENTATION)
+            self._text_depth = self._depth
 
     def data(self, text: str) -> None:
-        if self._has_value is not None and (value := text.strip()):
-            if self._has_value or value != "1":
-                raise ProjectError(_NONIDENTITY_ORIENTATION)
-            self._has_value = True
+        if self._depth is None:
+            return
+        if self._depth == self._text_depth:
+            self._integer.feed(text)
+        elif self._depth in (0, self._qualifier_depth) and text.strip():
+            raise ProjectError(_NONIDENTITY_ORIENTATION)
 
     def end(self, tag: str) -> None:
-        if tag == _TIFF_ORIENTATION:
-            if not self._has_value:
-                raise ProjectError(_NONIDENTITY_ORIENTATION)
-            self._has_value = None
+        if self._depth is None:
+            return
+        if self._depth in (0, self._text_depth):
+            self._integer.require_identity()
+            self._text_depth = None
+        self._depth = self._depth - 1 if self._depth else None
 
     def doctype(self, name: str, public_id: str | None, system_id: str | None) -> None:
         raise ProjectError(_INVALID_ORIENTATION)

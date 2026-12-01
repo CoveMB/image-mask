@@ -98,7 +98,7 @@ assert.equal($('filmGrainApply').disabled, false);
     )
 
 
-def test_identical_finish_preview_keeps_pending_response_and_allows_retry():
+def test_finish_previews_serialize_requests_and_allow_retry():
     run_page(
         _start()
         + r"""
@@ -116,34 +116,42 @@ function respond(index, label) {
 await ready();
 const first = $('filmGrainPreview').onclick();
 const duplicate = $('filmGrainPreview').onclick();
+const otherView = $('filmGrainAffectedArea').onclick();
+const otherEffect = $('surfaceTexturePreview').onclick();
 assert.equal(previews.length, 1);
+for (const prefix of ['surfaceTexture', 'filmGrain']) {
+  assert.equal($(prefix + 'Preview').disabled, true);
+  assert.equal($(prefix + 'AffectedArea').disabled, true);
+}
 respond(0, 'First response');
-await Promise.all([first, duplicate]);
+await Promise.all([first, duplicate, otherView, otherEffect]);
 assert.equal($('filmGrainPreviewPanel').hidden, false);
 assert.match($('filmGrainPreviewLabel').textContent, /^First response/);
+assert.equal($('filmGrainAffectedArea').disabled, false);
 
 const oldCrop = $('filmGrainPreview').onclick();
 $('crop').value = '10,20,50,60';
 await $('cropApply').onclick();
+const afterCrop = $('filmGrainAffectedArea').onclick();
+assert.equal(previews.length, 2);
+assert.equal($('filmGrainAffectedArea').disabled, true);
 respond(1, 'Old crop');
-await oldCrop;
+await Promise.all([oldCrop, afterCrop]);
 assert.equal($('filmGrainPreviewPanel').hidden, true);
 
-const result = $('filmGrainPreview').onclick();
 const area = $('filmGrainAffectedArea').onclick();
-assert.deepEqual(previews.slice(2).map(({request}) => request.view), ['result', 'area']);
-respond(3, 'New view');
+assert.equal(previews[2].request.view, 'area');
+respond(2, 'New view');
 await area;
-respond(2, 'Old view');
-await result;
 assert.match($('filmGrainPreviewLabel').textContent, /^New view · native crop 10,20,50,60$/);
 
 const failed = $('filmGrainAffectedArea').onclick();
-previews[4].resolve({ok:false,json:async()=>({error:'Preview busy'})});
+previews[3].resolve({ok:false,json:async()=>({error:'Preview busy'})});
 await failed;
 assert.match($('message').textContent, /Preview busy/);
+assert.equal($('filmGrainAffectedArea').disabled, false);
 const retry = $('filmGrainAffectedArea').onclick();
-respond(5, 'Retry');
+respond(4, 'Retry');
 await retry;
 assert.match($('filmGrainPreviewLabel').textContent, /^Retry/);
 """
@@ -321,5 +329,55 @@ assert(imagePaths.at(-1).endsWith('/film-grain-off'));
 $('panel').value='black';await loadImage();
 assert.match($('shadingStatus').textContent,/without Surface texture and Film grain/);
 assert.equal(posts.length,0);
+"""
+    )
+
+
+def test_stale_finish_reload_refreshes_the_clean_sibling_before_preview():
+    run_page(
+        _start()
+        + r"""
+const transport = fetch, previews = [];
+globalThis.fetch = async (path, options) => {
+  if (path !== '/api/result-finish-preview') return transport(path, options);
+  const request = JSON.parse(options.body);
+  previews.push(request);
+  return answer({...request, display_dimensions_wh:[100,100], scale_xy:[1,1],
+    png_base64:temporaryPNG, label:'Unapplied'});
+};
+await ready();
+input('filmGrainAmount', '38');
+$('surfaceTextureFeather').value = '2';
+$('surfaceTextureRectangle').value = '10,20,21,29';
+await $('surfaceTextureAddRectangle').onclick();
+const grainArea = {regions:[{id:'saved-grain-clear',shape:'rectangle',xyxy:[2,3,8,9],feather_px:1}],protection:[]};
+const surfaceArea = {regions:[],protection:[]};
+const surfaceSettings = {...servedState.surface_texture_defaults, amount:.62};
+const materialHash = 'd'.repeat(64);
+const revision = 'rev-002';
+servedState.revisions.unshift({...baseline, revision, revision_manifest_sha256:'1'.repeat(64),
+  film_grain:{settings:{...servedState.film_grain_defaults,amount:.41},settings_sha256:'2'.repeat(64),area_sha256:'3'.repeat(64)},
+  film_grain_area:grainArea,
+  surface_texture:{settings:surfaceSettings,settings_sha256:'4'.repeat(64),area_sha256:'5'.repeat(64),
+    material_sha256:materialHash,material_descriptor_sha256:'6'.repeat(64)},
+  surface_texture_area:surfaceArea,
+  surface_material:{display_name:'Saved paper',canonical_png_sha256:materialHash}});
+servedState.working_revision = revision;
+await refresh();
+$('viewRevision').value = revision;
+await loadImage();
+await $('filmGrainReloadSettings').onclick();
+await $('surfaceTextureReloadArea').onclick();
+
+assert.deepEqual(Array.from($('filmGrainRegions').options, option=>option.value), ['regions:saved-grain-clear']);
+assert.equal($('surfaceTextureAmount').value, '62');
+assert.match($('surfaceMaterialStatus').textContent, /Saved paper/);
+await $('filmGrainPreview').onclick();
+await $('surfaceTexturePreview').onclick();
+assert.equal(previews[0].revision, revision);
+assert.deepEqual(previews[0].draft.clear_area, grainArea);
+assert.equal(previews[1].revision, revision);
+assert.deepEqual(previews[1].draft.settings, surfaceSettings);
+assert.deepEqual(previews[1].draft.material, {kind:'saved',canonical_png_sha256:materialHash});
 """
     )

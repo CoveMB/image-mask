@@ -1203,6 +1203,7 @@
     const finishPrefixes = Object.keys(finishEffects);
     const finishDrafts = new Map(), finishSubmissions = new Map();
     const finishTonalFields = ["ShadowCutoff", "ShadowFadeEnd", "HighlightFadeStart", "HighlightCutoff"];
+    let finishPreviewInFlight = null;
     let surfaceImportOwner = null, surfaceImportGeneration = 0, surfaceImportPending = null;
     const nativeAreaModes = ["exposure", "fade", "sharpening", "toneCurve", "texture", "mist", ...finishPrefixes];
     const starsComparisons = {
@@ -3893,7 +3894,6 @@
         if (draft.previewURL) URL.revokeObjectURL(draft.previewURL);
         draft.previewURL = null;
         draft.previewContext = null;
-        draft.pendingPreview = null;
         draft.previewRequest++;
       }
       $(prefix + "PreviewPanel").hidden = true;
@@ -3956,7 +3956,7 @@
       clearFinishPreview(prefix, previous);
       const draft = {base: target, observed: target, version: (previous?.version ?? 0) + 1,
         area: finishSavedArea(prefix, current), settingsDirty: false, areaDirty: false,
-        previewRequest: 0, previewURL: null, previewContext: null, pendingPreview: null, rebound: false};
+        previewRequest: 0, previewURL: null, previewContext: null, rebound: false};
       finishDrafts.set(prefix, draft);
       setFinishFields(prefix, settings);
       $(prefix + "Candidate").checked = false;
@@ -3985,14 +3985,11 @@
         const canRebind = stale && finishCanRebind(draft, target);
         const saved = current?.[key];
         for (const field of [...finishSettingsNames(prefix), "AllTones", "ProtectExtremes", "DrawClear", "Shape",
-          "Radius", "Feather", "Rectangle", "AddRectangle", "Regions", "Remove", "Preview", "AffectedArea"])
+          "Radius", "Feather", "Rectangle", "AddRectangle", "Regions", "Remove"])
           $(prefix + field).disabled = !usable;
         if (prefix === "filmGrain") $("filmGrainNextVariation").disabled = !usable;
         const materialBusy = prefix === "surfaceTexture" && !!surfaceImportPending;
-        if (materialBusy) {
-          $(prefix + "Preview").disabled = true;
-          $(prefix + "AffectedArea").disabled = true;
-        }
+        $(prefix + "Preview").disabled = $(prefix + "AffectedArea").disabled = !usable || materialBusy || finishPreviewInFlight !== null;
         const accepted = current?.revision === state.accepted_revision;
         if (accepted) $(prefix + "Candidate").checked = false;
         $(prefix + "Candidate").disabled = !usable || accepted;
@@ -4005,6 +4002,7 @@
         const savedStatus = saved ? `Saved ${title} ${saved.settings.enabled ? "ON" : "OFF"} · ${current.revision}` : `No saved ${title}`;
         const draftStatus = stale ? canRebind ? "Unapplied changes · Use draft with current revision before preview or Apply."
           : "Stale draft · Reload the changed settings or Clear area before applying."
+          : finishPreviewInFlight === prefix && draft.previewContext ? "Rendering preview…"
           : draft.rebound ? "Draft bound to the current revision · Preview now uses its Result."
           : finishDraftDirty(draft) ? "Unapplied changes · The selected saved Result stays visible." : "";
         if ($(prefix + "SavedStatus").textContent !== savedStatus) $(prefix + "SavedStatus").textContent = savedStatus;
@@ -4069,6 +4067,13 @@
     }
     async function reloadFinishPart(prefix, component) {
       const current = requireFinishView(prefix, false), draft = finishDrafts.get(prefix), target = finishBinding(prefix, current);
+      const siblingDirty = component === "settings" ? draft.areaDirty : draft.settingsDirty;
+      if (!siblingDirty && finishDraftStale(draft, target)) {
+        loadSavedFinish(prefix, current, target);
+        updateFinishControls();
+        draw();
+        return;
+      }
       let discarded = null;
       if (component === "settings") {
         setFinishFields(prefix, finishSavedSettings(prefix, current));
@@ -4085,7 +4090,6 @@
         renderEffectAreaRegions(prefix, draft.area);
       }
       draft[component + "Dirty"] = false;
-      if (!finishDraftDirty(draft)) draft.base = target;
       draft.version++;
       draft.rebound = false;
       $(prefix + "Candidate").checked = false;
@@ -4141,22 +4145,22 @@
       return URL.createObjectURL(new Blob([bytes], {type: "image/png"}));
     }
     async function previewFinish(prefix, view) {
+      if (finishPreviewInFlight !== null) return;
       const current = requireFinishView(prefix), draft = finishDrafts.get(prefix);
       const binding = finishBinding(prefix, current), requestedCrop = [...crop];
       const {developed_id, revision_manifest_sha256, inputs_digest, authoring_digest} = binding;
       const expected = {effect_kind: finishEffects[prefix].key, view, developed_id,
         revision: current.revision, revision_manifest_sha256, inputs_digest, authoring_digest,
         draft_version: draft.version, crop_xyxy: requestedCrop};
-      const pending = JSON.stringify(expected);
-      if (pending === draft.pendingPreview) return;
       const change = finishChange(prefix, draft);
       const request = ++draft.previewRequest, context = finishPreviewContext();
-      draft.pendingPreview = pending;
       draft.previewContext = context;
       const matches = () => draft === finishDrafts.get(prefix) && request === draft.previewRequest
         && draft.version === expected.draft_version && context === finishPreviewContext()
         && !finishDraftStale(draft, finishBinding(prefix)) && !authoringBusy();
+      finishPreviewInFlight = prefix;
       try {
+        updateFinishControls();
         const result = await (await api("/api/result-finish-preview", {...expected, draft: change})).json();
         if (!matches()) return;
         const dimensions = result?.display_dimensions_wh;
@@ -4177,7 +4181,8 @@
       } catch (error) {
         if (matches()) throw error;
       } finally {
-        if (request === draft.previewRequest) draft.pendingPreview = null;
+        finishPreviewInFlight = null;
+        updateFinishControls();
       }
     }
     async function importSurfaceMaterial(file) {

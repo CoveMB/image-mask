@@ -2604,6 +2604,7 @@ call `blackmask.export.replay_result_finish_delivery(directory)` for native or
 pass `native_directory` for the framed pair. This includes any saved Stars in the
 single Result replay. Replay checks each delivery's recorded sampling against its
 own geometry and verifies Clear maps against their authored areas and RGB locks.
+New editable exports account for the replay allocations before publishing.
 Keep the pinned application runtime and both original delivery manifests.
 
 ## Requested Result deliveries
@@ -2663,13 +2664,16 @@ where present. F already contains
 Local sharpening, Local exposure, Local tone curve, Local texture, Rim Light and Shadow fade. Spatial F remains pre-spatial,
 with all four saved spatial operands retained even OFF; use the
 [active-mode reconstruction](#optional-fade-into-background). Delivered F/A/W/opacity/B0
-and optional L16 reproduce native Result without the project, original, models or
-cache using the saved float64 ties-to-even renderer and
+and optional L16 reproduce the native base composition without the project,
+original, models or cache using the saved float64 ties-to-even renderer and
 [B0/B1 light composition](#saved-background-light). A missing base backdrop means
 zero B0. Absent or disabled light uses B1=B0. Include any enabled Background
 pattern on the displayed backdrop. With Stars, freeze spatial-fade amount from
 F and apply the [relief stage](#saved-stars) to a temporary subject before
-composition. Then apply Cloud, Mist and Stars particles in that order.
+composition. Then apply Cloud, Mist and Stars particles in that order. Apply
+Surface texture followed by Film grain when enabled, using the native Clear
+maps, settings and shared `result_finish_protection.png` bound by the
+[editable finishing delivery](#saved-result-finishing).
 Preserve the selected foreground F separately from Result.
 Recovery uses the saved opacity only when the delivered shading record is enabled;
 disabled or absent shading means effective opacity zero, regardless of retained

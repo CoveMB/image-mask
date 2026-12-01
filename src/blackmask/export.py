@@ -1174,6 +1174,12 @@ def _finish_sampling_record(
     }
 
 
+def _finish_replay_retained_bytes(
+    native_size: tuple[int, int], output_size: tuple[int, int]
+) -> int:
+    return 28 * (native_size[0] * native_size[1]) + 6 * (output_size[0] * output_size[1])
+
+
 _RIM_DELIVERY_ROLES = {
     "rim_settings.json": (RIM_SETTINGS_ROLE, "settings_sha256"),
     "rim_area.json": (RIM_AREA_ROLE, "area_sha256"),
@@ -1374,7 +1380,9 @@ END PYTHON REPLAY
 """
 
 
-def _delivery_notes(record: dict[str, Any], *, legacy_finish_stars_replay: bool = False) -> bytes:
+def _delivery_notes(
+    record: dict[str, Any], *, legacy_finish_notes: Literal["formula", "stars-replay"] | None = None
+) -> bytes:
     mode = record["mode"]
     has_pattern = "background_pattern" in record
     lit_fade_target = uses_lit_fade_target(record.get("spatial_fade"))
@@ -1445,18 +1453,23 @@ def _delivery_notes(record: dict[str, Any], *, legacy_finish_stars_replay: bool 
         else:
             text += "Editable layers were not requested.\n"
     if "editable" in record["requested_variants"] and mode == "native":
+        formula_result = (
+            "pre-finish RGB16 composition"
+            if "result_finish" in record and legacy_finish_notes is None
+            else "Result"
+        )
         if has_pattern:
             text += (
-                "Reconstruct native Result from the saved compositing formula below. "
+                f"Reconstruct native {formula_result} from the saved compositing formula below. "
                 "F is the saved foreground before shading and spatial fade. A and W divide "
                 "scalar16 by 65535. Use opacity 0 when shading is disabled or absent, otherwise "
                 "use saved shading.opacity. Missing W or B0 means zero. Scalar16 masks have no "
                 "ICC/gamma.\n"
             )
         elif "background_light" in record:
-            text += "Native editable F/A/W/opacity/B0/L16 reconstruct Result: round(F*A*(1-opacity*W)+B1*(1-A)), float64 ties-to-even after the separate B0/L16 combination above. A and W divide scalar16 by 65535; use opacity 0 when shading is disabled or absent, otherwise saved shading.opacity. Missing W or B0 means zero. Foreground is pre-shading, already sharpened/exposed/faded; unexposed/unfaded/source and independent settings retain recovery. Scalar16 masks have no ICC/gamma.\n"
+            text += f"Native editable F/A/W/opacity/B0/L16 reconstruct {formula_result}: round(F*A*(1-opacity*W)+B1*(1-A)), float64 ties-to-even after the separate B0/L16 combination above. A and W divide scalar16 by 65535; use opacity 0 when shading is disabled or absent, otherwise saved shading.opacity. Missing W or B0 means zero. Foreground is pre-shading, already sharpened/exposed/faded; unexposed/unfaded/source and independent settings retain recovery. Scalar16 masks have no ICC/gamma.\n"
         else:
-            text += "Native editable F/A/W/opacity/B reconstruct Result: round(F*A*(1-opacity*W)+B*(1-A)), float64 ties-to-even; A and W divide scalar16 by 65535; use opacity 0 when shading is disabled or absent, otherwise use saved shading.opacity. Missing W or B means zero. Foreground is pre-shading, already sharpened/exposed/faded; unexposed/unfaded/source and independent settings retain recovery. Scalar16 masks have no ICC/gamma.\n"
+            text += f"Native editable F/A/W/opacity/B reconstruct {formula_result}: round(F*A*(1-opacity*W)+B*(1-A)), float64 ties-to-even; A and W divide scalar16 by 65535; use opacity 0 when shading is disabled or absent, otherwise use saved shading.opacity. Missing W or B means zero. Foreground is pre-shading, already sharpened/exposed/faded; unexposed/unfaded/source and independent settings retain recovery. Scalar16 masks have no ICC/gamma.\n"
         if record.get("shadow_fade", {}).get("schema_version") == 3:
             text += "Retain shadow_fade_reduction16.png and shadow_fade_reduction.json, including when Shadow fade is OFF. To edit/replay Shadow fade, start from unfaded_foreground_rgb16.tif: multiply its support/highlight exponent weight by (1-reduction16/65535) exactly once before gain=2**(-6*amount*weight). Alpha gates eligibility; explicit protection copies unfaded RGB exactly. Disabled Shadow fade copies unfaded RGB. Selected foreground_rgb16.tif already includes this result: never fade it again. Then recompute downstream spatial highlights from that selected RGB, retaining spatial reduction independently.\n"
         if "spatial_fade" in record:
@@ -1599,7 +1612,7 @@ def _delivery_notes(record: dict[str, Any], *, legacy_finish_stars_replay: bool 
         if (
             mode == "native"
             and "editable" in record["requested_variants"]
-            and ("result_finish" not in record or legacy_finish_stars_replay)
+            and ("result_finish" not in record or legacy_finish_notes == "stars-replay")
         ):
             replay = _STARS_NATIVE_REPLAY_START
             if authored:
@@ -2060,8 +2073,14 @@ def _validate_delivery(
                 notes = path.read_bytes()
                 if notes != _delivery_notes(request_record) and not (
                     "result_finish" in request_record
-                    and "stars" in request_record
-                    and notes == _delivery_notes(request_record, legacy_finish_stars_replay=True)
+                    and (
+                        notes == _delivery_notes(request_record, legacy_finish_notes="formula")
+                        or (
+                            "stars" in request_record
+                            and notes
+                            == _delivery_notes(request_record, legacy_finish_notes="stars-replay")
+                        )
+                    )
                 ):
                     raise ValueError("Notes binding mismatch")
             if name in stars_hashes and metadata["sha256"] != stars_hashes[name]:
@@ -2936,9 +2955,16 @@ def _export_delivery(
     captured_manifest = json.loads(captured[manifest_name])
     native_size = (source["metadata"]["width"], source["metadata"]["height"])
 
-    def estimate_finish(output_size: tuple[int, int], *, projected: bool = False) -> int:
+    def estimate_finish(
+        output_size: tuple[int, int], *, projected: bool = False, editable_replay: bool = False
+    ) -> int:
         from .result_finish_store import preflight_result_finish
 
+        retained_bytes = (
+            _finish_replay_retained_bytes(native_size, output_size)
+            if editable_replay
+            else 20 * native_size[0] * native_size[1] + 6 * output_size[0] * output_size[1]
+        )
         return preflight_result_finish(
             project,
             saved_asset(project, f"revisions/{revision}"),
@@ -2946,8 +2972,7 @@ def _export_delivery(
             native_size,
             output_size,
             projected=projected,
-            retained_bytes=20 * native_size[0] * native_size[1]
-            + 6 * output_size[0] * output_size[1],
+            retained_bytes=retained_bytes,
         )
 
     finish_bytes = 0
@@ -3103,6 +3128,14 @@ def _export_delivery(
                 "manifest_sha256": binding["manifest_sha256"],
             }
         return {**response, "reused": True}
+    if finish_bytes and "editable" in variants:
+        estimate_finish(
+            (width, height),
+            projected=sampling is not None and not sampling.identity,
+            editable_replay=True,
+        )
+        if native_record is not None and binding is None:
+            estimate_finish(size, editable_replay=True)
     if "stars" in manifest:
         _preflight_delivery_stars(
             manifest["stars"]["settings"],

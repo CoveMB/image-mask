@@ -135,7 +135,9 @@ def test_intake_accepts_identity_orientation_and_rejects_transparency_and_animat
     "packet",
     [
         '<description xmlns:photo="http://ns.adobe.com/tiff/1.0/" photo:Orientation="6"/>',
+        '<description xmlns:photo="http://ns.adobe.com/tiff/1.0/" photo:Orientation="-01"/>',
         '<Orientation xmlns="http://ns.adobe.com/tiff/1.0/">8</Orientation>',
+        '<Orientation xmlns="http://ns.adobe.com/tiff/1.0/">0<![CDATA[ 1]]></Orientation>',
     ],
 )
 def test_intake_rejects_nonidentity_tiff_orientation_in_compressed_xmp(packet):
@@ -149,7 +151,9 @@ def test_intake_rejects_nonidentity_tiff_orientation_in_compressed_xmp(packet):
     "packet",
     [
         '<description xmlns:photo="http://ns.adobe.com/tiff/1.0/" photo:Orientation="1"/>',
+        '<description xmlns:photo="http://ns.adobe.com/tiff/1.0/" photo:Orientation="+0001"/>',
         '<Orientation xmlns="http://ns.adobe.com/tiff/1.0/"> 1 </Orientation>',
+        '<Orientation xmlns="http://ns.adobe.com/tiff/1.0/">+0<![CDATA[01]]></Orientation>',
         '<description xmlns:tiff="urn:example:metadata" tiff:Orientation="6"/>',
     ],
 )
@@ -160,6 +164,69 @@ def test_intake_preserves_samples_with_identity_or_absent_tiff_xmp_orientation(p
         plain = decode_surface_material(_png(image), display_name="Plain")
         labelled = decode_surface_material(_png(image, pnginfo=metadata), display_name="Labelled")
     assert labelled.canonical_png == plain.canonical_png
+
+
+def _png_with_qualified_orientation(property_xml):
+    packet = (
+        '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"'
+        ' xmlns:photo="http://ns.adobe.com/tiff/1.0/" xmlns:q="urn:example:qualifier">'
+        f'<rdf:Description rdf:about="">{property_xml}</rdf:Description></rdf:RDF>'
+    )
+    metadata = PngImagePlugin.PngInfo()
+    metadata.add_itxt("XML:com.adobe.xmp", packet)
+    with Image.new("L", (2, 3), 127) as image:
+        return _png(image, pnginfo=metadata)
+
+
+@pytest.mark.parametrize(
+    "property_xml",
+    [
+        (
+            "<photo:Orientation><rdf:Description><rdf:value>01</rdf:value>"
+            "<q:Label>6</q:Label></rdf:Description></photo:Orientation>"
+        ),
+        (
+            '<photo:Orientation><rdf:Description rdf:value="+1">'
+            "<q:Label>source</q:Label></rdf:Description></photo:Orientation>"
+        ),
+        (
+            '<photo:Orientation rdf:parseType="Resource">'
+            "<q:Label>source</q:Label><rdf:value>1</rdf:value></photo:Orientation>"
+        ),
+        '<photo:Orientation rdf:value="01" q:Label="source"/>',
+    ],
+)
+def test_intake_preserves_samples_with_qualified_identity_orientation(property_xml):
+    material = decode_surface_material(
+        _png_with_qualified_orientation(property_xml), display_name="Qualified material"
+    )
+    np.testing.assert_array_equal(material.pixels16, np.full((3, 2), 127 * 257, dtype=np.uint16))
+
+
+@pytest.mark.parametrize(
+    "property_xml",
+    [
+        (
+            "<photo:Orientation><rdf:Description><rdf:value>+06</rdf:value>"
+            "<q:Label>1</q:Label></rdf:Description></photo:Orientation>"
+        ),
+        '<photo:Orientation rdf:value="1" q:Label="source">6</photo:Orientation>',
+        (
+            '<photo:Orientation rdf:parseType="Resource">'
+            "<rdf:value>1</rdf:value><rdf:value>1</rdf:value></photo:Orientation>"
+        ),
+        (
+            '<photo:Orientation rdf:parseType="Resource"><q:Label rdf:parseType="Resource">'
+            "<rdf:value>1</rdf:value></q:Label></photo:Orientation>"
+        ),
+        '<photo:Orientation rdf:resource="urn:example:scalar"/>',
+    ],
+)
+def test_intake_rejects_invalid_or_nonidentity_qualified_orientation(property_xml):
+    with pytest.raises(ValueError, match="identity orientation"):
+        decode_surface_material(
+            _png_with_qualified_orientation(property_xml), display_name="Invalid orientation"
+        )
 
 
 def test_intake_rejects_xmp_with_a_document_type():

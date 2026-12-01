@@ -17,6 +17,7 @@ from .export import (
     RESULT_FINISH_EXPORT_VERSION,
     _check_flat_delivery,
     _file_digest,
+    _finish_replay_retained_bytes,
     _finish_sampling_record,
     _member_signature,
     _pixel_digest,
@@ -34,6 +35,7 @@ from .result_finish import (
     _dimensions,
     finish_resource_bytes,
 )
+from .result_finish_store import _material_bytes
 from .series_framing import (
     compute_series_layout,
     render_series,
@@ -42,7 +44,11 @@ from .series_framing import (
 )
 from .spatial_fade import SpatialFadeOperands
 from .stars import StarsOperands, make_star_catalog, stars_active
-from .surface_material import material_pyramid_bytes, read_surface_material
+from .surface_material import (
+    MATERIAL_CANONICAL_LIMIT,
+    read_surface_material,
+    validate_surface_material_descriptor,
+)
 
 _RENDER_LIMIT = 2**31
 
@@ -122,7 +128,7 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
         if mode == "native"
         else validate_presentation_size(tuple(record["output_dimensions_wh"]))
     )
-    retained = 28 * (native_size[0] * native_size[1]) + 6 * (output_size[0] * output_size[1])
+    retained = _finish_replay_retained_bytes(native_size, output_size)
     if max(retained, pillow_mask_decode_bytes(native_size, "I;16")) > _RENDER_LIMIT:
         raise ProjectError("Detached Result finishing exceeds the 2 GiB render estimate")
     hashes = binding["native_operands_sha256"]
@@ -162,7 +168,10 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
     def settings(name: str) -> Any:
         if name not in signatures:
             raise ProjectError(f"Missing frozen Result finishing operand: {name}")
-        return json.loads(_read_regular(native_directory, name, 2_000_000))
+        raw = _read_regular(native_directory, name, 2_000_000)
+        if digest(raw) != hashes[name]:
+            raise ProjectError(f"Result finishing operand differs from the frozen request: {name}")
+        return json.loads(raw)
 
     alpha = plane("alpha16.png")
     sampling = None
@@ -195,6 +204,8 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
             sampling.to_dict()
         ) != _json_bytes(record["sampling"]):
             raise ProjectError("Result finishing replay sampling differs from the frozen request")
+        if _json_bytes(layout.to_dict()) != _json_bytes(record["layout"]):
+            raise ProjectError("Result finishing replay layout differs from the frozen request")
     if _json_bytes(record["result_finish"]["sampling"]) != _json_bytes(
         _finish_sampling_record(native_size, mode, rectangle, sampling)
     ):
@@ -206,16 +217,26 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
         )
         for kind in binding["effects"]
     }
-    material_size = binding.get("material_dimensions_wh")
+    material_descriptor = (
+        validate_surface_material_descriptor(settings("surface_material.json"))
+        if "surface_texture" in binding["effects"]
+        else None
+    )
+    material_size = (
+        (material_descriptor["width"], material_descriptor["height"])
+        if material_descriptor is not None
+        else None
+    )
+    if binding.get("material_dimensions_wh") != (list(material_size) if material_size else None):
+        raise ProjectError("Result finishing material dimensions differ from the bound descriptor")
     projected = sampling is not None and not sampling.identity
     has_authored_clear = any(area["regions"] for area in areas.values())
+    material_bytes, pyramid_bytes = _material_bytes(material_descriptor)
     extra = finish_resource_bytes(
         native_size,
         output_size,
-        retained_material_bytes=0
-        if material_size is None
-        else 9 * 2**20 + 2 * material_size[0] * material_size[1],
-        pyramid_bytes=0 if material_size is None else material_pyramid_bytes(tuple(material_size)),
+        retained_material_bytes=material_bytes,
+        pyramid_bytes=pyramid_bytes,
         rebuild_clear=projected and has_authored_clear,
         projected=projected,
     )
@@ -251,9 +272,10 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
             )
         values = (effect["settings"], clear, areas[kind], native["developed_id"])
         if kind == "surface_texture":
+            assert material_descriptor is not None
             material = read_surface_material(
-                _read_regular(native_directory, "surface_material16.png", 9 * 2**20),
-                settings("surface_material.json"),
+                _read_regular(native_directory, "surface_material16.png", MATERIAL_CANONICAL_LIMIT),
+                material_descriptor,
             )
             surface = SurfaceOperands(*values, material)
         elif kind == "film_grain":

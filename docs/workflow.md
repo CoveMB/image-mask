@@ -1436,7 +1436,8 @@ default. **Protect extremes** is 0, 8, 90, 100 and is the Film grain default.
 Both read the brightness of the same scene before either finish. Use **Show
 affected area** to inspect target, tone and clearance weighting without Amount.
 
-**Preview** is optional. Inspect fine grain at 100% and at sharing size. Reduced
+**Preview** is optional. Only one finishing preview runs at a time. Inspect
+fine grain at 100% and at sharing size. Reduced
 previews approximate the native view. **Apply** saves the selected effect.
 Applying to an unaccepted revision requires the explicit candidate checkbox.
 **Compare saved effect OFF** shows the saved Result without that one effect.

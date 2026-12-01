@@ -703,34 +703,46 @@ class ReviewServer(ThreadingHTTPServer):
             cap = min(1024, longest)
             display = (max(1, width * cap // longest), max(1, height * cap // longest))
             directory = saved_asset(self.project, f"revisions/{revision}")
-            retained = 40 * native_size[0] * native_size[1] + 95 * width * height + 16 * 2**20
+            native_retained = 40 * native_size[0] * native_size[1] + 16 * 2**20
+            if "cloud" in manifest and cloud_visible(manifest["cloud"]["settings"]):
+                native_retained += cloud_resource_bytes(*native_size)
             if material is not None or draft.get("material", {}).get("kind") == "builtin":
                 material_size = (512, 512) if material is None else material.pixels16.shape[::-1]
-                retained += material_pyramid_bytes(material_size) + (
+                native_retained += material_pyramid_bytes(material_size) + (
                     2**20
                     if material is None
                     else material.pixels16.nbytes + len(material.canonical_png)
                 )
-            preflight_result_finish(
-                self.project,
-                directory,
-                manifest,
-                native_size,
-                (width, height),
-                retained_bytes=retained,
-            )
-            if (
-                retained
-                + finish_resource_bytes(
+
+            def draft_finish_bytes(crop_size: tuple[int, int]) -> int:
+                return finish_resource_bytes(
                     native_size,
-                    (width, height),
+                    crop_size,
                     retained_material_bytes=0,
                     pyramid_bytes=0,
                     rebuild_clear=bool(draft["clear_area"]["regions"]),
                     projected=False,
                 )
-                > _PATTERN_PREVIEW_MAX_BYTES
-            ):
+
+            crop_bytes_per_pixel = 95
+            crop_size = (width, height)
+            retained = native_retained + crop_bytes_per_pixel * width * height
+            preflight_result_finish(
+                self.project,
+                directory,
+                manifest,
+                native_size,
+                crop_size,
+                retained_bytes=retained,
+            )
+            if retained + draft_finish_bytes(crop_size) > _PATTERN_PREVIEW_MAX_BYTES:
+                if (
+                    native_retained + crop_bytes_per_pixel + draft_finish_bytes((1, 1))
+                    > _PATTERN_PREVIEW_MAX_BYTES
+                ):
+                    raise ProjectError(
+                        "Result finishing preview exceeds the 2 GiB estimate even at the smallest crop."
+                    )
                 raise ProjectError(
                     "Result finishing preview exceeds the 2 GiB estimate. Select a smaller crop."
                 )

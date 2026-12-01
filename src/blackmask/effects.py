@@ -1476,7 +1476,7 @@ def saved_overview_effects(
     complete_ancestor: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Load native Result operands for the current stage or its completed donor."""
-    from .export import load_native_stars
+    from .export import load_native_stars, loaded_finish_bytes
 
     mist = saved_mist(project, directory, manifest, effects_off=effects_off)
     cloud = saved_cloud(project, directory, manifest, effects_off=effects_off)
@@ -1501,6 +1501,9 @@ def saved_overview_effects(
         finish_options["finish"] = finish
     if effects_off or "stars" not in (complete_ancestor or manifest):
         return {"cloud": cloud, "mist": mist, "stars": None, **finish_options}
+    if "finish" in finish_options:
+        size = (alpha.shape[1], alpha.shape[0])
+        retained_bytes += loaded_finish_bytes(finish_options["finish"], size, size, projected=False)
     if complete_ancestor is not None:
         # Prepared guide revisions carry no renderable Stars alpha. The repair's
         # before panel depicts the completed donor with its original hard locks.

@@ -97,15 +97,23 @@ def test_detached_editable_result_finish_and_variants(tmp_path, mode):
     (tmp_path / "source.tif").rename(tmp_path / "unavailable-source.tif")
     replayed = export.replay_result_finish_delivery(detached, native_directory=detached_native)
     np.testing.assert_array_equal(replayed, export.read_rgb16(detached / "result_rgb16.tif"))
-    if mode == "add-margins":
-        delivered_manifest = detached / "manifest.json"
-        original = delivered_manifest.read_bytes()
-        frame = json.loads(original)
-        frame["result_finish"]["sampling"]["source_rect_xyxy"][0] += 1
-        write_bound_manifest(delivered_manifest, frame)
-        with pytest.raises(ProjectError, match="presentation geometry differs"):
-            export.replay_result_finish_delivery(detached, native_directory=detached_native)
-        delivered_manifest.write_bytes(original)
+    manifest_path = detached / "manifest.json"
+    original = manifest_path.read_bytes()
+    record = json.loads(original)
+    if mode == "native":
+        assert "pre-finish RGB16 composition" in (detached / "README.txt").read_text()
+        record["result_finish"]["material_dimensions_wh"] = [2, 2]
+        error = "material dimensions differ from the bound descriptor"
+    elif mode == "match-series":
+        record["layout"]["translation_xy"][0] += 1
+        error = "layout differs from the frozen request"
+    else:
+        record["result_finish"]["sampling"]["source_rect_xyxy"][0] += 1
+        error = "presentation geometry differs"
+    write_bound_manifest(manifest_path, record)
+    with pytest.raises(ProjectError, match=error):
+        export.replay_result_finish_delivery(detached, native_directory=detached_native)
+    manifest_path.write_bytes(original)
     tile = detached_native / "surface_material16.png"
     tile.write_bytes(tile.read_bytes() + b"tampered")
     manifest = detached_native / "manifest.json"
@@ -220,6 +228,36 @@ def test_match_series_admits_identity_finish_under_the_native_clear_budget(tmp_p
     assert delivery["settings"]["output_width_px"] == width
     assert delivery["layout"]["scale"] == 1
     assert delivery["layout"]["translation_xy"] == [0, 0]
+
+
+def test_finished_editable_admission_matches_replay_and_preserves_existing_exports(
+    tmp_path, monkeypatch
+):
+    from blackmask import result_finish_replay, result_finish_store
+
+    width, height = 60, 40
+    source = np.full((height, width, 3), 30000, dtype=np.uint16)
+    project, _, _ = fixture_project(tmp_path, source=source)
+    grain = finish_request(project, "film_grain", scope=(0, 0, width, height))
+    revision = operations.apply_operation(project, grain)["revision"]
+    options = {"revision": revision, "draft": True}
+    existing = export.export_project(project, **options, variants=("editable",))
+    folder = Path(existing["directory"])
+    np.testing.assert_array_equal(
+        export.replay_result_finish_delivery(folder), export.read_rgb16(folder / "result_rgb16.tif")
+    )
+
+    # Between the writer-only estimate and the editable replay footprint.
+    monkeypatch.setattr(result_finish_store, "_RENDER_BYTES_LIMIT", 720_000)
+    monkeypatch.setattr(result_finish_replay, "_RENDER_LIMIT", 720_000)
+    assert export.export_project(project, **options, variants=("editable",))["reused"]
+    export.export_project(project, **options)
+    prior = {path.name for path in (project / "exports").iterdir()}
+    with pytest.raises(ProjectError, match="2 GiB"):
+        export.export_project(project, **options, variants=("editable", "transparent"))
+    assert {path.name for path in (project / "exports").iterdir()} == prior
+    with pytest.raises(ProjectError, match="render estimate"):
+        export.replay_result_finish_delivery(folder)
 
 
 def test_placed_finish_replay_uses_identity_budget_and_checks_clear_area(tmp_path, monkeypatch):

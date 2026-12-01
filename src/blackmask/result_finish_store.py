@@ -963,7 +963,9 @@ def finish_request_operands(
         return surface, grain, protection
     if protection is None:
         protection = _read_protection(
-            revision_asset(project, directory, manifest, PROTECTION_ROLE), size
+            revision_asset(project, directory, manifest, PROTECTION_ROLE),
+            size,
+            expected_sha256=revision_hashes(manifest)[PROTECTION_ROLE],
         )
     area, settings = change["clear_area"], change["settings"]
     clear = make_mist_clear(area, developed_id, protection)

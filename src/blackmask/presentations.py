@@ -212,6 +212,8 @@ def render_placed_result(
 def _render_placed(
     project: Path, revision: str, placement: Placement
 ) -> tuple[np.ndarray, np.ndarray | None]:
+    from .result_finish_store import preflight_result_finish
+
     state = read_project(project)
     foreground, alpha, manifest = saved_layers(project, revision, state["developed_id"])
     if effects_stale(manifest):
@@ -220,14 +222,18 @@ def _render_placed(
     directory = saved_asset(project, f"revisions/{revision}")
     w, h = placement.output_dimensions_wh
     dither = placement.rgb8_encoding == "backdrop-coordinate-dither-v1"
+    native_size = (alpha.shape[1], alpha.shape[0])
+    finish_bytes = preflight_result_finish(
+        project, directory, manifest, native_size, (w, h), projected=not sampling.identity
+    )
     stars = manifest.get("stars")
     if stars is not None and stars_active(stars["settings"]):
         preflight_series_stars(
             sampling,
-            (alpha.shape[1], alpha.shape[0]),
+            native_size,
             stars["settings"],
             algorithm=stars["algorithm"],
-            retained_bytes=foreground.nbytes + alpha.nbytes,
+            retained_bytes=foreground.nbytes + alpha.nbytes + finish_bytes,
             additional_native_bytes=w * h if dither else 0,
         )
     if "cloud" in manifest:
@@ -248,6 +254,7 @@ def _render_placed(
         stars_grouped_relief=bool(
             manifest.get("stars", {}).get("settings", {}).get("relief", {}).get("enabled")
         ),
+        result_finish_bytes=finish_bytes,
     )
     weight, opacity = saved_shading(project, revision, alpha, manifest)
     backdrop = np.empty((h, w), bool) if dither else None
