@@ -39,6 +39,51 @@ intended output size. Check the dark silhouette, thin antennae, saturated
 petal tips, the opposite edge and opaque subject-on-subject boundaries.
 Engineering checks leave photographic acceptance with the photographer.
 
+## Result finishing
+
+The finishing tests exercise independent RGB16 scalar references, material import
+and canonicalization, tonal endpoints, partial coverage, Clear and hard-lock
+projection, saved OFF, restore/recovery, bounded viewer requests, and detached
+editable replay for native, Add margins and Match series. The combined scene
+fixture applies Background pattern, Mist, Surface texture and Film grain through
+the same saved project. Diagnostic export variants are compared byte for byte.
+
+The in-app browser exercised a synthetic grayscale import, keyboard Preview,
+Clear rectangle and overlay, Apply, saved OFF comparisons, sibling draft rebind,
+explicit candidate Apply and reload. Its editable draft export included Black
+and transparent variants, and detached replay matched its Result TIFF exactly.
+The installed-Chrome runner now includes the same journey with an application
+restart. Its isolated Playwright packages were unavailable in this environment.
+
+On the macOS development host, synthetic 4096 × 3072 and 8000 × 5000 images used
+both effects, an empty authored Clear area and a small saved RGB lock. These
+are whole-process peak RSS measurements, with the incremental peak measured
+after allocating the in-memory source and the saved maps. Estimated bytes cover
+finishing buffers and exclude the incoming Result and other upstream buffers.
+Crops were 1024 × 768, Add margins previews used a 1024-pixel long edge, and
+Match series used 640 × 800 output. Source decoding and TIFF/PNG output writing
+were outside this measurement.
+
+| Path | 12.6 MP, seconds | 12.6 MP, incremental MiB | 40 MP, seconds | 40 MP, incremental MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Native render | 4.31 | 262 | 13.46 | 604 |
+| Native crop | 0.32 | 115 | 0.26 | 107 |
+| Add margins preview | 0.53 | 193 | 0.74 | 362 |
+| Match series rendering | 0.54 | 124 | 1.46 | 126 |
+
+The 40 MP six-panel revision overview, including its JPEG write, took 17.39
+seconds and reached 1.88 GiB whole-process peak RSS. Its scoped diagnostic
+regression checks strip size and exact diagnostic RGB8 samples.
+
+The grain reduction probe compared method output to independently averaged
+native blocks for four sizes and three phases at each of 2:1, 4:1 and 8:1.
+The absolute mean field residual stayed below 0.005 for the tested cases.
+Energy depends on size and phase. At 8:1, size 1.5 reduced to zero while the
+native block-averaged RMS was 0.079. At 8:1 and size 8, the reduced RMS was
+0.221–0.299 versus 0.221–0.248 in the reference. Use the native crop to assess
+fine grain. Grain reduction is an approximation and its reported measurements
+are evidence for these settings only.
+
 ## Continuous Stars
 
 This scope covers varied automatic stars, placed points, independent Lift/Shade

@@ -486,7 +486,7 @@
       <fieldset>
         <legend>Local exposure</legend>
         <p class="small">One reversible adjustment. Brighten or darken existing detail; alpha stays unchanged. An area replacement replaces this adjustment, including its previous area. No model or internet needed.</p>
-        <label>Canvas authoring mode <select id="authorMode"><option value="guides">Matting guides</option><option value="edge">Refine edge</option><option value="sharpening">Local sharpening area</option><option value="exposure">Local exposure area</option><option value="toneCurve">Tone curve area</option><option value="texture">Local texture area</option><option value="rim">Rim Light strokes</option><option value="fade">Shadow fade area</option><option value="spatial">Fade shapes</option><option value="reduction">Fade reduction</option><option value="background-light">Background light</option><option value="background-pattern">Background pattern</option><option value="stars-relief">Stars relief</option><option value="cloud-placement">Cloud placement</option><option value="cloud-focus">Cloud clear focus</option><option value="cloud-coverage">Cloud coverage</option><option value="cloud-clear">Clear Cloud</option><option value="mist-placement">Mist coverage</option><option value="mist">Clear mist</option></select></label>
+        <label>Canvas authoring mode <select id="authorMode"><option value="guides">Matting guides</option><option value="edge">Refine edge</option><option value="sharpening">Local sharpening area</option><option value="exposure">Local exposure area</option><option value="toneCurve">Tone curve area</option><option value="texture">Local texture area</option><option value="rim">Rim Light strokes</option><option value="fade">Shadow fade area</option><option value="spatial">Fade shapes</option><option value="reduction">Fade reduction</option><option value="background-light">Background light</option><option value="background-pattern">Background pattern</option><option value="stars-relief">Stars relief</option><option value="cloud-placement">Cloud placement</option><option value="cloud-focus">Cloud clear focus</option><option value="cloud-coverage">Cloud coverage</option><option value="cloud-clear">Clear Cloud</option><option value="mist-placement">Mist coverage</option><option value="mist">Clear mist</option><option value="surfaceTexture">Clear texture</option><option value="filmGrain">Clear grain</option></select></label>
         <label>Exposure drawing <select id="exposureRole"><option value="regions">Apply area</option><option value="protection">Protect area</option></select></label>
         <label>Exposure shape <select id="exposureShape"><option value="stroke">Brush</option><option value="rectangle">Rectangle</option></select></label>
         <label>Brush radius (native pixels) <input id="exposureRadius" type="number" min="1" step="1" value="10" /></label>
@@ -771,6 +771,105 @@
         <label><input id="mistCompare" type="checkbox" /> Compare Mist OFF</label>
         <p id="mistSavedStatus" role="status" class="small"></p>
         <p id="mistDraftStatus" role="status" class="small"></p>
+      </fieldset>
+      <fieldset id="surfaceTextureControls">
+        <legend>Surface texture</legend>
+        <label><input id="surfaceTextureEnabled" type="checkbox" /> Surface texture ON</label>
+        <label>Material <select id="surfaceMaterialChoice"><option value="builtin">Fine paper</option><option id="surfaceMaterialSaved" value="saved" disabled>Saved material</option><option id="surfaceMaterialPending" value="token" disabled>Imported material</option></select></label>
+        <label>Import an opaque grayscale 8- or 16-bit PNG <input id="surfaceMaterialFile" type="file" accept="image/png,.png" /></label>
+        <button id="surfaceMaterialCancel" disabled>Cancel material import</button>
+        <p id="surfaceMaterialStatus" role="status" class="small"></p>
+        <img id="surfaceMaterialImage" hidden alt="Imported grayscale material preview" style="max-width:100%;height:auto" />
+        <label>Amount (%) <input id="surfaceTextureAmount" type="number" min="0" max="100" step="any" /></label>
+        <label>Blend <select id="surfaceTextureBlend" aria-describedby="surfaceTextureBlendHelp"><option value="soft_light">Soft light</option><option value="screen">Screen</option></select></label>
+        <p id="surfaceTextureBlendHelp" class="small">Soft light preserves pure black and white. Screen lightens the areas it affects and can lift pure black toward charcoal.</p>
+        <label>Scale (%) <input id="surfaceTextureScale" type="number" min="25" max="400" step="any" /></label>
+        <label>Rotation (clockwise degrees, below 360) <input id="surfaceTextureRotation" type="number" min="0" step="any" /></label>
+        <label>Position X (native pixels) <input id="surfaceTextureOffsetX" type="number" step="any" /></label>
+        <label>Position Y (native pixels) <input id="surfaceTextureOffsetY" type="number" step="any" /></label>
+        <label>Target <select id="surfaceTextureTarget"><option value="entire">Entire image</option><option value="subject">Subject</option><option value="background">Background</option></select></label>
+        <details>
+          <summary>Tonal blending</summary>
+          <label>Shadow cutoff (%) <input id="surfaceTextureShadowCutoff" type="number" min="0" max="100" step="0.1" /></label>
+          <label>Shadow fade end (%) <input id="surfaceTextureShadowFadeEnd" type="number" min="0" max="100" step="0.1" /></label>
+          <label>Highlight fade start (%) <input id="surfaceTextureHighlightFadeStart" type="number" min="0" max="100" step="0.1" /></label>
+          <label>Highlight cutoff (%) <input id="surfaceTextureHighlightCutoff" type="number" min="0" max="100" step="0.1" /></label>
+          <button id="surfaceTextureAllTones">All tones</button>
+          <button id="surfaceTextureProtectExtremes">Protect extremes</button>
+        </details>
+        <details>
+          <summary>Clear texture</summary>
+          <button id="surfaceTextureDrawClear">Draw Clear texture on canvas</button>
+          <label>Clear texture shape <select id="surfaceTextureShape"><option value="stroke">Brush</option><option value="rectangle">Rectangle</option></select></label>
+          <label>Brush radius (native pixels) <input id="surfaceTextureRadius" type="number" min="1" step="1" value="10" /></label>
+          <label>Inward feather (native pixels) <input id="surfaceTextureFeather" type="number" min="0" step="1" value="0" /></label>
+          <label>Clear texture rectangle x0,y0,x1,y1 <input id="surfaceTextureRectangle" class="wide" /></label>
+          <button id="surfaceTextureAddRectangle">Add Clear texture rectangle</button>
+          <label>Clear texture shapes <select id="surfaceTextureRegions" class="wide" size="4"></select></label>
+          <button id="surfaceTextureRemove">Remove Clear texture shape</button>
+        </details>
+        <label><input id="surfaceTextureCandidate" type="checkbox" /> Explicitly compare Surface texture on an unaccepted candidate</label>
+        <button id="surfaceTexturePreview">Preview Surface texture</button>
+        <button id="surfaceTextureAffectedArea" aria-describedby="surfaceTextureAffectedHelp">Show affected area</button>
+        <p id="surfaceTextureAffectedHelp" class="small">The affected area shows target, tonal blending and clearance. Amount is excluded.</p>
+        <button id="surfaceTextureApply">Apply Surface texture</button>
+        <button id="surfaceTextureDisable">Turn Surface texture OFF</button>
+        <button id="surfaceTextureReloadSettings">Reload saved settings</button>
+        <button id="surfaceTextureReloadArea">Reload saved Clear area</button>
+        <button id="surfaceTextureRebind">Use draft with current revision</button>
+        <label><input id="surfaceTextureCompare" type="checkbox" /> Compare saved Surface texture OFF</label>
+        <p id="surfaceTextureSavedStatus" role="status" class="small"></p>
+        <p id="surfaceTextureDraftStatus" role="status" class="small"></p>
+        <figure id="surfaceTexturePreviewPanel" hidden>
+          <figcaption id="surfaceTexturePreviewLabel"></figcaption>
+          <img id="surfaceTexturePreviewImage" alt="Temporary Surface texture preview" style="max-width:100%;height:auto" />
+        </figure>
+      </fieldset>
+      <fieldset id="filmGrainControls">
+        <legend>Film grain</legend>
+        <label><input id="filmGrainEnabled" type="checkbox" /> Film grain ON</label>
+        <label>Amount (%) <input id="filmGrainAmount" type="number" min="0" max="100" step="any" /></label>
+        <label>Size (native pixel spacing) <input id="filmGrainSize" type="number" min="1" max="8" step="any" /></label>
+        <label>Roughness (%) <input id="filmGrainRoughness" type="number" min="0" max="100" step="any" /></label>
+        <label>Seed <input id="filmGrainSeed" type="number" min="0" max="4294967295" step="1" /></label>
+        <button id="filmGrainNextVariation">Next variation</button>
+        <label>Target <select id="filmGrainTarget"><option value="entire">Entire image</option><option value="subject">Subject</option><option value="background">Background</option></select></label>
+        <details>
+          <summary>Tonal blending</summary>
+          <label>Shadow cutoff (%) <input id="filmGrainShadowCutoff" type="number" min="0" max="100" step="0.1" /></label>
+          <label>Shadow fade end (%) <input id="filmGrainShadowFadeEnd" type="number" min="0" max="100" step="0.1" /></label>
+          <label>Highlight fade start (%) <input id="filmGrainHighlightFadeStart" type="number" min="0" max="100" step="0.1" /></label>
+          <label>Highlight cutoff (%) <input id="filmGrainHighlightCutoff" type="number" min="0" max="100" step="0.1" /></label>
+          <button id="filmGrainAllTones">All tones</button>
+          <button id="filmGrainProtectExtremes">Protect extremes</button>
+        </details>
+        <details>
+          <summary>Clear grain</summary>
+          <button id="filmGrainDrawClear">Draw Clear grain on canvas</button>
+          <label>Clear grain shape <select id="filmGrainShape"><option value="stroke">Brush</option><option value="rectangle">Rectangle</option></select></label>
+          <label>Brush radius (native pixels) <input id="filmGrainRadius" type="number" min="1" step="1" value="10" /></label>
+          <label>Inward feather (native pixels) <input id="filmGrainFeather" type="number" min="0" step="1" value="0" /></label>
+          <label>Clear grain rectangle x0,y0,x1,y1 <input id="filmGrainRectangle" class="wide" /></label>
+          <button id="filmGrainAddRectangle">Add Clear grain rectangle</button>
+          <label>Clear grain shapes <select id="filmGrainRegions" class="wide" size="4"></select></label>
+          <button id="filmGrainRemove">Remove Clear grain shape</button>
+        </details>
+        <label><input id="filmGrainCandidate" type="checkbox" /> Explicitly compare Film grain on an unaccepted candidate</label>
+        <button id="filmGrainPreview">Preview Film grain</button>
+        <button id="filmGrainAffectedArea" aria-describedby="filmGrainAffectedHelp">Show affected area</button>
+        <p id="filmGrainAffectedHelp" class="small">The affected area shows target, tonal blending and clearance. Amount is excluded.</p>
+        <button id="filmGrainApply">Apply Film grain</button>
+        <button id="filmGrainDisable">Turn Film grain OFF</button>
+        <button id="filmGrainReloadSettings">Reload saved settings</button>
+        <button id="filmGrainReloadArea">Reload saved Clear area</button>
+        <button id="filmGrainRebind">Use draft with current revision</button>
+        <label><input id="filmGrainCompare" type="checkbox" /> Compare saved Film grain OFF</label>
+        <p id="filmGrainSavedStatus" role="status" class="small"></p>
+        <p id="filmGrainDraftStatus" role="status" class="small"></p>
+        <figure id="filmGrainPreviewPanel" hidden>
+          <figcaption id="filmGrainPreviewLabel"></figcaption>
+          <img id="filmGrainPreviewImage" alt="Temporary Film grain preview" style="max-width:100%;height:auto" />
+        </figure>
       </fieldset>
       <fieldset>
         <legend>Local sharpening</legend>
@@ -1095,14 +1194,25 @@
     const backgroundLightControlIds = ["backgroundLightEnabled", "backgroundLightRange", "backgroundLightBrightness", "backgroundLightColor", "backgroundLightHex", "backgroundLightShape", "backgroundLightCenterX", "backgroundLightCenterY", "backgroundLightRotation", "backgroundLightRadiusX", "backgroundLightRadiusY", "backgroundLightSoftness", "backgroundLightTransition", "backgroundLightReverse", "backgroundLightCandidate", "backgroundLightApply", "backgroundLightOff", "backgroundLightReload"];
     let fadeArea = {regions: [], protection: []}, fadeDirty = false, fadeAreaPublished = false;
     let sharpeningArea = {regions: [], protection: []}, sharpeningDirty = false, sharpeningAreaPublished = false;
-    const nativeAreaModes = ["exposure", "fade", "sharpening", "toneCurve", "texture", "mist"];
+    const finishEffects = {
+      surfaceTexture: {key: "surface_texture", title: "Surface texture", clear: "Clear texture", suffix: "/surface-texture-off",
+        controls: ["Blend", "Scale", "Rotation", "OffsetX", "OffsetY"]},
+      filmGrain: {key: "film_grain", title: "Film grain", clear: "Clear grain", suffix: "/film-grain-off",
+        controls: ["Size", "Roughness", "Seed"]},
+    };
+    const finishPrefixes = Object.keys(finishEffects);
+    const finishDrafts = new Map(), finishSubmissions = new Map();
+    const finishTonalFields = ["ShadowCutoff", "ShadowFadeEnd", "HighlightFadeStart", "HighlightCutoff"];
+    let finishPreviewInFlight = null;
+    let surfaceImportOwner = null, surfaceImportGeneration = 0, surfaceImportPending = null;
+    const nativeAreaModes = ["exposure", "fade", "sharpening", "toneCurve", "texture", "mist", ...finishPrefixes];
     const starsComparisons = {
       starsCompare: ["/stars-off", "Stars OFF comparison"],
       starsReliefCompare: ["/stars-relief-off", "Relief OFF comparison"],
       starsDepthCompare: ["/stars-depth-off", "Depth OFF comparison"],
     };
     let starsDraft = null, starsSubmission = null, rimDraft = null, rimSubmission = null;
-    const comparisonIds = ["cleanupBase", "exposureCompare", "fadeCompare", "sharpeningCompare", "toneCurveCompare", "textureCompare", "rimCompare", "spatialCompare", "backgroundLightCompare", "patternCompare", "mistCompare", "cloudCompare", ...Object.keys(starsComparisons)];
+    const comparisonIds = ["cleanupBase", "exposureCompare", "fadeCompare", "sharpeningCompare", "toneCurveCompare", "textureCompare", "rimCompare", "spatialCompare", "backgroundLightCompare", "patternCompare", "mistCompare", "cloudCompare", ...Object.keys(starsComparisons), ...finishPrefixes.map(prefix => prefix + "Compare")];
     const mistSettingsIds = ["mistEnabled", "mistDensityRange", "mistDensity", "mistColor", "mistHex", "mistSize", "mistCenterX", "mistCenterY", "mistRadiusX", "mistRadiusY", "mistSoftness", "mistStretch", "mistRotation", "mistSeed"];
     let mistDraft = null, mistSubmission = null, mistVersion = 0, loadedNativeView = null;
     let cloudDraft = null, cloudSubmission = null, cloudVersion = 0;
@@ -2251,12 +2361,13 @@
         presentationSubmission = null;
       }
       const rimSettled = rimSubmissionSettled(a, completed);
-      const retainedEffect = mistSubmission || cloudSubmission || starsSubmission || rimSubmission;
+      const retainedEffect = mistSubmission || cloudSubmission || starsSubmission || rimSubmission || finishSubmissions.values().next().value;
       const retainedEffectView = (completed || rimSettled) && retainedEffect && viewedBeforeRefresh !== retainedEffect.base.base_revision
         && state.revisions.some(row => row.revision === viewedBeforeRefresh) ? viewedBeforeRefresh : undefined;
       syncToneCurve(current, a, completed);
       syncTexture(current, a, completed);
       syncMist(current, a, completed);
+      syncFinish(current, a, completed);
       syncCloud(current, a, completed);
       const submittedStarsCompleted = completed && !!starsSubmission;
       syncStars(current, a, completed);
@@ -2538,6 +2649,7 @@
       updateToneCurveControls();
       updateTextureControls();
       updateMistControls();
+      updateFinishControls();
       updateCloudControls();
       updateStarsControls();
       updateRimControls();
@@ -2578,12 +2690,13 @@
         .some(name => record?.[name]?.enabled && record[name].stale);
     }
     function previewLabel(panel, revision, base, comparison) {
-      if (panel === "source") return "Source RGB8 preview · local exposure unaffected · cleanup OFF · shading OFF";
-      if (panel === "alpha") return "Alpha8 preview · local exposure unaffected · cleanup OFF · shading OFF";
       const viewed = state.revisions.find(r => r.revision === revision),
         working = state.revisions.find(r => r.revision === state.working_revision);
+      const finishBypass = finishPrefixes.some(prefix => viewed?.[finishEffects[prefix].key]) ? " · without Surface texture and Film grain" : "";
+      if (panel === "source") return "Source RGB8 preview · local exposure unaffected · cleanup OFF · shading OFF" + finishBypass;
+      if (panel === "alpha") return "Alpha8 preview · local exposure unaffected · cleanup OFF · shading OFF" + finishBypass;
       const isStale = hasStaleEffects(viewed) || hasStaleEffects(working);
-      if (base || isStale) return "Viewed " + revision + (isStale ? " · STALE appearance" : "") + " · BASE on pure black · cleanup OFF · Local sharpening OFF · local exposure OFF · Local tone curve OFF · Local texture OFF · Rim Light OFF · Shadow fade OFF · shading OFF; rebuild or disable each stale enabled effect before appearance acceptance/export";
+      if (base || isStale) return "Viewed " + revision + (isStale ? " · STALE appearance" : "") + " · BASE on pure black · cleanup OFF · Local sharpening OFF · local exposure OFF · Local tone curve OFF · Local texture OFF · Rim Light OFF · Shadow fade OFF · shading OFF" + finishBypass + "; rebuild or disable each stale enabled effect before appearance acceptance/export";
       const exposure = $("exposureCompare").checked || !viewed?.local_exposure?.enabled ? "OFF" : "ON " + viewed.local_exposure.settings.ev + " EV";
       const sharpening = $("sharpeningCompare").checked ? "OFF comparison" : viewed?.local_sharpening?.enabled ? "ON" : "OFF";
       const toneCurve = $("toneCurveCompare").checked ? "OFF comparison" : viewed?.local_tone_curve?.enabled ? "ON" : "OFF";
@@ -2597,16 +2710,21 @@
         ? " · " + (selectedStarsComparison()?.[1] ?? ("Stars " + (viewed.stars.settings.enabled ? "ON" : "OFF"))) : "";
       const patternLabel = panel === "result" && viewed?.background_pattern
         ? " · Background pattern " + ($("patternCompare").checked ? "OFF comparison" : viewed.background_pattern.settings.enabled ? "ON" : "OFF") : "";
+      const finishLabel = panel === "result" ? finishPrefixes.map(prefix => {
+        const {key, title} = finishEffects[prefix], saved = viewed?.[key];
+        return saved ? " · " + title + " " + ($(`${prefix}Compare`).checked && saved.settings.enabled ? "OFF comparison" : saved.settings.enabled ? "ON" : "OFF") : "";
+      }).join("") : finishBypass;
       const spatialTarget = spatialTargetLabel(panel === "result" && !$("backgroundLightCompare").checked ? viewed?.spatial_fade?.settings : null);
       const exposureDownstream = viewed?.rim_light?.settings.enabled ? "curve, texture, Rim Light and fade" : "curve, texture and fade";
       const cleanup = (viewed?.color_cleanup?.enabled ? "ON" : "OFF") + " · Local sharpening " + sharpening + " · local exposure " + exposure + " · Local tone curve " + toneCurve + " · Local texture " + texture + rimLabel + " · Shadow fade " + fade + " · Fade into background " + ($("spatialCompare").checked ? "OFF comparison" : viewed?.spatial_fade?.enabled ? "ON · " + spatialTarget : "OFF") + ($("exposureCompare").checked ? " · " + exposureDownstream + " recalculated from exposure-OFF RGB" : "");
-      if (!viewed?.shading?.enabled) return "Viewed " + revision + " · RGB8 preview · cleanup " + cleanup + " · shading OFF" + lightLabel + cloudLabel + mistLabel + patternLabel + starsLabel;
+      if (!viewed?.shading?.enabled) return "Viewed " + revision + " · RGB8 preview · cleanup " + cleanup + " · shading OFF" + lightLabel + cloudLabel + mistLabel + patternLabel + starsLabel + finishLabel;
       const shading = viewed.shading,
         opacity = comparison === "" || $("exposureCompare").checked ? shading.opacity : Number(comparison);
-      return "Viewed " + revision + " · encoded-sRGB · baked shading RGB8 preview · native width " + shading.settings.width_px + " px · direction " + shading.settings.direction_degrees + "° · opacity " + opacity + " · cleanup " + cleanup + lightLabel + cloudLabel + mistLabel + patternLabel + starsLabel;
+      return "Viewed " + revision + " · encoded-sRGB · baked shading RGB8 preview · native width " + shading.settings.width_px + " px · direction " + shading.settings.direction_degrees + "° · opacity " + opacity + " · cleanup " + cleanup + lightLabel + cloudLabel + mistLabel + patternLabel + starsLabel + finishLabel;
     }
     async function loadImage() {
       if (patternPreviewCrop !== null && patternPreviewCrop !== crop?.join(",")) clearPatternPreview();
+      invalidateFinishViewportPreviews();
       updatePatternControls();
       if (!state || !crop) return;
       framingStatus();
@@ -2622,12 +2740,16 @@
       const rimComparison = $("rimCompare").checked && rimComparisonPanels.includes(panel);
       if (!viewed?.mist?.settings.enabled) $("mistCompare").checked = false;
       if (!viewed?.cloud?.settings.enabled) $("cloudCompare").checked = false;
+      for (const prefix of finishPrefixes) if (!viewed?.final_acceptable || !viewed[finishEffects[prefix].key]?.settings.enabled)
+        $(prefix + "Compare").checked = false;
+      const finishComparison = panel === "result" && finishPrefixes.find(prefix => $(prefix + "Compare").checked);
       const reductionView = $("reductionView").value || "none";
       const selectedSaved=selectedSpatialId==="oval" || viewed?.spatial_fade?.settings?.arcs.some(arc=>arc.id===selectedSpatialId);
       const requestedCrop = [...crop],
         selectedMaster = state.developed_id,
         workingRevision = state.working_revision,
         label = edge ? `Edge ${edgePanel === "source" ? "source" : edgeSide === "before" ? "before" : "preview"} · ${edgePanel} · BASE · RGB8/alpha8 view`
+          + (finishPrefixes.some(prefix => viewed?.[finishEffects[prefix].key]) ? " · without Surface texture and Film grain" : "")
           : previewLabel(panel, revision, $("cleanupBase").checked, $("shadingPreview").value) + (spatialMap!=="none" ? " · Saved "+spatialMap+" strength map" + (spatialMap==="selected" && !selectedSaved ? " unavailable for unapplied shape; Apply first" : "") : "") + (reductionView === "none" ? "" : " · Saved " + reductionLabel() + " reduction " + reductionView + " · draft excluded");
       const mask =
         $("candidate").value ||
@@ -2647,6 +2769,7 @@
         $("patternCompare").checked,
         $("mistCompare").checked,
         $("cloudCompare").checked,
+        finishComparison,
         selectedStarsComparison()?.[0],
         spatialMap,
         reductionView,
@@ -2671,6 +2794,7 @@
       gesture = null;
       updateEdgeControls();
       updateMistControls();
+      updateFinishControls();
       updateCloudControls();
       updateStarsControls();
       updateRimControls();
@@ -2684,7 +2808,7 @@
         const path =
           panel === "source"
             ? `/image/source/${state.developed_id}/${requestedCrop.join(",")}`
-            : `/image/${panel}/${revision}/${requestedCrop.join(",")}${$("cleanupBase").checked ? "/base" : rimComparison ? "/rim-off" : selectedStarsComparison() && panel === "result" ? selectedStarsComparison()[0] : $("patternCompare").checked && panel === "result" ? "/background-pattern-off" : $("mistCompare").checked && panel === "result" ? "/mist-off" : $("cloudCompare").checked && panel === "result" ? "/cloud-off" : $("backgroundLightCompare").checked ? "/background-light-off": $("sharpeningCompare").checked ? "/sharpening-off" : $("exposureCompare").checked ? "/exposure-off" : $("toneCurveCompare").checked ? "/tone-curve-off" : $("textureCompare").checked ? "/texture-off" : $("fadeCompare").checked ? "/shadow-fade-off" : $("shadingPreview").value ? "/p" + $("shadingPreview").value : ""}`;
+            : `/image/${panel}/${revision}/${requestedCrop.join(",")}${$("cleanupBase").checked ? "/base" : rimComparison ? "/rim-off" : selectedStarsComparison() && panel === "result" ? selectedStarsComparison()[0] : $("patternCompare").checked && panel === "result" ? "/background-pattern-off" : $("mistCompare").checked && panel === "result" ? "/mist-off" : $("cloudCompare").checked && panel === "result" ? "/cloud-off" : finishComparison ? finishEffects[finishComparison].suffix : $("backgroundLightCompare").checked ? "/background-light-off": $("sharpeningCompare").checked ? "/sharpening-off" : $("exposureCompare").checked ? "/exposure-off" : $("toneCurveCompare").checked ? "/tone-curve-off" : $("textureCompare").checked ? "/texture-off" : $("fadeCompare").checked ? "/shadow-fade-off" : $("shadingPreview").value ? "/p" + $("shadingPreview").value : ""}`;
         next = edgePath ? await bitmap(`${edgePath}/${edgePanel}`)
           : reductionView === "off" && !["source", "alpha"].includes(panel)
           ? await spatialBitmap("off", revision, requestedCrop, panel, true)
@@ -2734,6 +2858,7 @@
         nextOverlay?.close();
         updateEdgeControls();
         updateMistControls();
+        updateFinishControls();
         updateCloudControls();
         updateStarsControls();
         updateRimControls();
@@ -2774,7 +2899,9 @@
       }
       const mode = $("authorMode").value;
       const showMist = mode !== "mist" || !$("mistHide").checked && matchingWorkingView(workingEffectRevision());
-      const area = nativeAreaModes.includes(mode) && showMist ? effectArea(mode) : null;
+      const finishDraft = finishDrafts.get(mode);
+      const showFinish = !finishDraft || matchingWorkingView(workingEffectRevision()) && !finishDraftStale(finishDraft, finishBinding(mode));
+      const area = nativeAreaModes.includes(mode) && showMist && showFinish ? effectArea(mode) : null;
       const cloudRole = cloudShapeRole(mode);
       const cloudRegions = cloudRole && cloudOutlinesReady() ? cloudDraft.area[cloudRole] : null;
       const rimReady = mode === "rim" && rimCanvasReady();
@@ -2795,6 +2922,7 @@
             lock: "#f6f",
           }[region.role];
           if (mode === "mist" && $("mistRegions").value === "regions:" + region.id) ctx.strokeStyle = "#ffcb72";
+          if (finishDraft && $(mode + "Regions").value === "regions:" + region.id) ctx.strokeStyle = "#ffcb72";
           if (rimRegions && (region.id === $("rimStrokes").value || region === gesture)) ctx.strokeStyle = "#ffcb72";
           if (cloudRegions && $("cloudRegions").value === cloudRole + ":" + region.id) ctx.strokeStyle = "#ffcb72";
           else if (cloudRegions && cloudRole === "clear") ctx.strokeStyle = "#f6f";
@@ -2946,7 +3074,7 @@
     }
     function renderEffectAreaRegions(prefix, area) {
       select(prefix + "Regions", ["regions", "protection"].flatMap(kind => area[kind].map(r => [kind + ":" + r.id,
-        prefix === "mist" ? (r.xyxy ? "Rectangle " + r.xyxy.join(", ") : `Brush (${r.points.length} points)`) + ` · ${r.feather_px} px feather`
+        prefix === "mist" || finishEffects[prefix] ? (r.xyxy ? "Rectangle " + r.xyxy.join(", ") : `Brush (${r.points.length} points)`) + ` · ${r.feather_px} px feather`
           : (kind === "regions" ? "Apply" : "Protect") + " · " + JSON.stringify(r.xyxy || r.points || r.xy)])));
     }
     function renderEffectArea(prefix, area, unsaved, title) {
@@ -2971,7 +3099,7 @@
         ? " Stale Local sharpening settings; reload before applying." : " Unsaved Local sharpening settings.";
     }
     function effectArea(prefix) {
-      return {exposure: exposureArea, fade: fadeArea, sharpening: sharpeningArea, toneCurve: toneCurveArea, texture: textureArea, mist: mistDraft?.area}[prefix];
+      return finishDrafts.get(prefix)?.area ?? {exposure: exposureArea, fade: fadeArea, sharpening: sharpeningArea, toneCurve: toneCurveArea, texture: textureArea, mist: mistDraft?.area}[prefix];
     }
     function addEffectRegion(prefix, geometry, shape) {
       if (authoringBusy() || imageLoading || !image || !transform) throw Error("Wait for the matching native view before area authoring");
@@ -2988,18 +3116,26 @@
         if (!["rectangle", "stroke"].includes(shape) || String($("mistFeather").value).trim() === "")
           throw Error("Use a brush or rectangle with a native inward feather");
       }
-      const kind = prefix === "mist" ? "regions" : $(prefix + "Role").value;
+      const finishClear = finishEffects[prefix];
+      if (finishClear) {
+        requireFinishView(prefix);
+        if (!["rectangle", "stroke"].includes(shape) || String($(prefix + "Feather").value).trim() === "")
+          throw Error("Use a brush or rectangle with a native inward feather");
+      }
+      const clearOnly = prefix === "mist" || !!finishClear;
+      const kind = clearOnly ? "regions" : $(prefix + "Role").value;
       const feather = kind === "protection" ? 0 : Number($(prefix + "Feather").value);
       const region = supportRegion(prefix, geometry, shape, feather);
       const area = effectArea(prefix);
-      if (prefix === "mist" && (area.regions.length >= 64 ||
+      if (clearOnly && (area.regions.length >= 64 ||
         area.regions.reduce((total, item) => total + (item.points?.length || 0), region.points?.length || 0) > 8192))
-        throw Error("Clear mist allows up to 64 shapes and 8192 stroke points");
+        throw Error(`${finishClear?.clear ?? "Clear mist"} allows up to 64 shapes and 8192 stroke points`);
       area[kind].push(region);
       if (prefix === "sharpening") { sharpeningDirty = true; renderSharpeningArea(); }
       else if (prefix === "toneCurve") markToneCurveAreaDirty();
       else if (prefix === "texture") markTextureAreaDirty();
       else if (prefix === "mist") { renderEffectAreaRegions("mist", area); markMistDirty(); }
+      else if (finishClear) { renderEffectAreaRegions(prefix, area); markFinishDirty(prefix, "area"); }
       else markEffectAreaDirty(prefix);
       draw();
     }
@@ -3686,6 +3822,474 @@
       if ($("mistCompare").checked) $("panel").value = "result";
       return compareChanged("mistCompare");
     });
+
+    function finishBinding(prefix, current = workingEffectRevision()) {
+      const saved = current?.[finishEffects[prefix].key];
+      return {...effectCurrentIdentity(), dimensions_wh: [...state.dimensions_wh],
+        revision_manifest_sha256: current?.revision_manifest_sha256 ?? null,
+        protection: current?.hard_protection_sha256 ?? null,
+        settings_sha256: saved?.settings_sha256 ?? null, area_sha256: saved?.area_sha256 ?? null,
+        material_sha256: saved?.material_sha256 ?? null, material_descriptor_sha256: saved?.material_descriptor_sha256 ?? null};
+    }
+    function finishDraftDirty(draft) {
+      return draft.settingsDirty || draft.areaDirty;
+    }
+    function finishDraftStale(draft, target) {
+      return fadeReductionAreaIdentity(draft.base) !== fadeReductionAreaIdentity(target);
+    }
+    function finishCanRebind(draft, target) {
+      return sameNativeSource(draft.base, target) && !!draft.base.protection
+        && ["protection", "settings_sha256", "area_sha256", "material_sha256", "material_descriptor_sha256"]
+          .every(key => draft.base[key] === target[key]);
+    }
+    function requireFinishView(prefix, useDraft = true) {
+      const current = workingEffectRevision(), draft = finishDrafts.get(prefix), title = finishEffects[prefix].title;
+      if (!draft || authoringBusy() || !matchingWorkingView(current) || hasStaleEffects(current))
+        throw Error(`Load the matching complete working view before changing ${title}`);
+      if (useDraft && finishDraftStale(draft, finishBinding(prefix, current)))
+        throw Error(`Rebind the ${title} draft or reload the changed saved controls`);
+      return current;
+    }
+    function finishSettingsNames(prefix) {
+      return ["Enabled", "Amount", "Target", ...finishEffects[prefix].controls, ...finishTonalFields];
+    }
+    function setFinishTones(prefix, ranges) {
+      const values = [...ranges.shadows, ...ranges.highlights];
+      for (const [index, field] of finishTonalFields.entries()) $(prefix + field).value = backgroundPercentage(values[index]);
+    }
+    function finishFormSettings(prefix) {
+      const number = (field, minimum, maximum, options) => effectNumber(prefix + field,
+        field.replace(/([a-z])([A-Z])/g, "$1 $2"), minimum, maximum, options);
+      const percent = {percent: true};
+      const [a, b, c, d] = finishTonalFields.map(field => number(field, 0, 100, percent));
+      if (!(a <= b && b <= c && c <= d)) throw Error("Keep the shadow and highlight tonal limits in order");
+      const common = {enabled: $(prefix + "Enabled").checked, amount: number("Amount", 0, 100, percent),
+        target: $(prefix + "Target").value, tonal_blending: {shadows: [a, b], highlights: [c, d]}};
+      if (prefix === "filmGrain") return {...common, size_px: number("Size", 1, 8),
+        roughness: number("Roughness", 0, 100, percent), seed: number("Seed", 0, 4294967295, {whole: true})};
+      const limit = 2 * Math.max(...state.dimensions_wh);
+      return {...common, blend_mode: $(prefix + "Blend").value, scale: number("Scale", 25, 400, percent),
+        rotation_degrees: number("Rotation", 0, 360, {exclusiveMax: true}),
+        offset_xy_px: [number("OffsetX", -limit, limit), number("OffsetY", -limit, limit)]};
+    }
+    function setFinishFields(prefix, settings) {
+      $(prefix + "Enabled").checked = settings.enabled;
+      const values = {Amount: backgroundPercentage(settings.amount), Target: settings.target};
+      if (prefix === "filmGrain") Object.assign(values, {Size: settings.size_px,
+        Roughness: backgroundPercentage(settings.roughness), Seed: settings.seed});
+      else Object.assign(values, {Blend: settings.blend_mode, Scale: backgroundPercentage(settings.scale),
+        Rotation: settings.rotation_degrees, OffsetX: settings.offset_xy_px[0], OffsetY: settings.offset_xy_px[1]});
+      for (const [field, value] of Object.entries(values)) $(prefix + field).value = String(value);
+      setFinishTones(prefix, settings.tonal_blending);
+    }
+    function finishSavedSettings(prefix, current) {
+      const key = finishEffects[prefix].key;
+      return current?.[key]?.settings ?? state[key + "_defaults"];
+    }
+    function finishSavedArea(prefix, current) {
+      return structuredClone(current?.[finishEffects[prefix].key + "_area"] ?? {regions: [], protection: []});
+    }
+    function clearFinishPreview(prefix, draft = finishDrafts.get(prefix)) {
+      if (draft) {
+        if (draft.previewURL) URL.revokeObjectURL(draft.previewURL);
+        draft.previewURL = null;
+        draft.previewContext = null;
+        draft.previewRequest++;
+      }
+      $(prefix + "PreviewPanel").hidden = true;
+    }
+    function finishPreviewContext() {
+      return `${$("viewRevision").value}|${crop?.join(",")}`;
+    }
+    function invalidateFinishViewportPreviews() {
+      const context = finishPreviewContext();
+      for (const [prefix, draft] of finishDrafts) {
+        if (draft.previewContext && draft.previewContext !== context) clearFinishPreview(prefix, draft);
+      }
+    }
+    function markFinishDirty(prefix, component) {
+      const draft = finishDrafts.get(prefix);
+      if (!draft) return;
+      draft[component + "Dirty"] = true;
+      draft.version++;
+      draft.rebound = false;
+      clearFinishPreview(prefix, draft);
+      updateFinishControls();
+    }
+    function savedSurfaceChoice(current, kind = "saved") {
+      const saved = current?.surface_material;
+      if (kind === "saved" && saved) return {kind: "saved", canonical_png_sha256: saved.canonical_png_sha256};
+      return {kind: "builtin", id: "fine-paper-v1"};
+    }
+    async function discardSurfaceToken(material) {
+      if (material?.kind !== "token") return;
+      const {owner, generation, token} = material;
+      await api("/api/surface-material-discard", {owner, generation, token});
+    }
+    function selectSurfaceMaterial(draft, material, preview = null) {
+      if (draft.materialURL) URL.revokeObjectURL(draft.materialURL);
+      draft.material = material;
+      draft.materialPreview = preview;
+      draft.materialURL = preview?.url ?? null;
+      $("surfaceMaterialChoice").value = material.kind;
+      const photo = $("surfaceMaterialImage");
+      photo.hidden = !preview;
+      if (preview) photo.src = preview.url;
+    }
+    function cancelSurfaceRead() {
+      surfaceImportGeneration++;
+      surfaceImportPending = null;
+      $("surfaceMaterialFile").value = "";
+    }
+    async function cancelSurfaceImport(current) {
+      const sent = surfaceImportPending.sent;
+      const draft = finishDrafts.get("surfaceTexture");
+      cancelSurfaceRead();
+      // A sent replacement may have already displaced the previously staged material.
+      if (sent && draft.material?.kind === "token") return changeSurfaceChoice("saved", current);
+      updateFinishControls();
+    }
+    function loadSavedFinish(prefix, current, target) {
+      const settings = finishSavedSettings(prefix, current);
+      if (!settings) return;
+      const previous = finishDrafts.get(prefix);
+      clearFinishPreview(prefix, previous);
+      const draft = {base: target, observed: target, version: (previous?.version ?? 0) + 1,
+        area: finishSavedArea(prefix, current), settingsDirty: false, areaDirty: false,
+        previewRequest: 0, previewURL: null, previewContext: null, rebound: false};
+      finishDrafts.set(prefix, draft);
+      setFinishFields(prefix, settings);
+      $(prefix + "Candidate").checked = false;
+      const axis = Math.max(...state.dimensions_wh);
+      $(prefix + "Radius").max = $(prefix + "Feather").max = String(axis);
+      if (Number($(prefix + "Radius").value) > axis) $(prefix + "Radius").value = String(axis);
+      renderEffectAreaRegions(prefix, draft.area);
+      if (prefix === "surfaceTexture") {
+        for (const field of ["surfaceTextureOffsetX", "surfaceTextureOffsetY"]) {
+          $(field).min = String(-2 * axis);
+          $(field).max = String(2 * axis);
+        }
+        cancelSurfaceRead();
+        if (previous?.materialURL) URL.revokeObjectURL(previous.materialURL);
+        selectSurfaceMaterial(draft, savedSurfaceChoice(current));
+        if (previous?.material?.kind === "token") void discardSurfaceToken(previous.material).catch(error => message(error.message));
+      }
+    }
+    function updateFinishControls() {
+      if (!state) return;
+      const current = workingEffectRevision(), viewed = state.revisions.find(row => row.revision === $("viewRevision").value);
+      const writable = matchingWorkingView(current) && !authoringBusy() && !hasStaleEffects(current);
+      for (const [prefix, draft] of finishDrafts) {
+        const {key, title} = finishEffects[prefix], target = finishBinding(prefix, current);
+        const stale = finishDraftStale(draft, target), usable = writable && !stale;
+        const canRebind = stale && finishCanRebind(draft, target);
+        const saved = current?.[key];
+        for (const field of [...finishSettingsNames(prefix), "AllTones", "ProtectExtremes", "DrawClear", "Shape",
+          "Radius", "Feather", "Rectangle", "AddRectangle", "Regions", "Remove"])
+          $(prefix + field).disabled = !usable;
+        if (prefix === "filmGrain") $("filmGrainNextVariation").disabled = !usable;
+        const materialBusy = prefix === "surfaceTexture" && !!surfaceImportPending;
+        $(prefix + "Preview").disabled = $(prefix + "AffectedArea").disabled = !usable || materialBusy || finishPreviewInFlight !== null;
+        const accepted = current?.revision === state.accepted_revision;
+        if (accepted) $(prefix + "Candidate").checked = false;
+        $(prefix + "Candidate").disabled = !usable || accepted;
+        $(prefix + "Apply").disabled = !usable || materialBusy || current?.revision !== state.accepted_revision && !$(prefix + "Candidate").checked;
+        $(prefix + "Disable").disabled = !writable || !saved?.settings.enabled;
+        $(prefix + "ReloadSettings").disabled = !writable || !(draft.settingsDirty || stale);
+        $(prefix + "ReloadArea").disabled = !writable || !(draft.areaDirty || stale);
+        $(prefix + "Rebind").disabled = !writable || !canRebind;
+        $(prefix + "Compare").disabled = !viewed?.final_acceptable || !viewed[key]?.settings.enabled || !!activeEdgePreview();
+        const savedStatus = saved ? `Saved ${title} ${saved.settings.enabled ? "ON" : "OFF"} · ${current.revision}` : `No saved ${title}`;
+        const draftStatus = stale ? canRebind ? "Unapplied changes · Use draft with current revision before preview or Apply."
+          : "Stale draft · Reload the changed settings or Clear area before applying."
+          : finishPreviewInFlight === prefix && draft.previewContext ? "Rendering preview…"
+          : draft.rebound ? "Draft bound to the current revision · Preview now uses its Result."
+          : finishDraftDirty(draft) ? "Unapplied changes · The selected saved Result stays visible." : "";
+        if ($(prefix + "SavedStatus").textContent !== savedStatus) $(prefix + "SavedStatus").textContent = savedStatus;
+        if ($(prefix + "DraftStatus").textContent !== draftStatus) $(prefix + "DraftStatus").textContent = draftStatus;
+        if (prefix === "surfaceTexture") {
+          const savedMaterial = current?.surface_material;
+          $("surfaceMaterialSaved").disabled = !savedMaterial;
+          $("surfaceMaterialPending").disabled = draft.material?.kind !== "token";
+          $("surfaceMaterialChoice").disabled = !usable || materialBusy;
+          $("surfaceMaterialFile").disabled = !usable || materialBusy;
+          $("surfaceMaterialCancel").disabled = !writable || !materialBusy && draft.material?.kind !== "token";
+          $("surfaceMaterialCancel").textContent = materialBusy ? "Cancel material import" : "Discard imported material";
+          const materialStatus = materialBusy ? "Validating grayscale PNG…"
+            : draft.materialPreview ? `${draft.materialPreview.name} · ${draft.materialPreview.width} × ${draft.materialPreview.height} · Unapplied`
+            : draft.material?.kind === "saved" ? savedMaterial?.display_name || "Reload saved material" : "Fine paper";
+          if ($("surfaceMaterialStatus").textContent !== materialStatus) $("surfaceMaterialStatus").textContent = materialStatus;
+        }
+      }
+    }
+    function finishMaterialPublished(change, current) {
+      if (!change.material) return true;
+      const saved = current.surface_material;
+      return change.material.kind === "builtin" ? saved?.builtin_id === change.material.id
+        : saved?.canonical_png_sha256 === change.material.canonical_png_sha256;
+    }
+    function syncFinish(current, actionState, completed) {
+      for (const prefix of finishPrefixes) {
+        const {key} = finishEffects[prefix], target = finishBinding(prefix, current), draft = finishDrafts.get(prefix);
+        if (!draft) { loadSavedFinish(prefix, current, target); continue; }
+        const submission = finishSubmissions.get(prefix), result = actionState.result, saved = current?.[key];
+        const verified = completed && submission && !actionState.error && actionState.name === "effects"
+          && result?.developed_id === target.developed_id && result.revision === target.base_revision
+          && result.revision_manifest_sha256 === target.revision_manifest_sha256
+          && result.base_manifest_sha256 === submission.base.revision_manifest_sha256
+          && (result.reused === true ? result.revision : result.parent) === submission.base.base_revision
+          && saved && fadeReductionAreaIdentity(saved) === fadeReductionAreaIdentity(result[key]);
+        const stillBound = verified && !finishDraftStale(draft, submission.base);
+        const applied = stillBound && submission.change.action === "apply" && draft.version === submission.version
+          && fadeReductionAreaIdentity(saved.settings) === fadeReductionAreaIdentity(submission.change.settings)
+          && fadeReductionAreaIdentity(current[key + "_area"]) === fadeReductionAreaIdentity(submission.change.clear_area)
+          && target.protection === submission.base.protection && finishMaterialPublished(submission.change, current);
+        if (stillBound && submission.change.action === "disable" && !saved.settings.enabled && finishDraftDirty(draft)
+          && sameNativeSource(submission.base, target)
+          && ["area_sha256", "protection", "material_sha256", "material_descriptor_sha256"].every(field => submission.base[field] === target[field])) {
+          if (!draft.settingsDirty) setFinishFields(prefix, saved.settings);
+          draft.base = target;
+          draft.version++;
+        }
+        if (completed) finishSubmissions.delete(prefix);
+        if (applied || (!finishDraftDirty(draft) && !finishSubmissions.has(prefix) && finishDraftStale(draft, target))) {
+          loadSavedFinish(prefix, current, target);
+        } else if (fadeReductionAreaIdentity(draft.observed) !== fadeReductionAreaIdentity(target)) {
+          draft.observed = target;
+          draft.rebound = false;
+          $(prefix + "Candidate").checked = false;
+          clearFinishPreview(prefix, draft);
+          if (prefix === "surfaceTexture" && surfaceImportPending)
+            void cancelSurfaceImport(current).catch(error => message(error.message));
+        }
+      }
+      updateFinishControls();
+    }
+    async function reloadFinishPart(prefix, component) {
+      const current = requireFinishView(prefix, false), draft = finishDrafts.get(prefix), target = finishBinding(prefix, current);
+      const siblingDirty = component === "settings" ? draft.areaDirty : draft.settingsDirty;
+      if (!siblingDirty && finishDraftStale(draft, target)) {
+        loadSavedFinish(prefix, current, target);
+        updateFinishControls();
+        draw();
+        return;
+      }
+      let discarded = null;
+      if (component === "settings") {
+        setFinishFields(prefix, finishSavedSettings(prefix, current));
+        for (const field of ["settings_sha256", "material_sha256", "material_descriptor_sha256"])
+          draft.base = {...draft.base, [field]: target[field]};
+        if (prefix === "surfaceTexture") {
+          discarded = draft.material;
+          cancelSurfaceRead();
+          selectSurfaceMaterial(draft, savedSurfaceChoice(current));
+        }
+      } else {
+        draft.area = finishSavedArea(prefix, current);
+        draft.base = {...draft.base, area_sha256: target.area_sha256};
+        renderEffectAreaRegions(prefix, draft.area);
+      }
+      draft[component + "Dirty"] = false;
+      draft.version++;
+      draft.rebound = false;
+      $(prefix + "Candidate").checked = false;
+      clearFinishPreview(prefix, draft);
+      updateFinishControls();
+      draw();
+      await discardSurfaceToken(discarded);
+    }
+    function rebindFinish(prefix) {
+      const current = requireFinishView(prefix, false), draft = finishDrafts.get(prefix), target = finishBinding(prefix, current);
+      if (!finishDraftStale(draft, target) || !finishCanRebind(draft, target))
+        throw Error("The saved effect or protection changed. Reload the changed settings or Clear area.");
+      draft.base = target;
+      draft.version++;
+      draft.rebound = true;
+      $(prefix + "Candidate").checked = false;
+      clearFinishPreview(prefix, draft);
+      updateFinishControls();
+      draw();
+    }
+    function finishChange(prefix, draft) {
+      const change = {action: "apply", settings: finishFormSettings(prefix), clear_area: structuredClone(draft.area)};
+      if (prefix === "surfaceTexture") {
+        if (surfaceImportPending) throw Error("Wait for the current material import or cancel it");
+        change.material = {...draft.material};
+      }
+      return change;
+    }
+    async function submitFinish(prefix, actionName) {
+      const apply = actionName === "apply", current = requireFinishView(prefix, apply), draft = finishDrafts.get(prefix);
+      const {key, title} = finishEffects[prefix];
+      requireSaved();
+      const candidate = apply && current.revision !== state.accepted_revision && $(prefix + "Candidate").checked;
+      if (apply && current.revision !== state.accepted_revision && !candidate)
+        throw Error(`Choose an accepted base or explicitly compare ${title} on this candidate`);
+      if (!apply && !current[key]?.settings.enabled) return;
+      const change = apply ? finishChange(prefix, draft) : {action: "disable"};
+      const base = finishBinding(prefix, current);
+      const submission = {base, change, version: draft.version};
+      finishSubmissions.set(prefix, submission);
+      try {
+        await action("effects", {...effectCurrentIdentity(), revision_manifest_sha256: base.revision_manifest_sha256,
+          scope_xyxy: [0, 0, ...state.dimensions_wh], candidate_comparison: candidate, draft_version: draft.version, [key]: change});
+      } catch (error) {
+        if (finishSubmissions.get(prefix) === submission) finishSubmissions.delete(prefix);
+        throw error;
+      }
+    }
+    function finishPNGURL(encoded) {
+      if (typeof encoded !== "string" || !encoded.length || encoded.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded))
+        throw Error("Invalid preview PNG response");
+      const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+      return URL.createObjectURL(new Blob([bytes], {type: "image/png"}));
+    }
+    async function previewFinish(prefix, view) {
+      if (finishPreviewInFlight !== null) return;
+      const current = requireFinishView(prefix), draft = finishDrafts.get(prefix);
+      const binding = finishBinding(prefix, current), requestedCrop = [...crop];
+      const {developed_id, revision_manifest_sha256, inputs_digest, authoring_digest} = binding;
+      const expected = {effect_kind: finishEffects[prefix].key, view, developed_id,
+        revision: current.revision, revision_manifest_sha256, inputs_digest, authoring_digest,
+        draft_version: draft.version, crop_xyxy: requestedCrop};
+      const change = finishChange(prefix, draft);
+      const request = ++draft.previewRequest, context = finishPreviewContext();
+      draft.previewContext = context;
+      const matches = () => draft === finishDrafts.get(prefix) && request === draft.previewRequest
+        && draft.version === expected.draft_version && context === finishPreviewContext()
+        && !finishDraftStale(draft, finishBinding(prefix)) && !authoringBusy();
+      finishPreviewInFlight = prefix;
+      try {
+        updateFinishControls();
+        const result = await (await api("/api/result-finish-preview", {...expected, draft: change})).json();
+        if (!matches()) return;
+        const dimensions = result?.display_dimensions_wh;
+        const cropSize = [requestedCrop[2] - requestedCrop[0], requestedCrop[3] - requestedCrop[1]];
+        if (!result || Object.entries(expected).some(([field, value]) => JSON.stringify(result[field]) !== JSON.stringify(value))
+          || !Array.isArray(dimensions) || dimensions.length !== 2
+          || dimensions.some((value, axis) => !Number.isInteger(value) || value < 1 || value > Math.min(1024, cropSize[axis]))
+          || JSON.stringify(result.scale_xy) !== JSON.stringify(dimensions.map((value, axis) => value / cropSize[axis]))
+          || typeof result.label !== "string") throw Error("Result finishing preview response does not match the draft and crop");
+        const url = finishPNGURL(result.png_base64);
+        if (draft.previewURL) URL.revokeObjectURL(draft.previewURL);
+        draft.previewURL = url;
+        const preview = $(prefix + "PreviewImage");
+        preview.src = url;
+        preview.alt = result.label;
+        $(prefix + "PreviewLabel").textContent = result.label + " · native crop " + requestedCrop.join(",");
+        $(prefix + "PreviewPanel").hidden = false;
+      } catch (error) {
+        if (matches()) throw error;
+      } finally {
+        finishPreviewInFlight = null;
+        updateFinishControls();
+      }
+    }
+    async function importSurfaceMaterial(file) {
+      if (!file) return;
+      const current = requireFinishView("surfaceTexture");
+      const draft = finishDrafts.get("surfaceTexture");
+      const path = "/api/surface-material-validate";
+      const limit = 8 * 1024 ** 2;
+      if (file.size > limit) throw Error("Surface material PNG exceeds 8 MiB");
+      const owner = surfaceImportOwner ||= crypto.randomUUID(), generation = ++surfaceImportGeneration;
+      surfaceImportPending = {sent: false};
+      updateFinishControls();
+      const matches = () => generation === surfaceImportGeneration && draft === finishDrafts.get("surfaceTexture")
+        && !finishDraftStale(draft, finishBinding("surfaceTexture"));
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (!matches()) return;
+        if (bytes.length > limit) throw Error("Surface material PNG exceeds 8 MiB");
+        const parts = [];
+        for (let start = 0; start < bytes.length; start += 32768)
+          parts.push(String.fromCharCode(...bytes.subarray(start, start + 32768)));
+        const payload = {owner, generation, display_name: file.name, png_base64: btoa(parts.join(""))};
+        surfaceImportPending.sent = true;
+        const result = await (await api(path, payload)).json();
+        if (result?.owner !== owner || result.generation !== generation || typeof result.token !== "string" || !result.token
+          || typeof result.canonical_png_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(result.canonical_png_sha256)
+          || [result.width, result.height].some(axis => !Number.isInteger(axis) || axis < 2 || axis > 4096))
+          throw Error("Surface material response does not match the pending import");
+        const selector = {kind: "token", owner, generation, token: result.token, canonical_png_sha256: result.canonical_png_sha256};
+        if (!matches()) { await discardSurfaceToken(selector); return; }
+        const url = finishPNGURL(result.png_base64);
+        selectSurfaceMaterial(draft, selector, {url, name: file.name, width: result.width, height: result.height});
+        markFinishDirty("surfaceTexture", "settings");
+      } catch (error) {
+        if (!matches()) return;
+        if (surfaceImportPending.sent && error.rejectedPath !== path) {
+          try {
+            await cancelSurfaceImport(current);
+          } catch (discardError) {
+            throw Error(`${error.message} Could not discard the earlier material. ${discardError.message}`);
+          }
+        }
+        throw error;
+      } finally {
+        if (generation === surfaceImportGeneration) { cancelSurfaceRead(); updateFinishControls(); }
+      }
+    }
+    $("surfaceMaterialFile").onchange = guarded(async () => {
+      const input = $("surfaceMaterialFile"), file = input.files[0];
+      input.value = "";
+      await importSurfaceMaterial(file);
+    });
+    async function changeSurfaceChoice(kind, current) {
+      const draft = finishDrafts.get("surfaceTexture");
+      const previous = draft.material;
+      selectSurfaceMaterial(draft, savedSurfaceChoice(current, kind));
+      markFinishDirty("surfaceTexture", "settings");
+      await discardSurfaceToken(previous);
+    }
+    $("surfaceMaterialChoice").onchange = guarded(() => {
+      const kind = $("surfaceMaterialChoice").value;
+      if (kind !== "token") return changeSurfaceChoice(kind, requireFinishView("surfaceTexture", false));
+    });
+    $("surfaceMaterialCancel").onclick = guarded(() => {
+      if (surfaceImportPending) return cancelSurfaceImport(workingEffectRevision());
+      return changeSurfaceChoice("saved", requireFinishView("surfaceTexture", false));
+    });
+    $("filmGrainNextVariation").onclick = guarded(() => {
+      requireFinishView("filmGrain");
+      const seed = effectNumber("filmGrainSeed", "Seed", 0, 4294967295, {whole: true});
+      $("filmGrainSeed").value = String((seed + 1) >>> 0);
+      markFinishDirty("filmGrain", "settings");
+    });
+    for (const prefix of finishPrefixes) {
+      for (const field of finishSettingsNames(prefix)) $(prefix + field).oninput = () => markFinishDirty(prefix, "settings");
+      for (const [control, ranges] of [["AllTones", {shadows: [0, 0], highlights: [1, 1]}],
+        ["ProtectExtremes", {shadows: [0, .08], highlights: [.9, 1]}]]) $(prefix + control).onclick = guarded(() => {
+        requireFinishView(prefix); setFinishTones(prefix, ranges); markFinishDirty(prefix, "settings");
+      });
+      $(prefix + "DrawClear").onclick = guarded(() => {
+        requireFinishView(prefix);
+        $("authorMode").value = prefix;
+        canvas.focus(); draw();
+      });
+      $(prefix + "AddRectangle").onclick = guarded(() => addEffectRegion(prefix, bounds(prefix + "Rectangle"), "rectangle"));
+      $(prefix + "Remove").onclick = guarded(() => {
+        requireFinishView(prefix);
+        const [, id] = $(prefix + "Regions").value.split(":");
+        if (!id) return;
+        const area = finishDrafts.get(prefix).area;
+        area.regions = area.regions.filter(region => region.id !== id);
+        renderEffectAreaRegions(prefix, area); markFinishDirty(prefix, "area"); draw();
+      });
+      $(prefix + "Regions").onchange = draw;
+      $(prefix + "Candidate").onchange = updateFinishControls;
+      $(prefix + "Preview").onclick = guarded(() => previewFinish(prefix, "result"));
+      $(prefix + "AffectedArea").onclick = guarded(() => previewFinish(prefix, "area"));
+      $(prefix + "Apply").onclick = guarded(() => submitFinish(prefix, "apply"));
+      $(prefix + "Disable").onclick = guarded(() => submitFinish(prefix, "disable"));
+      $(prefix + "ReloadSettings").onclick = guarded(() => reloadFinishPart(prefix, "settings"));
+      $(prefix + "ReloadArea").onclick = guarded(() => reloadFinishPart(prefix, "area"));
+      $(prefix + "Rebind").onclick = guarded(() => rebindFinish(prefix));
+      $(prefix + "Compare").onchange = guarded(() => {
+        if ($(prefix + "Compare").checked) $("panel").value = "result";
+        return compareChanged(prefix + "Compare");
+      });
+    }
 
     const cloudSettingsIds = ["cloudEnabled", "cloudAmount", "cloudHex", "cloudColor", "cloudSize", "cloudWarp",
       "cloudLight", "cloudSeed", "cloudCenterX", "cloudCenterY", "cloudRadiusX", "cloudRadiusY",
@@ -6384,6 +6988,10 @@
           }
         } catch (error) { message(error.message); return; }
       }
+      if (finishEffects[mode] && !panMode) {
+        try { requireFinishView(mode); }
+        catch (error) { message(error.message); return; }
+      }
       if (edgeMode && !panMode) {
         if (!edgeSourceReady()) return;
         const control = $("edgeRadius"), radius = Number(control.value);
@@ -6420,6 +7028,7 @@
       }
       gesture = {
         panMode, effectMode, shape: effectMode ? $(effectMode + "Shape").value : $("shape").value,
+        finishView: finishEffects[mode] ? loadedNativeView : null,
         start: [event.clientX, event.clientY],
         pan: [...pan],
         points: point ? [point] : [],
@@ -6460,11 +7069,12 @@
       } else if (point && gesture.lightHandle) dragBackgroundLight(gesture, point);
       else if(point && gesture.spatialId) dragSpatialHandle(gesture,point);
       else if (point && gesture.shape === "stroke") {
-        if (gesture.effectMode === "mist" || gesture.cloudRole) {
+        const finishClear = finishEffects[gesture.effectMode];
+        if (gesture.effectMode === "mist" || finishClear || gesture.cloudRole) {
           const last = gesture.points.at(-1);
           if (point.every((value, axis) => Math.floor(value) === Math.floor(last[axis]))) return;
           if (gesture.points.length >= 8192) {
-            message(`${gesture.cloudRole ? "Cloud" : "Clear mist"} allows up to 8192 stroke points`);
+            message(`${gesture.cloudRole ? "Cloud" : finishClear?.clear ?? "Clear mist"} allows up to 8192 stroke points`);
             gesture = null; return;
           }
         }
@@ -6493,13 +7103,15 @@
         );
         return;
       }
-      const boundedStroke = (g.effectMode === "mist" || g.cloudRole) && g.shape === "stroke";
+      const boundedStroke = (g.effectMode === "mist" || finishEffects[g.effectMode] || g.cloudRole) && g.shape === "stroke";
       const end = nativePosition(event, !g.edgeRole && !boundedStroke);
       if (!end) {
         message("Guide ended outside displayed native crop; nothing saved");
         return;
       }
       try {
+        if (finishEffects[g.effectMode] && g.finishView !== loadedNativeView)
+          throw Error("Clear gesture cancelled because its native view changed");
         if (g.cloudFocus || g.cloudRole) {
           requireCloudView({draft: true});
           if (g.view !== loadedNativeView) throw Error("Cloud gesture cancelled because its native view changed");
@@ -6548,7 +7160,7 @@
       if (editStarsOvalKey(event)) return;
       if (event.key === "Escape" && gesture?.rim) { event.preventDefault(); gesture = null; draw(); return; }
       if (event.key === "Escape" && starsDraft?.armed) { event.preventDefault(); cancelStarsPoint(); return; }
-      if (event.key === "Escape" && (["mist", "mist-placement"].includes($("authorMode").value) || $("authorMode").value.startsWith("cloud-"))) { event.preventDefault(); gesture = null; draw(); return; }
+      if (event.key === "Escape" && (["mist", "mist-placement", ...finishPrefixes].includes($("authorMode").value) || $("authorMode").value.startsWith("cloud-"))) { event.preventDefault(); gesture = null; draw(); return; }
       if (event.key === "Escape" && $("authorMode").value === "background-light" && !authoringBusy()) {event.preventDefault(); gesture = null; reloadBackgroundLight(); return;}
       if (event.key === "Escape" && $("authorMode").value === "reduction") {event.preventDefault(); gesture = null; reloadFadeReduction(); return;}
       if(event.key==="Escape" && $("authorMode").value==="spatial") {event.preventDefault();gesture=null;if(spatialAdding){spatialAdding=false;spatialDraftStatus();draw();}else resetSpatialFromSaved();return;}

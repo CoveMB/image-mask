@@ -8,7 +8,7 @@ import tomllib
 from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 import numpy as np
 import tifffile
@@ -73,6 +73,24 @@ from .project import (
     revision_schema_for_effects,
 )
 from .repair import scalar16, validate_support
+from .result_finish_store import (
+    FINISH_EFFECTS,
+    FINISH_VERSION,
+    finish_algorithm,
+    finish_label,
+    normalized_finish_material,
+    parse_finish_json,
+    preflight_finish_action,
+    read_finish_request_bytes,
+    read_result_finish,
+    read_staged_result_finish,
+    read_surface_import,
+    read_surface_material_descriptor,
+    recheck_surface_import,
+    resolve_finish_material,
+    stage_result_finish,
+    validate_finish_request,
+)
 from .rim_light import RIM_ALGORITHM, apply_rim, make_rim_weight
 from .rim_light_store import (
     RimRequest,
@@ -143,6 +161,9 @@ from .tone_curve import (
     selected_local_tone_curve,
     validate_local_tone_curve,
 )
+
+if TYPE_CHECKING:
+    from .surface_material import SurfaceMaterial
 
 # Bump when validation, request equivalence or effect arithmetic changes.
 EFFECTS_EXECUTION_VERSION = "validated-effects-v8"
@@ -250,6 +271,7 @@ def _effects_request_identity(
     cloud_request: dict[str, Any] | None = None,
     stars_request: dict[str, Any] | None = None,
     rim_request: RimRequest | None = None,
+    finish_request: tuple[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from .background import normalized_background
 
@@ -276,6 +298,7 @@ def _effects_request_identity(
         "cloud",
         "stars",
         "rim_light",
+        *FINISH_EFFECTS,
     }:
         normalized["color_cleanup"] = settings
     for name, effect_request in (
@@ -283,6 +306,7 @@ def _effects_request_identity(
         ("cloud", cloud_request),
         ("stars", stars_request),
         ("rim_light", rim_request),
+        *((finish_request,) if finish_request is not None else ()),
     ):
         if effect_request is not None:
             # The candidate choice is enforced per submission and does not change pixels.
@@ -480,7 +504,32 @@ def _reused_effects_result(
         cloud_request = None
         stars_request = None
         rim_request = None
-        if "rim_light" in identity["request"]:
+        finish_request = None
+        finish_kind = next((name for name in FINISH_EFFECTS if name in identity["request"]), None)
+        if finish_kind is not None:
+            request = parse_finish_json(read_finish_request_bytes(request_path))
+            record = manifest[finish_kind]
+            change = validate_finish_request(
+                finish_kind,
+                request[finish_kind],
+                manifest["developed_id"],
+                (record["width"], record["height"]),
+            )
+            if change["action"] == "apply":
+                if (
+                    _json_bytes(change["settings"]) != _json_bytes(record["settings"])
+                    or digest(_json_bytes(change["clear_area"])) != record["area_sha256"]
+                ):
+                    return None
+                if finish_kind == "surface_texture":
+                    change["material"] = normalized_finish_material(
+                        change["material"],
+                        read_surface_material_descriptor(project, directory, manifest),
+                    )
+            elif record["settings"]["enabled"]:
+                return None
+            finish_request = (finish_kind, change)
+        elif "rim_light" in identity["request"]:
             request = parse_rim_request(read_rim_request_bytes(request_path))
             record = manifest["rim_light"]
             rim_request = validate_rim_operation(request, (record["width"], record["height"]))
@@ -523,6 +572,7 @@ def _reused_effects_result(
                     "cloud",
                     "stars",
                     "rim_light",
+                    *FINISH_EFFECTS,
                 )
             )
             or _json_bytes(
@@ -535,6 +585,7 @@ def _reused_effects_result(
                     cloud_request=cloud_request,
                     stars_request=stars_request,
                     rim_request=rim_request,
+                    finish_request=finish_request,
                 )
             )
             != _json_bytes(identity["request"])
@@ -1424,13 +1475,35 @@ def saved_overview_effects(
     crops: list[list[int]] | None = None,
     complete_ancestor: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Load native review operands and budget the extra Stars panel when needed."""
-    from .export import load_native_stars
+    """Load native Result operands for the current stage or its completed donor."""
+    from .export import load_native_stars, loaded_finish_bytes
 
     mist = saved_mist(project, directory, manifest, effects_off=effects_off)
     cloud = saved_cloud(project, directory, manifest, effects_off=effects_off)
+    finish_options = {}
+    finish_manifest = complete_ancestor or manifest
+    if not effects_off and any(name in finish_manifest for name in FINISH_EFFECTS):
+        if "files" in finish_manifest:
+            finish_directory = (
+                saved_asset(project, f"revisions/{finish_manifest['revision']}")
+                if complete_ancestor is not None
+                else directory
+            )
+            finish = read_result_finish(project, finish_directory, finish_manifest)
+        else:
+            finish = read_staged_result_finish(
+                project,
+                directory,
+                manifest["assets"],
+                manifest["developed_id"],
+                {name: manifest[name] for name in FINISH_EFFECTS if name in manifest},
+            )
+        finish_options["finish"] = finish
     if effects_off or "stars" not in (complete_ancestor or manifest):
-        return {"cloud": cloud, "mist": mist, "stars": None}
+        return {"cloud": cloud, "mist": mist, "stars": None, **finish_options}
+    if "finish" in finish_options:
+        size = (alpha.shape[1], alpha.shape[0])
+        retained_bytes += loaded_finish_bytes(finish_options["finish"], size, size, projected=False)
     if complete_ancestor is not None:
         # Prepared guide revisions carry no renderable Stars alpha. The repair's
         # before panel depicts the completed donor with its original hard locks.
@@ -1449,7 +1522,7 @@ def saved_overview_effects(
         if separate_result_panel(has_backdrop or cloud is not None, mist)
         else "overview",
     )
-    return {"cloud": cloud, "mist": mist, "stars": stars}
+    return {"cloud": cloud, "mist": mist, "stars": stars, **finish_options}
 
 
 def run_effects(
@@ -1461,6 +1534,7 @@ def run_effects(
     expected_authoring_digest: str | None = None,
     classified_stars_bytes: bytes | None = None,
     classified_rim_bytes: bytes | None = None,
+    surface_material_input: "SurfaceMaterial | None" = None,
 ) -> dict[str, Any]:
     """Caller holds the canonical writer lock; preserve all prior complete revisions."""
     from .background_pattern import (
@@ -1505,6 +1579,7 @@ def run_effects(
             "cloud",
             "stars",
             "rim_light",
+            *FINISH_EFFECTS,
             "support_file",
             "color_cleanup",
             "shading",
@@ -1547,6 +1622,14 @@ def run_effects(
     rim_request = None
     if rim_changed and set(operation) != required | {"rim_light"}:
         raise ProjectError("Rim Light must be an exclusive effects operation")
+    finish_names = set(operation).intersection(FINISH_EFFECTS)
+    finish_kind = next(iter(finish_names), None)
+    if finish_kind is not None and set(operation) != required | {finish_kind}:
+        raise ProjectError("Result finishing must be an exclusive effects operation")
+    if surface_material_input is not None and (
+        finish_kind != "surface_texture" or request_file is not None
+    ):
+        raise ProjectError("Frozen Surface texture material requires its trusted Apply request")
     mist_changed = "mist" in operation
     mist_request = None
     cloud_changed = "cloud" in operation
@@ -1703,6 +1786,7 @@ def run_effects(
         and not cloud_changed
         and not stars_changed
         and not rim_changed
+        and finish_kind is None
         and "support_file" not in operation
     ):
         raise ProjectError("Invalid effects support/exposure fields")
@@ -1746,6 +1830,8 @@ def run_effects(
         reduction_request = operation["fade_reduction"]
 
     def read_request(path: Path) -> bytes:
+        if finish_kind is not None:
+            return read_finish_request_bytes(path)
         if rim_changed:
             return read_rim_request_bytes(path)
         if stars_changed:
@@ -1757,7 +1843,9 @@ def run_effects(
         return path.read_bytes()
 
     request_bytes = read_request(request_file) if request_file else _json_bytes(operation)
-    if rim_changed:
+    if finish_kind is not None:
+        request_snapshot = parse_finish_json(request_bytes)
+    elif rim_changed:
         request_snapshot = parse_rim_request(request_bytes)
         if classified_rim_bytes is not None and classified_rim_bytes != request_bytes:
             raise ProjectError("Stale Rim Light request changed since classification")
@@ -1781,6 +1869,7 @@ def run_effects(
             or cloud_changed
             or stars_changed
             or rim_changed
+            or finish_kind is not None
         )
         and _json_bytes(request_snapshot) != _json_bytes(operation)
     ):
@@ -1813,6 +1902,76 @@ def run_effects(
         ]:
             raise ProjectError(
                 f"{'Cloud' if cloud_changed else 'Mist'} scope must cover the full native image"
+            )
+    finish_change = None
+    finish_material = None
+    finish_estimate = 0
+    surface_import = None
+    finish_apply = False
+    if finish_kind is not None:
+        source_record = _read_json(project, "source.json")
+        metadata = source_record["metadata"]
+        size = metadata["width"], metadata["height"]
+        finish_change = validate_finish_request(
+            finish_kind, request_snapshot[finish_kind], source_record["developed_id"], size
+        )
+        if operation["developed_id"] != source_record["developed_id"]:
+            raise ProjectError("Stale Result finishing developed identity")
+        if coordinates(operation["scope_xyxy"], *size, box=True) != [0, 0, *size]:
+            raise ProjectError("Result finishing scope must cover the full native image")
+        light_state = _read_json(project, "state.json")
+        finish_parent = light_state["working_revision"]
+        if (
+            not isinstance(finish_parent, str)
+            or re.fullmatch(r"rev-[0-9]{3,}", finish_parent) is None
+            or operation["base_revision"] != finish_parent
+            or operation["inputs_digest"] != draft_digest(project)
+        ):
+            raise ProjectError("Stale Result finishing base revision or draft identity")
+        finish_apply = finish_change["action"] == "apply"
+        if (
+            finish_apply
+            and finish_parent != light_state["accepted_revision"]
+            and not operation["candidate_comparison"]
+        ):
+            raise ProjectError(
+                f"{finish_label(finish_kind)} requires accepted base or explicit candidate comparison"
+            )
+        finish_directory = saved_asset(project, f"revisions/{finish_parent}")
+        finish_parent_manifest = _read_json(project, f"revisions/{finish_parent}/manifest.json")
+        if finish_kind == "surface_texture" and finish_apply:
+            selector = finish_change["material"]
+            if selector["kind"] == "provided" and request_file is not None:
+                raise ProjectError("CLI cannot supply a provided Surface texture material")
+            if selector["kind"] == "png-file" and surface_material_input is None:
+                finish_material, material_path, material_signature = read_surface_import(
+                    project, selector
+                )
+                surface_import = (
+                    material_path,
+                    material_signature,
+                    selector["source_encoded_sha256"],
+                )
+            else:
+                finish_material = resolve_finish_material(
+                    project,
+                    finish_directory,
+                    finish_parent_manifest,
+                    selector,
+                    material_input=surface_material_input,
+                )
+        elif surface_material_input is not None:
+            raise ProjectError("Only Surface texture Apply can consume frozen material")
+        if finish_apply or any(name in finish_parent_manifest for name in FINISH_EFFECTS):
+            finish_estimate = preflight_finish_action(
+                project,
+                finish_directory,
+                finish_parent_manifest,
+                size,
+                finish_material,
+                rebuild_clear=False,
+                authored_clear=finish_apply and bool(finish_change["clear_area"]["regions"]),
+                retained_bytes=34 * size[0] * size[1],
             )
     state = read_project(project)
 
@@ -1848,6 +2007,7 @@ def run_effects(
         or cloud_changed
         or stars_changed
         or rim_changed
+        or finish_kind is not None
     )
     settings = operation.get(
         "color_cleanup",
@@ -1867,6 +2027,16 @@ def run_effects(
     )
     source, _ = load_developed(project, state["developed_id"])
     height, width = alpha.shape
+    if finish_estimate == 0 and any(name in manifest for name in FINISH_EFFECTS):
+        finish_estimate = preflight_finish_action(
+            project,
+            saved_asset(project, f"revisions/{parent}"),
+            manifest,
+            (width, height),
+            None,
+            rebuild_clear=False,
+            retained_bytes=source.nbytes + foreground.nbytes,
+        )
     scope = coordinates(operation["scope_xyxy"], width, height, box=True)
     mist_apply = mist_request is not None and mist_request["action"] == "apply"
     cloud_apply = cloud_request is not None and cloud_request["action"] == "apply"
@@ -1874,12 +2044,14 @@ def run_effects(
     stars_edit = stars_request is not None and stars_request["action"] == "edit"
     rim_apply = rim_request is not None and rim_request["action"] == "apply"
     if (
-        (mist_apply or cloud_apply or stars_apply or rim_apply)
+        (mist_apply or cloud_apply or stars_apply or rim_apply or finish_apply)
         and parent != state["accepted_revision"]
         and not operation["candidate_comparison"]
     ):
         name = (
-            "Rim Light"
+            finish_label(finish_kind)
+            if finish_apply and finish_kind is not None
+            else "Rim Light"
             if rim_apply
             else "Stars"
             if stars_apply
@@ -2015,6 +2187,8 @@ def run_effects(
         or "stars" in manifest
         or rim_changed
         or "rim_light" in manifest
+        or finish_kind is not None
+        or any(name in manifest for name in FINISH_EFFECTS)
     ) and _json_bytes(json.loads(parent_bytes)) != _json_bytes(manifest):
         raise ProjectError("Stale local effect base manifest")
     parent_guides = saved_asset(project, f"revisions/{parent}/guides.json").read_bytes()
@@ -2042,6 +2216,7 @@ def run_effects(
             "cloud",
             "stars",
             "rim_light",
+            *FINISH_EFFECTS,
             "notes",
         }
     ):
@@ -2426,7 +2601,12 @@ def run_effects(
         ):
             raise ProjectError("Enabled Local sharpening requires a nonempty eligible selection")
     if not (
-        spatial_changed or tone_changed or texture_changed or stars_changed or rim_changed
+        spatial_changed
+        or tone_changed
+        or texture_changed
+        or stars_changed
+        or rim_changed
+        or finish_kind is not None
     ) and current_recipe.get("spatial_fade") != parent_recipe.get("spatial_fade"):
         raise ProjectError("Changed spatial fade recipe requires explicit spatial fade operation")
     spatial_inputs = {}
@@ -2471,6 +2651,8 @@ def run_effects(
             and read_request(request_file) != request_bytes
         ):
             raise ProjectError("Stale effects support/request/parent")
+        if surface_import is not None:
+            recheck_surface_import(*surface_import)
 
     def recheck():
         recheck_viewer_authoring()
@@ -2512,12 +2694,17 @@ def run_effects(
     parent_cloud = manifest.get("cloud")
     parent_stars = manifest.get("stars")
     parent_rim = manifest.get("rim_light")
+    parent_finish = {name: manifest[name] for name in FINISH_EFFECTS if name in manifest}
     request_inputs: dict[str, bytes] = dict(tone_input_bytes)
     for name, changed, applying, previous in (
         ("mist", mist_changed, mist_apply, parent_mist),
         ("cloud", cloud_changed, cloud_apply, parent_cloud),
         ("stars", stars_changed, stars_apply, parent_stars),
         ("rim_light", rim_changed, rim_apply, parent_rim),
+        *(
+            (name, name == finish_kind, finish_apply, parent_finish.get(name))
+            for name in FINISH_EFFECTS
+        ),
     ):
         was_enabled = (
             rim_enabled(previous)
@@ -2583,6 +2770,14 @@ def run_effects(
         if shading_rebuild
         else (shading_record or {}).get("algorithm", LEGACY_SHADING_ALGORITHM)
     )
+    finish_identity_request = None
+    if finish_kind is not None and finish_change is not None:
+        change = dict(finish_change)
+        if finish_material is not None:
+            change["material"] = normalized_finish_material(
+                change["material"], finish_material.descriptor
+            )
+        finish_identity_request = (finish_kind, change)
     identity: dict[str, Any] = {
         "schema_version": 1,
         "execution": _effects_execution_identity(),
@@ -2595,6 +2790,7 @@ def run_effects(
             cloud_request=cloud_request,
             stars_request=stars_request,
             rim_request=rim_request,
+            finish_request=finish_identity_request,
         ),
         "inputs": {
             "source": digest(snapshots["source.json"]),
@@ -2619,6 +2815,7 @@ def run_effects(
                     "cloud",
                     "stars",
                     "rim_light",
+                    *FINISH_EFFECTS,
                     "notes",
                 }
             },
@@ -2678,6 +2875,16 @@ def run_effects(
         identity["execution"]["algorithms"]["stars"] = stars_algorithm
         if authored:
             identity["execution"]["algorithms"]["authored_stars"] = AUTHORED_STARS_PROFILE
+    if identity["execution"] is not None and (finish_apply or parent_finish):
+        # Stars and Rim witness checks still own the upstream execution version.
+        identity["execution"]["result_finish"] = {
+            "version": FINISH_VERSION,
+            "algorithms": {
+                name: finish_algorithm(name)
+                for name in FINISH_EFFECTS
+                if name in parent_finish or name == finish_kind
+            },
+        }
     for name, changed, applying, previous in (
         ("mist", mist_changed, mist_apply, parent_mist),
         ("cloud", cloud_changed, cloud_apply, parent_cloud),
@@ -2739,23 +2946,23 @@ def run_effects(
             )
             if key in manifest
         }
+    upstream_names = (
+        "color_cleanup",
+        "shading",
+        "local_sharpening",
+        "local_exposure",
+        "local_tone_curve",
+        "local_texture",
+        "rim_light",
+        "shadow_fade",
+        "spatial_fade",
+        "background",
+        "background_light",
+        "background_pattern",
+        "mist",
+        "cloud",
+    )
     if stars_changed:
-        upstream_names = (
-            "color_cleanup",
-            "shading",
-            "local_sharpening",
-            "local_exposure",
-            "local_tone_curve",
-            "local_texture",
-            "rim_light",
-            "shadow_fade",
-            "spatial_fade",
-            "background",
-            "background_light",
-            "background_pattern",
-            "mist",
-            "cloud",
-        )
         identity["inputs"]["stars_upstream"] = {
             "records": {name: manifest[name] for name in upstream_names if name in manifest},
             "operands": {
@@ -2770,6 +2977,32 @@ def run_effects(
                         "background_pattern/",
                         "mist/",
                         "cloud/",
+                    )
+                )
+            },
+        }
+    if finish_kind is not None:
+        identity["inputs"]["result_finish"] = {
+            "version": FINISH_VERSION,
+            "sibling": {
+                name: record for name, record in parent_finish.items() if name != finish_kind
+            },
+            "records": {
+                name: manifest[name] for name in (*upstream_names, "stars") if name in manifest
+            },
+            "operands": {
+                role: checksum
+                for role, checksum in revision_hashes(manifest).items()
+                if role in {"corrected_rgb16.tif", "shadow_weight16.png"}
+                or role.startswith(
+                    (
+                        "effects/",
+                        "background/",
+                        "background_light/",
+                        "background_pattern/",
+                        "mist/",
+                        "cloud/",
+                        "stars/",
                     )
                 )
             },
@@ -2796,6 +3029,7 @@ def run_effects(
             **({"cloud": parent_cloud} if parent_cloud is not None else {}),
             **({"stars": parent_stars} if parent_stars is not None else {}),
             **({"rim_light": parent_rim} if parent_rim is not None else {}),
+            **({"result_finish": parent_finish} if parent_finish else {}),
             **(
                 {"background_pattern": manifest["background_pattern"]}
                 if "background_pattern" in manifest
@@ -2809,7 +3043,14 @@ def run_effects(
             reused_result["rim_area"] = read_rim_area(
                 project, saved_asset(project, f"revisions/{parent}"), manifest
             )
-        if mist_changed or cloud_changed or stars_changed or pattern_changed or rim_changed:
+        if (
+            mist_changed
+            or cloud_changed
+            or stars_changed
+            or pattern_changed
+            or rim_changed
+            or finish_kind is not None
+        ):
             return dict(
                 reused_result,
                 base_manifest_sha256=digest(parent_bytes),
@@ -2860,6 +3101,7 @@ def run_effects(
             else 0
         )
         + retained_reduction_bytes
+        + finish_estimate
         + (0 if reduction16 is None else reduction16.nbytes)
         + 1024**2,
     )
@@ -3394,13 +3636,24 @@ def run_effects(
         lock_role=PROTECTION_ROLE,
         weight=rim_weight,
     )
+    finish_records = stage_result_finish(
+        project,
+        manifest,
+        stage,
+        assets,
+        state["developed_id"],
+        (width, height),
+        effect_kind=finish_kind,
+        request=finish_change,
+        material_input=finish_material,
+    )
     del rim_weight
     rim_receipt_area = (
         read_rim_area(project, stage, {"rim_light": rim_record, "assets": assets})
         if rim_changed and rim_record is not None
         else None
     )
-    effect_records: dict[str, Any] = {}
+    effect_records: dict[str, Any] = dict(finish_records)
     if rim_record is not None:
         effect_records["rim_light"] = rim_record
     if stars_record is not None:
@@ -3477,6 +3730,9 @@ def run_effects(
         assert rim_record is not None
         effective_recipe["rim_light"] = rim_record["settings"]
         applied_sections.add("rim_light")
+    if finish_kind is not None:
+        effective_recipe[finish_kind] = finish_records[finish_kind]["settings"]
+        applied_sections.add(finish_kind)
     synchronized_recipe = dict(current_recipe)
     for name in applied_sections:
         synchronized_recipe[name] = effective_recipe[name]
@@ -3587,7 +3843,12 @@ def run_effects(
         "opacity": opacity,
     }
     compare_parent = (
-        mist_changed or cloud_changed or stars_changed or pattern_changed or rim_changed
+        mist_changed
+        or cloud_changed
+        or stars_changed
+        or pattern_changed
+        or rim_changed
+        or finish_kind is not None
     )
     before_stale = stale or (rim_changed and effects_stale(manifest))
     if compare_parent and not stale:
@@ -3603,10 +3864,17 @@ def run_effects(
         appearance,
         alpha,
         revision=revision,
+        bounded_diagnostics=finish_kind is not None,
+        force_result=finish_kind is not None
+        and not before_stale
+        and any(
+            prior["settings"]["enabled"] and prior["settings"]["amount"]
+            for prior in parent_finish.values()
+        ),
         **saved_overview_effects(
             project,
             stage,
-            {"assets": assets, **effect_records},
+            {"assets": assets, "developed_id": state["developed_id"], **effect_records},
             alpha,
             protection=hard_protection,
             effects_off=stale,
@@ -3646,6 +3914,10 @@ def run_effects(
     if rim_record is not None:
         review["label"] += " · Rim Light " + (
             "ON" if rim_enabled(rim_record) and not stale else "OFF"
+        )
+    for name, finish_record in finish_records.items():
+        review["label"] += f" · {finish_label(name)} " + (
+            "ON" if finish_record["settings"]["enabled"] and not stale else "OFF"
         )
     if spatial_record is not None:
         review["label"] += (
@@ -3708,6 +3980,7 @@ def run_effects(
                 retained_bytes=source.nbytes + before_foreground.nbytes,
             ),
             align_result=True,
+            bounded_diagnostics=finish_kind is not None,
             **before_options,
         )
     # Input snapshots remain consumed-input evidence. Bind the new output only
@@ -3763,6 +4036,8 @@ def run_effects(
         identity["stars"] = stars_record
     if rim_record is not None:
         identity["rim_light"] = rim_record
+    if finish_records:
+        identity["result_finish"] = finish_records
     if cloud_record is not None:
         identity["cloud"] = cloud_record
     if pattern_record is not None:
@@ -3800,7 +4075,7 @@ def run_effects(
     (stage / "manifest.json").write_bytes(_json_bytes(new_manifest))
 
     destination = revisions / revision
-    validated_appearance = any(
+    validated_appearance = bool(finish_records) or any(
         record is not None
         for record in (
             spatial_record,
@@ -3841,10 +4116,13 @@ def run_effects(
                 or cloud_changed
                 or stars_changed
                 or rim_changed
+                or finish_kind is not None
             )
         ):
             effect_name = (
-                "Rim Light"
+                finish_label(finish_kind)
+                if finish_kind is not None
+                else "Rim Light"
                 if rim_changed
                 else "Stars"
                 if stars_changed
@@ -3867,16 +4145,34 @@ def run_effects(
             publication_status = (
                 "publication interrupted"
                 if isinstance(error, ProjectError)
+                and (finish_kind is None or not isinstance(error.__cause__, OSError))
                 else "publication durability unconfirmed"
             )
             original_diagnosis = (
                 f" ({error})"
-                if mist_changed or cloud_changed or stars_changed or rim_changed
+                if mist_changed
+                or cloud_changed
+                or stars_changed
+                or rim_changed
+                or finish_kind is not None
                 else ""
             )
+            observed = ""
+            if finish_kind is not None:
+                if isinstance(error.__cause__, OSError):
+                    original_diagnosis += f" (system error: {error.__cause__})"
+                try:
+                    observed_state = _read_json(project, "state.json")
+                    observed = (
+                        f" Observed working revision {observed_state.get('working_revision')}, "
+                        f"latest Result {observed_state.get('latest_result_revision')} and "
+                        f"accepted revision {observed_state.get('accepted_revision')}."
+                    )
+                except ProjectError:
+                    observed = " Project state could not be read after the publication error."
             raise ProjectError(
                 f"{effect_name} {publication_status}: visible revision {destination}"
-                f"{original_diagnosis}. "
+                f"{original_diagnosis}.{observed} "
                 "Reload project status and inspect or explicitly restore this revision before retrying; "
                 "its files and earlier accepted work were retained."
             ) from error
@@ -3892,7 +4188,12 @@ def run_effects(
                 "base_manifest_sha256": digest(parent_bytes),
                 "revision_manifest_sha256": digest(_json_bytes(new_manifest)),
             }
-            if mist_changed or cloud_changed or stars_changed or pattern_changed or rim_changed
+            if mist_changed
+            or cloud_changed
+            or stars_changed
+            or pattern_changed
+            or rim_changed
+            or finish_kind is not None
             else {}
         ),
         **({"rim_area": rim_receipt_area} if rim_changed else {}),

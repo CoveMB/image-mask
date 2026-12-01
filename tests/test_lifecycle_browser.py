@@ -988,3 +988,99 @@ def test_browser_rim_keyboard_and_cropped_trace_compare_and_reopen(tmp_path):
             expect(page.locator("#rimApply")).to_be_disabled()
             expect(page.locator("#rimPoints")).to_be_disabled()
             expect(page.locator("#rimCompare")).to_be_enabled()
+
+
+def test_browser_result_finish_import_preview_rebind_and_reopen(tmp_path):
+    require_browser_lane()
+    from playwright.sync_api import expect, sync_playwright
+
+    from blackmask.export import read_rgb16, replay_result_finish_delivery
+
+    config_file, _, project, _ = imported_project(tmp_path)
+    tile = tmp_path / "material.png"
+    Image.fromarray(np.array([[6000, 19283, 65535], [30000, 1638, 500]], dtype=np.uint16)).save(
+        tile
+    )
+    receipt = {}
+    with sync_playwright() as playwright:
+        with (
+            running_process(project, config_file, tmp_path) as server,
+            browser_session(playwright, server, tmp_path, "result-finishing", receipt) as page,
+        ):
+            base = submit(page, "#matte", "matte")["revision"]
+            page.locator("#photoReviewed").check()
+            submit(page, "#accept", "accept")
+            page.locator("#panel").select_option("result")
+            ready(page)
+            expect(page.locator("#surfaceTextureEnabled")).not_to_be_checked()
+            expect(page.locator("#filmGrainEnabled")).not_to_be_checked()
+            with page.expect_response(
+                lambda response: response.url.endswith("/surface-material-validate")
+            ) as imported:
+                page.locator("#surfaceMaterialFile").set_input_files(tile)
+            assert imported.value.ok, imported.value.text()
+            expect(page.locator("#surfaceMaterialStatus")).to_contain_text("material.png · 3 × 2")
+            page.locator("#surfaceTextureEnabled").check()
+            page.locator("#surfaceTextureBlend").select_option("screen")
+            page.locator("#surfaceTextureAmount").fill("50")
+            page.locator("#surfaceTexturePreview").press("Enter")
+            expect(
+                page.get_by_text(re.compile(r"^Unapplied Surface texture preview"))
+            ).to_be_visible()
+
+            page.locator("#filmGrainEnabled").check()
+            page.locator("#filmGrainAmount").fill("27")
+            page.locator("#surfaceTextureControls").get_by_text("Clear texture", exact=True).click()
+            page.locator("#surfaceTextureRectangle").fill("2,2,8,8")
+            page.locator("#surfaceTextureAddRectangle").press("Enter")
+            page.locator("#surfaceTextureAffectedArea").press("Enter")
+            expect(
+                page.get_by_text(re.compile(r"^Affected area overlay.*Amount excluded"))
+            ).to_be_visible()
+            assert read_project(project)["working_revision"] == base
+            surface = submit(page, "#surfaceTextureApply", "effects", keyboard=True)
+            with page.expect_response(
+                lambda response: response.url.endswith("/surface-texture-off")
+            ) as surface_off:
+                page.locator("#surfaceTextureCompare").check()
+            assert surface_off.value.status == 200
+            expect(page.locator("#filmGrainAmount")).to_have_value("27")
+            expect(page.locator("#filmGrainRebind")).to_be_enabled()
+            page.locator("#filmGrainRebind").press("Enter")
+            expect(page.locator("#filmGrainCandidate")).not_to_be_checked()
+            page.locator("#filmGrainCandidate").check()
+            page.locator("#filmGrainPreview").press("Enter")
+            expect(page.get_by_text(re.compile(r"^Unapplied Film grain preview"))).to_be_visible()
+            grain = submit(page, "#filmGrainApply", "effects", keyboard=True)
+            assert grain["surface_texture"] == surface["surface_texture"]
+            assert grain["film_grain"]["settings"]["amount"] == 0.27
+            with page.expect_response(
+                lambda response: response.url.endswith("/film-grain-off")
+            ) as grain_off:
+                page.locator("#filmGrainCompare").check()
+            assert grain_off.value.status == 200
+            expect(page.locator("#surfaceTextureCompare")).not_to_be_checked()
+
+        with (
+            running_process(project, config_file, tmp_path) as server,
+            browser_session(
+                playwright, server, tmp_path, "result-finishing-reopen", receipt
+            ) as page,
+        ):
+            expect(page.locator("#surfaceTextureSavedStatus")).to_contain_text(
+                "Saved Surface texture ON"
+            )
+            expect(page.locator("#surfaceMaterialStatus")).to_have_text("material.png")
+            expect(page.locator("#filmGrainSavedStatus")).to_contain_text("Saved Film grain ON")
+            page.locator("#exportBlack").check()
+            page.locator("#exportTransparent").check()
+            page.locator("#exportEditable").check()
+            finished = submit(page, "#exportDraft", "export", keyboard=True)
+            directory = Path(finished["directory"])
+            np.testing.assert_array_equal(
+                replay_result_finish_delivery(directory), read_rgb16(directory / "result_rgb16.tif")
+            )
+            assert (
+                "without Surface texture and Film grain" in (directory / "README.txt").read_text()
+            )
+            assert read_project(project)["accepted_revision"] == base

@@ -1,5 +1,7 @@
 """Exact presentation padding; all source coordinates remain native."""
 
+from __future__ import annotations
+
 import json
 import math
 import re
@@ -9,6 +11,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .library import StorageConfig
+    from .result_finish import ResultFinish
 
 import numpy as np
 
@@ -117,6 +120,7 @@ def frame_result(
     mist: MistOperands | None = None,
     cloud: CloudOperands | None = None,
     stars: StarsOperands | None = None,
+    finish: ResultFinish | None = None,
 ) -> np.ndarray:
     """Copy the completed native render; extend only the saved backdrop outwards."""
     if (
@@ -165,7 +169,10 @@ def frame_result(
     projector = (
         CloudProjector(cloud) if cloud is not None and cloud_visible(cloud.settings) else None
     )
-    if projector is not None or mist is not None or margin_stars is not None:
+    from .export import result_finish_enabled
+
+    finish_active = result_finish_enabled(finish)
+    if projector is not None or mist is not None or margin_stars is not None or finish_active:
         for left, top, right, bottom in _margin_regions(width, height, rectangle):
             native_x = (
                 np.arange(left - x0, right - x0)
@@ -188,6 +195,20 @@ def frame_result(
             if margin_stars is not None:
                 viewport = StarViewport((right - left, bottom - top), (left - x0, top - y0), (1, 1))
                 blend_stars_into_result(result[top:bottom, left:right], margin_stars, viewport)
+            if finish_active and finish is not None:
+                from .result_finish import apply_result_finish, native_finish_geometry
+
+                surface, grain, protection = finish
+                assert protection is not None
+                geometry = native_finish_geometry(
+                    (native_rgb16.shape[1], native_rgb16.shape[0]),
+                    (left - x0, top - y0, right - x0, bottom - y0),
+                )
+                region = result[top:bottom, left:right]
+                coverage = np.broadcast_to(np.uint16(0), region.shape[:2])
+                result[top:bottom, left:right] = apply_result_finish(
+                    region, coverage, geometry, protection=protection, surface=surface, grain=grain
+                )
     return result
 
 
@@ -346,6 +367,8 @@ def framing_preview(
     dither_alpha16: np.ndarray | None = None,
     stars: StarsOperands | None = None,
     relieved_native_rgb16: np.ndarray | None = None,
+    finish: ResultFinish | None = None,
+    finish_alpha16: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """Point-sample the layout; integrate active particles on the bounded display before RGB8."""
     if (
@@ -369,8 +392,18 @@ def framing_preview(
         or dither_alpha16.shape != native_rgb16.shape[:2]
     ):
         raise ValueError("Framing preview dither requires aligned native alpha16 and backdrop")
+    from .export import result_finish_enabled
+
+    finish_active = result_finish_enabled(finish)
+    if finish_active and (
+        finish_alpha16 is None
+        or finish_alpha16.dtype != np.uint16
+        or finish_alpha16.shape != native_rgb16.shape[:2]
+    ):
+        raise ValueError("Margin finishing requires aligned native alpha16")
     footprints = None
-    particle_base = None
+    display_rgb16 = None
+    has_particles = False
     if stars is not None and stars_active(stars.settings):
         if (
             stars.native_size_wh != (source_width, source_height)
@@ -397,11 +430,12 @@ def framing_preview(
                     "Margin Stars relief requires both aligned pre-particle RGB16 composites"
                 )
             footprints = star_lock_footprints(stars.native_size_wh, viewport)
-        if particles_active(stars.settings):
-            particle_base = np.empty((*viewport.output_size_wh[::-1], 3), np.uint16)
+        has_particles = particles_active(stars.settings)
     else:
         viewport = _margin_viewport((source_width, source_height), margins, max_edge)
     display_width, display_height = viewport.output_size_wh
+    if has_particles or finish_active:
+        display_rgb16 = np.empty((display_height, display_width, 3), np.uint16)
     x0, y0, _, _ = rectangle
     source_x = (2 * np.arange(display_width) + 1) * width // (2 * display_width) - x0
     inside_x = (source_x >= 0) & (source_x < source_width)
@@ -469,19 +503,45 @@ def framing_preview(
                 if mist is not None and mist.settings["enabled"] and mist.settings["density"]:
                     _blend_margin_mist(margin_row, mist, source_x[exterior], np.array([source_y]))
                 row[exterior] = margin_row[0]
-        if particle_base is None:
+        if display_rgb16 is None:
             encode_row(row_index, row)
         else:
-            particle_base[row_index] = row
-    if particle_base is not None and stars is not None:
+            display_rgb16[row_index] = row
+    if display_rgb16 is not None and stars is not None and has_particles:
         del footprints  # The particle pass builds its own optical axes.
         # The native bases already include relief. Its output lock checks finished
         # above, so the remaining pass admits and evaluates particles alone.
         particle_settings = dict(
             stars.settings, relief=dict(stars.settings["relief"], enabled=False)
         )
-        blend_stars_into_result(particle_base, replace(stars, settings=particle_settings), viewport)
-        for row_index, row in enumerate(particle_base):
+        blend_stars_into_result(display_rgb16, replace(stars, settings=particle_settings), viewport)
+    if finish_active and finish is not None and finish_alpha16 is not None:
+        from .result_finish import FinishGeometry, apply_result_finish
+
+        assert display_rgb16 is not None
+        source_rows = (2 * np.arange(display_height) + 1) * height // (2 * display_height) - y0
+        inside_rows = (source_rows >= 0) & (source_rows < source_height)
+        coverage = np.zeros((display_height, display_width), dtype=np.uint16)
+        coverage[np.ix_(inside_rows, inside_x)] = finish_alpha16[
+            np.ix_(source_rows[inside_rows], source_x[inside_x])
+        ]
+        geometry = FinishGeometry(
+            (source_width, source_height),
+            source_x + 0.5,
+            source_rows + 0.5,
+            (width / display_width, height / display_height),
+            (
+                _layout_support(display_width, width, x0, source_width),
+                _layout_support(display_height, height, y0, source_height),
+            ),
+        )
+        surface, grain, protection = finish
+        assert protection is not None
+        display_rgb16 = apply_result_finish(
+            display_rgb16, coverage, geometry, protection=protection, surface=surface, grain=grain
+        )
+    if display_rgb16 is not None:
+        for row_index, row in enumerate(display_rgb16):
             encode_row(row_index, row)
     return pixels, {
         "source_dimensions_wh": [source_width, source_height],
@@ -489,6 +549,15 @@ def framing_preview(
         "display_dimensions_wh": [display_width, display_height],
         "source_rect_xyxy": list(rectangle),
     }
+
+
+def _layout_support(
+    samples: int, length: int, offset: int, extent: int
+) -> tuple[np.ndarray, np.ndarray]:
+    edges = np.arange(samples + 1, dtype=np.int64) * length - samples * offset
+    low = edges[:-1] // samples
+    high = -(-edges[1:] // samples)
+    return np.clip(low, 0, extent), np.clip(high, 0, extent)
 
 
 def read_framing_preset(
@@ -540,7 +609,7 @@ def save_framing_preset(
     *,
     expected_digest: str | None,
     expected_developed_id: str,
-    storage_config: "StorageConfig | None" = None,
+    storage_config: StorageConfig | None = None,
 ) -> dict[str, object]:
     """Source-bound raw-byte CAS using the shared project writer and publication helpers."""
     if expected_digest is not None and (

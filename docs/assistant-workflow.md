@@ -500,6 +500,76 @@ actual Result for photographic acceptance. Keep the project for continued app
 editing, and use editable delivery for detached replay. Retain both folders
 with either framing mode. [Cloud controls and editable handoff](workflow.md#cloud)
 
+## Explicit Result finishing
+
+Use the current revision, inputs digest and full native crop in a schema-2
+effects request. The target inside settings controls where the change is applied.
+Use `candidate_comparison: true` only when the user has authorized work on an
+unaccepted candidate. Preview and saved OFF comparisons publish no revisions.
+Check the current protected regions and compare the same registered crop with
+the effect enabled and OFF before requesting photographic acceptance.
+
+The following 96 × 64 example applies Fine paper with **Soft light**. Replace
+the example identity fields and dimensions with the current project's values.
+Run `blackmask run PROJECT --request FILE` with the complete JSON request.
+
+```json
+{
+  "schema_version": 2,
+  "kind": "effects",
+  "developed_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_revision": "rev-002",
+  "inputs_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "scope_xyxy": [0, 0, 96, 64],
+  "candidate_comparison": false,
+  "surface_texture": {
+    "action": "apply",
+    "settings": {
+      "enabled": true, "amount": 0.15, "blend_mode": "soft_light", "scale": 1.0,
+      "rotation_degrees": 0.0, "offset_xy_px": [0.0, 0.0], "target": "entire",
+      "tonal_blending": {"shadows": [0.0, 0.0], "highlights": [1.0, 1.0]}
+    },
+    "clear_area": {"regions": [], "protection": []},
+    "material": {"kind": "builtin", "id": "fine-paper-v1"}
+  }
+}
+```
+
+For a local material, replace the `material` object with the following object.
+Supply the actual encoded hash and path of the grayscale PNG. After successful
+Apply use `{"kind":"saved","canonical_png_sha256":"..."}` with the saved material
+hash when adjusting that material. Viewer material tokens are browser-only.
+
+```json
+{
+  "kind": "png-file",
+  "path": "/path/to/gray-material.png",
+  "source_encoded_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+}
+```
+
+To apply Film grain, replace the `surface_texture` member with the single member
+below. Use the new working revision and digest if applying after Surface texture.
+
+```json
+{
+  "film_grain": {
+    "action": "apply",
+    "settings": {
+      "enabled": true, "amount": 0.15, "size_px": 1.5, "roughness": 0.4,
+      "seed": 1, "target": "entire",
+      "tonal_blending": {"shadows": [0.0, 0.08], "highlights": [0.9, 1.0]}
+    },
+    "clear_area": {"regions": [], "protection": []}
+  }
+}
+```
+
+To turn a saved finish OFF, its request member contains only
+`{"action":"disable"}`. Black and transparent alternatives omit both finishes.
+Review fine detail at 100% and the full photograph at the intended sharing size.
+[Finishing controls](workflow.md#surface-texture-and-film-grain) · [Saved contract](file-contract.md#saved-result-finishing)
+
 ## Explicit Mist
 
 Use Mist for an explicitly requested atmosphere across the saved subject and

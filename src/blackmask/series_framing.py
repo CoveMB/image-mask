@@ -1,5 +1,7 @@
 """Presentation-only, source-supported fixed-size series composition."""
 
+from __future__ import annotations
+
 import json
 import math
 import os
@@ -12,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from .library import StorageConfig
+    from .result_finish import FinishGeometry, ResultFinish
 
 import numpy as np
 from PIL import Image
@@ -381,6 +384,7 @@ def estimate_series_resources(
     cloud_native_shape: tuple[int, int] | None = None,
     backdrop_selection: bool = False,
     stars_grouped_relief: bool = False,
+    result_finish_bytes: int = 0,
 ) -> dict[str, int]:
     if (
         type(retained_native_bytes) is not int
@@ -395,6 +399,8 @@ def estimate_series_resources(
         or spatial_fade_pixels < 0
         or type(native_export_peak_bytes) is not int
         or native_export_peak_bytes < 0
+        or type(result_finish_bytes) is not int
+        or result_finish_bytes < 0
     ):
         raise ValueError("Invalid series resource inputs")
     x, y = sampling.x, sampling.y
@@ -458,12 +464,16 @@ def estimate_series_resources(
         )
     if stars_grouped_relief and not sampling.identity:
         values.update(_grouped_relief_resources(sampling))
+    if result_finish_bytes:
+        values["result_finish_bytes"] = result_finish_bytes
     series_peak = sum(value for key, value in values.items() if key != "output_rgba8_bytes")
     if native_export_peak_bytes:
         values["native_export_peak_bytes"] = native_export_peak_bytes
     values["estimated_peak_bytes"] = max(series_peak, native_export_peak_bytes)
     if values["estimated_peak_bytes"] > sys.maxsize:
         raise ValueError("Series sampling resource estimate exceeds allocation bounds")
+    if result_finish_bytes and series_peak > 2 * 1024**3:
+        raise ProjectError("Series with Result finishing exceeds the 2 GiB render estimate")
     return values
 
 
@@ -736,16 +746,50 @@ def _rgb_plane_tiles(
 
 
 def _subject_support_bounds(
-    axis: SamplingAxis, origin: int, extent: int
+    axis: SamplingAxis, origin: int, extent: int, *, full_length: int | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
     first, last = (float(np.float32(value)) for value in axis.box)
     spacing = float(np.float32(last - first)) / axis.output_length
-    centers = first + (np.arange(axis.output_length) + 0.5) * spacing + axis.padding_origin + origin
+    indexes = (
+        np.arange(axis.output_length)
+        if full_length is None
+        else np.arange(full_length) - axis.output_start
+    )
+    centers = first + (indexes + 0.5) * spacing + axis.padding_origin + origin
     radius = 3 * max(1, spacing)
     # Include all pixel centres on either filter boundary as well as inside it.
     low = np.ceil(centers - radius - 0.5).astype(np.intp)
     high = np.floor(centers + radius + 0.5).astype(np.intp)
     return np.clip(low, 0, extent), np.clip(high, 0, extent)
+
+
+def _series_finish_geometry(
+    sampling: SeriesSamplingPlan, native_wh: tuple[int, int]
+) -> FinishGeometry:
+    from .result_finish import FinishGeometry, native_finish_geometry
+
+    output_width, output_height = sampling.display_dimensions_wh
+    tx, ty = sampling.layout.translation_xy
+    if sampling.identity:
+        x, y = -int(tx), -int(ty)
+        return native_finish_geometry(native_wh, (x, y, x + output_width, y + output_height))
+    x0, y0, _, _ = sampling.layout.subject_bounds_xyxy
+    full_width, full_height = sampling.layout.output_dimensions_wh
+    selected_x = (2 * np.arange(output_width) + 1) * full_width // (2 * output_width)
+    selected_y = (2 * np.arange(output_height) + 1) * full_height // (2 * output_height)
+    scale = sampling.layout.scale
+    native_x = (selected_x + 0.5 - tx) / scale
+    native_y = (selected_y + 0.5 - ty) / scale
+    return FinishGeometry(
+        native_wh,
+        native_x,
+        native_y,
+        (sampling.x.spacing, sampling.y.spacing),
+        (
+            _subject_support_bounds(sampling.x, x0, native_wh[0], full_length=output_width),
+            _subject_support_bounds(sampling.y, y0, native_wh[1], full_length=output_height),
+        ),
+    )
 
 
 def _bilinear_mist_clear(
@@ -952,6 +996,7 @@ def render_series(
     cloud: CloudOperands | None = None,
     backdrop_only: np.ndarray | None = None,
     stars: StarsOperands | None = None,
+    finish: ResultFinish | None = None,
 ) -> np.ndarray:
     """Render the selected native foreground and alpha into the validated series layout.
 
@@ -971,7 +1016,7 @@ def render_series(
         pattern_visible,
         sample_background_pattern,
     )
-    from .export import _foreground_contribution
+    from .export import _foreground_contribution, loaded_finish_bytes, result_finish_enabled
 
     if (
         type(transparent) is not bool
@@ -1025,6 +1070,8 @@ def render_series(
         and not black_background
     )
     native_wh = (foreground.shape[1], foreground.shape[0])
+    if transparent or black_background or not result_finish_enabled(finish):
+        finish = None
     pattern = (
         normalize_background_pattern(background_pattern_settings, *native_wh)
         if background_pattern_settings is not None and not (transparent or black_background)
@@ -1096,6 +1143,9 @@ def render_series(
         and projection is not None
         and not projection.viewport.aligned
         and relief_active(stars.settings),
+        result_finish_bytes=loaded_finish_bytes(
+            finish, native_wh, sampling.display_dimensions_wh, projected=not sampling.identity
+        ),
     )
     if backdrop_only is not None:
         backdrop_only.fill(True)
@@ -1158,7 +1208,7 @@ def render_series(
     x, y = sampling.x, sampling.y
     x0, y0, x1, y1 = sampling.layout.subject_bounds_xyxy
 
-    def finish_result() -> np.ndarray:
+    def finish_result(coverage: np.ndarray | None) -> np.ndarray:
         _apply_series_atmosphere(
             result,
             sampling,
@@ -1172,6 +1222,19 @@ def render_series(
                 stars,
                 projection.viewport,
                 subject_filter_bounds=projection.subject_filter_bounds,
+            )
+        if finish is not None:
+            from .result_finish import apply_result_finish
+
+            surface, grain, protection = finish
+            assert coverage is not None and protection is not None
+            return apply_result_finish(
+                result,
+                coverage,
+                _series_finish_geometry(sampling, native_wh),
+                protection=protection,
+                surface=surface,
+                grain=grain,
             )
         return result
 
@@ -1212,7 +1275,11 @@ def render_series(
                 else backdrop_only[output_region],
             )
         if sampling.identity:
-            return finish_result()
+            coverage = None
+            if finish is not None:
+                coverage = np.zeros((height, width), dtype=np.uint16)
+                coverage[output_region] = alpha16[y0:y1, x0:x1]
+            return finish_result(coverage)
     alpha = np.empty((y.output_length, x.output_length), np.float32)
     for rows, columns, tile in _plane_tiles(foreground, alpha16, sampling, -1, weight16, opacity):
         if not np.isfinite(tile).all():
@@ -1321,7 +1388,14 @@ def render_series(
         for region in _subject_tiles(native_core.shape):
             changed = np.any(selected_core[region] != native_core[region], axis=2)
             np.copyto(shown_core[region], native_patch[region], where=changed[..., None])
-    return finish_result()
+    coverage = None
+    if finish is not None:
+        coverage = np.zeros((height, width), dtype=np.float32)
+        coverage[
+            y.output_start : y.output_start + y.output_length,
+            x.output_start : x.output_start + x.output_length,
+        ] = alpha
+    return finish_result(coverage)
 
 
 def read_series_settings(
@@ -1369,7 +1443,7 @@ def save_series_settings(
     *,
     expected_digest: str | None,
     expected_developed_id: str,
-    storage_config: "StorageConfig | None" = None,
+    storage_config: StorageConfig | None = None,
 ) -> dict[str, object]:
     """Explicit source-bound raw-byte CAS under the canonical project writer lock."""
     if expected_digest is not None and (
