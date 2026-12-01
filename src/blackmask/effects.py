@@ -107,10 +107,14 @@ from .spatial_fade import (
     spatial_fade_files,
     validate_spatial_fade,
 )
+from .stars import AUTHORED_STARS_PROFILE, STARS_MAX_VISITS, foreground_star_supported
 from .stars_store import (
     ALPHA_ROLE,
     PROTECTION_ROLE,
+    current_stars_placement,
+    effective_stars_edit,
     parse_stars_json,
+    preflight_stars_foreground_history,
     read_stars_request_bytes,
     stage_stars,
     stars_execution_version,
@@ -192,16 +196,34 @@ def preflight_stars_operation(project: Path, operation: dict[str, Any]) -> dict[
     change = validate_stars_operation(operation, size)
     if operation["developed_id"] != source["developed_id"]:
         raise ProjectError("Stale Stars developed source")
-    if change["action"] == "apply":
-        algorithm = target_stars_algorithm(change, None)
+    if change["action"] in ("apply", "edit"):
+        state = _read_json(project, "state.json")
+        if state["working_revision"] != operation["base_revision"]:
+            raise ProjectError("Stale Stars base revision; reload the selected Result")
+        donor = _read_json(project, f"revisions/{operation['base_revision']}/manifest.json").get(
+            "stars"
+        )
+        algorithm = target_stars_algorithm(change, donor)
         assert algorithm is not None
-        preflight_native_views(
-            change["settings"],
+        settings = change["settings"]
+        placed_changes = False
+        if change["action"] == "edit":
+            settings, _, placed_changes = effective_stars_edit(
+                change,
+                donor,
+                size,
+                source["developed_id"],
+                current_stars_placement(project, change["view"]),
+            )
+        visits = preflight_native_views(
+            settings,
             size,
             [[0, 0, *size]],
             algorithm=algorithm,
             extra_result_panel="overview",
         )
+        if placed_changes and visits + size[0] * size[1] > STARS_MAX_VISITS:
+            raise ProjectError("Stars placement and native preview exceed 100 million work visits")
     return change
 
 
@@ -1519,6 +1541,8 @@ def run_effects(
         raise ProjectError("Invalid schema-2 effects request")
     stars_changed = "stars" in operation
     stars_request = None
+    stars_placement = None
+    stars_layout_visits = 0
     rim_changed = "rim_light" in operation
     rim_request = None
     if rim_changed and set(operation) != required | {"rim_light"}:
@@ -1846,7 +1870,8 @@ def run_effects(
     scope = coordinates(operation["scope_xyxy"], width, height, box=True)
     mist_apply = mist_request is not None and mist_request["action"] == "apply"
     cloud_apply = cloud_request is not None and cloud_request["action"] == "apply"
-    stars_apply = stars_request is not None and stars_request["action"] == "apply"
+    stars_apply = stars_request is not None and stars_request["action"] in ("apply", "edit")
+    stars_edit = stars_request is not None and stars_request["action"] == "edit"
     rim_apply = rim_request is not None and rim_request["action"] == "apply"
     if (
         (mist_apply or cloud_apply or stars_apply or rim_apply)
@@ -2027,6 +2052,25 @@ def run_effects(
         trimap = np.array(image)
     with Image.open(saved_asset(project, f"revisions/{parent}/supports/protection.png")) as image:
         hard_protection = np.array(image) != 0
+    if stars_edit:
+        assert stars_request is not None
+        stars_placement = current_stars_placement(project, stars_request["view"])
+        _, changed_centres, placed_changes = effective_stars_edit(
+            stars_request,
+            manifest.get("stars"),
+            (width, height),
+            state["developed_id"],
+            stars_placement,
+            alpha16=alpha,
+        )
+        if placed_changes:
+            stars_layout_visits = width * height
+        if any(not foreground_star_supported(xy, alpha, hard_protection) for xy in changed_centres):
+            raise ProjectError("Stars foreground points require unprotected subject support")
+        if changed_centres:
+            preflight_stars_foreground_history(
+                project, saved_asset(project, f"revisions/{parent}"), manifest, changed_centres
+            )
     guides = json.loads(saved_asset(project, f"revisions/{parent}/guides.json").read_bytes())
     # Explicit saved-value locks use the selected saved RGB, including partial-alpha colors.
     lock_values = foreground.copy()
@@ -2430,6 +2474,10 @@ def run_effects(
 
     def recheck():
         recheck_viewer_authoring()
+        if stars_placement is not None:
+            assert stars_request is not None
+            if current_stars_placement(project, stars_request["view"]) != stars_placement:
+                raise ProjectError("Stale Stars placement; reload the selected Result")
         for path, data in sharpening_inputs.items():
             if path.read_bytes() != data:
                 raise ProjectError("Stale Local sharpening input")
@@ -2617,14 +2665,19 @@ def run_effects(
     stars_algorithm = target_stars_algorithm(stars_request, parent_stars)
     if stars_apply:
         identity["inputs"]["stars_algorithm"] = stars_algorithm
+    if stars_placement is not None:
+        identity["inputs"]["stars_placement"] = stars_placement
     if identity["execution"] is not None and (rim_changed or parent_rim is not None):
         identity["execution"]["version"] = "validated-effects-v14-rim-light"
         identity["execution"]["algorithms"]["rim_light"] = RIM_ALGORITHM
     if identity["execution"] is not None and stars_algorithm is not None:
+        authored = stars_edit or (parent_stars or {}).get("schema_version") == 2
         identity["execution"]["version"] = stars_execution_version(
-            stars_algorithm, rim_present=rim_changed or parent_rim is not None
+            stars_algorithm, rim_present=rim_changed or parent_rim is not None, authored=authored
         )
         identity["execution"]["algorithms"]["stars"] = stars_algorithm
+        if authored:
+            identity["execution"]["algorithms"]["authored_stars"] = AUTHORED_STARS_PROFILE
     for name, changed, applying, previous in (
         ("mist", mist_changed, mist_apply, parent_mist),
         ("cloud", cloud_changed, cloud_apply, parent_cloud),
@@ -3328,6 +3381,7 @@ def run_effects(
         target_kind="effects",
         current_alpha_role=ALPHA_ROLE,
         current_lock_role=PROTECTION_ROLE,
+        placement=stars_placement,
     )
     rim_record = stage_rim(
         project,
@@ -3538,7 +3592,10 @@ def run_effects(
     before_stale = stale or (rim_changed and effects_stale(manifest))
     if compare_parent and not stale:
         preflight_stars_review_product(
-            [[0, 0, width, height]], stars_record, None if before_stale else parent_stars
+            [[0, 0, width, height]],
+            stars_record,
+            None if before_stale else parent_stars,
+            presentation_visits=stars_layout_visits,
         )
     review = write_revision_overview(
         stage / "review",

@@ -111,16 +111,7 @@ class Placement:
         )
 
 
-def read_member_placement(project: Path) -> Placement | None:
-    """Resolve a member's saved transform to its originating native revision."""
-    try:
-        raw = _read_regular(project, "member-placement.json", 16384)
-    except FileNotFoundError:
-        return None
-    try:
-        record = json.loads(raw)
-    except (ValueError, RecursionError) as error:
-        raise ProjectError(f"Invalid saved member placement: {error}") from error
+def member_placement_from_record(record: Any, developed_id: str) -> Placement:
     if (
         not isinstance(record, dict)
         or set(record)
@@ -143,17 +134,14 @@ def read_member_placement(project: Path) -> Placement | None:
             or record["scale"] != 1
             or record["rgb8_encoding"] not in {"ordinary", "backdrop dither"}
         )
+        or not isinstance(record["source_revision"], str)
+        or re.fullmatch(r"rev-[0-9]{3,}", record["source_revision"]) is None
+        or not isinstance(record["revision_manifest_sha256"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", record["revision_manifest_sha256"]) is None
     ):
         raise ProjectError("Unsupported saved member placement")
-    if _read_json(project, "source.json")["developed_id"] != record["developed_id"]:
+    if developed_id != record["developed_id"]:
         raise ProjectError("Member placement belongs to another native development")
-    revision = record["source_revision"]
-    read_revision(project, revision, record["developed_id"])
-    if (
-        _file_hash(project / "revisions" / revision, "manifest.json")
-        != record["revision_manifest_sha256"]
-    ):
-        raise ProjectError("Member placement source revision changed")
     dims, shift = record["output_dimensions_wh"], record["translation_xy"]
     if not all(isinstance(pair, list) and len(pair) == 2 for pair in (dims, shift)):
         raise ProjectError("Invalid saved member placement geometry")
@@ -162,6 +150,47 @@ def read_member_placement(project: Path) -> Placement | None:
         (shift[0], shift[1]),
         "ordinary" if record["rgb8_encoding"] == "ordinary" else "backdrop-coordinate-dither-v1",
     )
+
+
+def verify_member_placement_origin(project: Path, record: dict[str, Any]) -> None:
+    revision = record["source_revision"]
+    directory = saved_asset(project, f"revisions/{revision}")
+    manifest = _read_json(directory, "manifest.json")
+    if (
+        manifest.get("developed_id") != record["developed_id"]
+        or manifest.get("revision") != revision
+        or manifest.get("complete") is not True
+        or manifest.get("kind") not in ("matte", "repair", "effects")
+        or _file_hash(directory, "manifest.json") != record["revision_manifest_sha256"]
+    ):
+        raise ProjectError("Member placement source revision changed")
+
+
+def read_member_placement_data(project: Path) -> tuple[Placement, dict[str, Any]] | None:
+    """Read the registered transform and its immutable native revision binding."""
+    try:
+        raw = _read_regular(project, "member-placement.json", 16384)
+    except FileNotFoundError:
+        return None
+    try:
+        record = json.loads(raw)
+    except (ValueError, RecursionError) as error:
+        raise ProjectError(f"Invalid saved member placement: {error}") from error
+    placement = member_placement_from_record(
+        record, _read_json(project, "source.json")["developed_id"]
+    )
+    verify_member_placement_origin(project, record)
+    return placement, record
+
+
+def read_member_placement(project: Path) -> Placement | None:
+    """Resolve a member's saved transform to its originating native revision."""
+    data = read_member_placement_data(project)
+    if data is None:
+        return None
+    placement, record = data
+    read_revision(project, record["source_revision"], record["developed_id"])
+    return placement
 
 
 def render_placed_result(

@@ -134,14 +134,14 @@ a point you keep clear. Feathered Clear mist shapes and saved locks protect othe
 detail. Apply or compare the saved layer offline. Native editable exports keep the Mist maps and
 settings, and both framing modes support editable delivery. [Mist workflow](docs/workflow.md#mist)
 
-**Stars** adds a continuous, seeded field ranging from sparse points to fine
-stardust. **Apply Stars** uses the saved matte to preserve the clear-background
-field and favor a few soft foreground glints near the subject's tips. Optional
-Near and Far accents add pictorial depth. Independent Lift and Shade ovals provide
-mild surface relief on the Result without changing Local exposure or saved
-foreground pixels. Apply the draft explicitly and compare saved Stars, relief
-or depth OFF. Hard locks protect both stages. Native editable deliveries retain
-the exact alpha, protection, settings and pre-relief foreground needed for replay.
+**Stars** adds a seeded mix of distant points and fine stardust. A new pattern
+uses the saved matte to place a few larger foreground glows at the default
+Depth. **Add star here** places editable points in the native Result or saved
+placement, including its black padding. **Next star pattern** changes the
+automatic field and keeps placed points. Independent Lift and Shade ovals
+provide mild surface relief. Hard locks protect both stages. Native editable
+deliveries retain the exact alpha, protection, settings and pre-relief
+foreground needed for replay.
 [Stars workflow](docs/workflow.md#stars) · [Saved contract](docs/file-contract.md#saved-stars)
 
 Background appearance saves a tone and broad variation behind the matte. New
