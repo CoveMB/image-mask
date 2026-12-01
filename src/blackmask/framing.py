@@ -44,6 +44,7 @@ from .stars import (
     relief_active,
     star_lock_footprints,
     stars_active,
+    stars_without_particles,
 )
 
 
@@ -331,7 +332,7 @@ def preflight_margin_stars(
     if relief_active(settings):
         # Includes both the new relieved base and temporary relieved foreground.
         native_work = preflight_native_stars(
-            dict(settings, star_count=0, **({"authored": []} if "authored" in settings else {})),
+            stars_without_particles(settings),
             native_wh,
             StarViewport(native_wh, (0, 0), (1, 1)),
             algorithm=algorithm,

@@ -685,8 +685,9 @@
         <label>Particle depth (%) <input id="starsDepthAmount" type="number" min="0" max="100" step="any" /></label>
         <label>Depth placement <select id="starsPlacement"><option value="near">Near</option><option value="far">Far</option><option value="both">Both</option></select></label>
         <fieldset id="starsPointControls">
-          <legend>Star placement</legend>
+          <legend>Individual stars</legend>
           <button id="starsAddPoint" type="button" aria-pressed="false">Add star here</button>
+          <button id="starsSelectPoint" type="button" aria-pressed="false">Select star</button>
           <button id="starsPlaced" type="button" hidden>Open saved placement for Stars</button>
           <label>Point view <select id="starsPointView"><option value="native">Native Result</option><option value="placed">Saved placement</option></select></label>
           <label>Placed stars <select id="starsPoints"><option value="">New star</option></select></label>
@@ -697,6 +698,19 @@
           <button id="starsRemovePoint" type="button">Remove selected star</button>
           <button id="starsCancelPoint" type="button">Cancel placement</button>
           <p id="starsPointStatus" role="status" class="small"></p>
+          <button id="starsFindPoint" type="button">Find star near X/Y</button>
+          <label>Nearby stars <select id="starsCandidates"><option value="">Choose a star</option></select></label>
+          <button id="starsPreviousCandidates" type="button" hidden>Previous nearby stars</button>
+          <button id="starsMoreCandidates" type="button" hidden>More nearby stars</button>
+          <p id="starsSelectionStatus" role="status" class="small"></p>
+          <p id="starsSelectedStatus" role="status" class="small"></p>
+          <label for="starsPointSize">Size (%)</label>
+          <input id="starsPointSize" type="range" min="25" max="200" step="1" value="100" disabled>
+          <output id="starsSizeValue" for="starsPointSize">100%</output>
+          <label for="starsPointWarmth">Warmth (%)</label>
+          <input id="starsPointWarmth" type="range" min="0" max="100" step="1" value="0" disabled>
+          <output id="starsWarmthValue" for="starsPointWarmth">0%</output>
+          <button id="starsResetAppearance" type="button" disabled>Reset selected star</button>
         </fieldset>
         <fieldset>
           <legend>Relief ovals</legend>
@@ -2874,6 +2888,7 @@
       $("cloudApproximation").hidden = true;
       if (imageLoading || !image || !crop) return;
       transform = viewTransform([canvas.width, canvas.height], crop, zoom, pan);
+      if (starsDraft) updateStarsSelectionControls();
       $("cloudApproximation").hidden = transform.scale >= 1;
       const { scale, x, y } = transform;
       ctx.imageSmoothingEnabled = false;
@@ -4651,8 +4666,22 @@
       return (settings?.authored ?? []).map(({id, center_xy, role}) => ({id, center_xy: [...center_xy], role}));
     }
     function starsScalarSettings(settings) {
-      const {authored, ...fields} = settings;
+      const {authored, appearance, ...fields} = settings;
       return fields;
+    }
+    function editableStarsAppearance(settings) {
+      return structuredClone(settings?.appearance?.overrides ?? []);
+    }
+    function compareStarsTargets(first, second) {
+      if (first.domain !== second.domain) return first.domain < second.domain ? -1 : 1;
+      if (first.domain === "authored") return first.id === second.id ? 0 : first.id < second.id ? -1 : 1;
+      const slot = first.index - second.index;
+      if (slot || first.domain !== "foreground") return slot;
+      return first.anchor_xy[0] - second.anchor_xy[0] || first.anchor_xy[1] - second.anchor_xy[1];
+    }
+    function effectiveStarsAppearance(overrides) {
+      return overrides.filter(item => item.size_percent !== 100 || item.warmth_percent !== 0)
+        .sort((first, second) => compareStarsTargets(first.target, second.target));
     }
     function saveStarsDraft() {
       try {
@@ -4672,7 +4701,8 @@
         const value = JSON.parse(globalThis.sessionStorage?.getItem("blackmask-stars-" + token) ?? "null");
         if (!value?.draft?.dirty || !value.form || value.draft.base?.developed_id !== state.developed_id
           || !Array.isArray(value.draft.points)) return;
-        starsDraft = {...value.draft, armed:false};
+        const appearance = value.draft.appearance ?? editableStarsAppearance(JSON.parse(value.draft.base.record)?.settings);
+        starsDraft = {...value.draft, appearance, armed:false, selectedPoint:""};
         if (value.submission?.base?.developed_id === state.developed_id)
           starsSubmission = {...value.submission, restored:true};
         for (const id of starsScalarIds) {
@@ -4688,10 +4718,15 @@
       const first = !starsDraft;
       const pointWasPending = !!starsPointLookup;
       starsPointLookup = null;
+      starsSelecting = false;
+      starsGeneratedSelection = null;
+      clearStarsCandidates();
+      $("starsSelectionStatus").textContent = "";
       const saved = row?.stars?.settings ?? state.stars_defaults;
       starsDraft = {base: starsBinding(row), version: (starsDraft?.version ?? 0) + 1, dirty: false,
         pattern:"keep", seedReady: !!row?.stars && row.stars.pattern_initialized !== false, seedVersion:0, countEdited:false,
         pointView:null, selectedPoint:"", armed:false, points:editableStarsPoints(saved),
+        appearance:editableStarsAppearance(saved),
         ovals: {lift: structuredClone(saved.relief.lift_oval), shade: structuredClone(saved.relief.shade_oval)}};
       $("starsEnabled").checked = saved.enabled;
       $("starsCount").value = String(saved.star_count);
@@ -4725,7 +4760,7 @@
       $("starsAddOval").disabled = !editing || !!oval;
       $("starsClearOval").disabled = !editing || !oval;
       $("starsCandidate").disabled = !writable || stale || row?.revision === state.accepted_revision;
-      $("starsApply").disabled = !writable || stale || !!invalid || starsPointLookup || row?.revision !== state.accepted_revision && !$("starsCandidate").checked;
+      $("starsApply").disabled = !writable || stale || !!invalid || !!starsPointLookup || row?.revision !== state.accepted_revision && !$("starsCandidate").checked;
       $("starsDisable").disabled = !writable || !row?.stars?.settings.enabled;
       $("starsReload").disabled = !writable || !starsDraft.dirty;
       $("starsRebind").disabled = !writable || !canRebind;
@@ -4735,9 +4770,11 @@
         + (viewed?.stars ? "Saved Stars " + (viewed.stars.settings.enabled ? "ON" : "OFF") : "No saved Stars");
       const draft = stale ? "Stale · Unapplied changes · " + (canRebind ? "Rebind pending Stars on the working view." : "Reload saved Stars before applying.")
         : starsDraft.dirty ? "Unapplied changes · Result shows the selected saved revision" : "";
-      for (const [id, value] of Object.entries({starsSavedStatus:saved, starsDraftStatus:draft, starsValidation:invalid}))
+      const pattern = starsDraft.pattern === "new" && row?.stars ? " · Apply clears generated star adjustments for the new pattern." : "";
+      for (const [id, value] of Object.entries({starsSavedStatus:saved, starsDraftStatus:draft + pattern, starsValidation:invalid}))
         if ($(id).textContent !== value) $(id).textContent = value;
       updateStarsPointControls();
+      updateStarsSelectionControls();
     }
     function markStarsDirty() {
       starsDraft.dirty = true; starsDraft.version++;
@@ -4754,7 +4791,8 @@
         && (result.reused === true ? result.revision : result.parent) === base.base_revision
         && sameNativeAlphaAndProtection(base, target) && target.record === starsJSON(result.stars ?? null)
         && submission.settings === starsJSON(starsScalarSettings(row.stars.settings))
-        && submission.points === starsJSON(editableStarsPoints(row.stars.settings));
+        && submission.points === starsJSON(editableStarsPoints(row.stars.settings))
+        && (submission.appearance ?? "[]") === starsJSON(editableStarsAppearance(row.stars.settings));
       const bound = verified && fadeReductionAreaIdentity(starsDraft.base) === fadeReductionAreaIdentity(base);
       const matchingRoot = bound && target.inputs_digest === result.inputs_digest
         && target.authoring_digest === base.authoring_digest;
@@ -4789,16 +4827,20 @@
       if (apply && ensureStarsSeed()) markStarsDirty();
       const settings = apply ? starsFormSettings() : {...starsScalarSettings(row.stars.settings), enabled:false};
       const points = apply ? structuredClone(starsDraft.points) : editableStarsPoints(row.stars.settings);
+      const appearance = apply ? structuredClone(starsDraft.appearance) : editableStarsAppearance(row.stars.settings);
+      const extended = row.stars?.schema_version === 3 || appearance.length > 0;
       if (apply && !starsDraft.dirty) markStarsDirty();
       if (apply && starsPointLookup) throw Error("Wait for the Stars point location check");
       starsSubmission = {apply, base, version:starsDraft.version, seedVersion:starsDraft.seedVersion,
-        settings:starsJSON(settings), points:starsJSON(points)};
+        settings:starsJSON(settings), points:starsJSON(points), appearance:starsJSON(effectiveStarsAppearance(appearance))};
       saveStarsDraft();
       try {
         await action("effects", {...effectCurrentIdentity(), revision_manifest_sha256:base.revision_manifest_sha256,
           scope_xyxy:[0, 0, ...state.dimensions_wh], candidate_comparison:candidate,
-          stars:apply ? {action:"edit", schema_version:1, pattern:starsDraft.pattern,
-            view:starsDraft.pointView ?? "native", settings, authored:points} : {action:"disable"}});
+          stars:apply ? {action:"edit", schema_version:extended ? 2 : 1, pattern:starsDraft.pattern,
+            view:starsDraft.pointView ?? "native", settings, authored:points,
+            ...(extended ? {donor_manifest_sha256:base.revision_manifest_sha256,
+              appearance:{profile_version:1, overrides:appearance}} : {})} : {action:"disable"}});
       } catch (error) { starsSubmission = null; saveStarsDraft(); updateStarsControls(); throw error; }
     }
     function starsCanvasReady() {
@@ -4807,11 +4849,16 @@
         && matchingWorkingView(row) && !starsStale(starsBinding(row)));
     }
     let starsPointLookup = null, starsPointInspection = null;
+    let starsSelecting = false, starsGeneratedSelection = null;
+    let starsSelectionLookup = null, starsSelectionPage = null;
     const starsPointRetryMessage = "The Result changed during the location check. Place the star again on the current Result.";
     function markStarsPattern() {
       starsDraft.pattern = "new";
       starsDraft.seedReady = true;
       starsDraft.seedVersion++;
+      starsDraft.appearance = starsDraft.appearance.filter(item => item.target.domain === "authored");
+      starsGeneratedSelection = null;
+      clearStarsCandidates();
     }
     function ensureStarsSeed() {
       if (starsDraft.seedReady || !$("starsEnabled").checked || !(Number($("starsCount").value) > 0)) return false;
@@ -4832,6 +4879,8 @@
       if (!starsDraft.pointView) return;
       const saved = new Map(editableStarsPoints(JSON.parse(starsDraft.base.record)?.settings)
         .map(point => [point.id, point]));
+      const appearance = editableStarsAppearance(JSON.parse(starsDraft.base.record)?.settings);
+      if (starsJSON(effectiveStarsAppearance(starsDraft.appearance)) !== starsJSON(appearance)) return;
       if (starsDraft.points.every(point => {
         const previous = saved.get(point.id);
         return previous?.role === point.role
@@ -4849,7 +4898,8 @@
       for (const id of ["starsPoints", "starsPointX", "starsPointY", "starsPointRole"])
         $(id).disabled = !editable || !!starsPointLookup;
       $("starsPointView").disabled = !editable || !state.stars_placement || !!starsPointLookup;
-      $("starsSetPoint").disabled = !editable || !!starsPointLookup || !selected && starsDraft.points.length >= 64;
+      $("starsSetPoint").disabled = !editable || !!starsPointLookup || starsSelecting || !!starsGeneratedSelection
+        || !selected && starsDraft.points.length >= 64;
       $("starsRemovePoint").disabled = !editable || !selected || !!starsPointLookup;
       $("starsCancelPoint").disabled = !editable && !placing;
     }
@@ -4875,6 +4925,223 @@
       if ($("starsPointView").value !== "placed") return "native";
       return placedViewReady && placedViewKey === selectedPlacedView() ? state.stars_placement?.sha256 ?? null : null;
     }
+    function starsSelectionGeometry() {
+      const view = pointViewToken();
+      if (!view || !transform || !crop) return null;
+      if (view !== "native") {
+        const image = $("libraryPlacedImage"), placement = state.stars_placement;
+        const size = placement.output_dimensions_wh;
+        const rect = containedImageRect(image.getBoundingClientRect(), [image.naturalWidth, image.naturalHeight]);
+        if (!(rect.width > 0 && rect.height > 0)) return null;
+        return {view, visible_xyxy:[0, 0, ...size], screen_scale_xy:[rect.width / size[0], rect.height / size[1]]};
+      }
+      const rect = canvas.getBoundingClientRect(), {scale, x, y} = transform;
+      const left = Math.max(crop[0], crop[0] - x / scale), top = Math.max(crop[1], crop[1] - y / scale);
+      const right = Math.min(crop[2], crop[0] + (canvas.width - x) / scale);
+      const bottom = Math.min(crop[3], crop[1] + (canvas.height - y) / scale);
+      if (!(left < right && top < bottom && rect.width > 0 && rect.height > 0)) return null;
+      return {view, visible_xyxy:[left, top, right, bottom],
+        screen_scale_xy:[scale * rect.width / canvas.width, scale * rect.height / canvas.height]};
+    }
+    function starsGeometryPending(row) {
+      const saved = row?.stars?.settings;
+      return !!saved && (starsDraft.pattern === "new" || Number($("starsSeed").value) !== saved.seed
+        || Number($("starsCount").value) !== saved.star_count
+        || Number($("starsDepthAmount").value) !== Number(backgroundPercentage(saved.depth.amount))
+        || $("starsPlacement").value !== saved.depth.placement);
+    }
+    function starsSelectionReady() {
+      const row = workingEffectRevision();
+      return starsPointReady() && row?.stars_pickable && !authoringBusy() && !starsGeometryPending(row)
+        && !$("shadingPreview").value && $("reductionView").value !== "off";
+    }
+    function selectedAppearanceStar() {
+      const point = selectedStarsPoint();
+      if (point) return {target:{domain:"authored", id:point.id}, center_xy:point.center_xy, role:point.role};
+      const row = workingEffectRevision();
+      return starsGeneratedSelection?.donor === row?.revision_manifest_sha256 ? starsGeneratedSelection : null;
+    }
+    function starInSelectionView(point, geometry) {
+      if (!point || !geometry) return false;
+      const translation = geometry.view === "native" ? [0, 0] : state.stars_placement.translation_xy;
+      const [left, top, right, bottom] = geometry.visible_xyxy;
+      const [x, y] = point.center_xy.map((value, axis) => value + translation[axis]);
+      return x >= left && x < right && y >= top && y < bottom;
+    }
+    function starAdjustment(point) {
+      return starsDraft.appearance.find(item => compareStarsTargets(item.target, point.target) === 0)
+        ?? {size_percent:100, warmth_percent:0};
+    }
+    function starSelectionLabel(point) {
+      const {domain} = point.target;
+      const role = domain === "authored" ? (point.role === "foreground" ? "Placed in front" : "Placed background")
+        : {foreground:"Foreground glow", near:"Near star", far:"Far star", base:point.role === "foreground" ? "Subject star" : "Automatic star"}[domain];
+      return role + " · X " + Number(point.center_xy[0].toFixed(2)) + " · Y " + Number(point.center_xy[1].toFixed(2));
+    }
+    function updateStarsSelectionControls() {
+      const geometry = starsSelectionGeometry(), ready = starsSelectionReady();
+      const row = workingEffectRevision(), pending = starsGeometryPending(row);
+      if (pending) $("starsSelectionStatus").textContent = "Apply the pending pattern or depth before selecting from it.";
+      else if (!row?.stars_pickable && starsPointReady() && !starsSelectionPage)
+        $("starsSelectionStatus").textContent = "Select star needs visible saved Stars on the current Result.";
+      else if ($("starsSelectionStatus").textContent.startsWith("Apply the pending pattern")
+        || $("starsSelectionStatus").textContent.startsWith("Select star needs visible"))
+        $("starsSelectionStatus").textContent = "";
+      $("starsSelectPoint").ariaPressed = String(starsSelecting);
+      $("starsSelectPoint").disabled = !ready || !geometry;
+      $("starsFindPoint").disabled = !ready || !geometry || !!starsPointLookup;
+      const currentPage = !!starsSelectionPage && starsSelectionPage.binding === starsSelectionBinding();
+      $("starsCandidates").disabled = !ready || !geometry || !currentPage || !starsSelectionPage?.points.length;
+      for (const [id, offset] of [["starsPreviousCandidates", starsSelectionPage?.previous], ["starsMoreCandidates", starsSelectionPage?.next]]) {
+        $(id).hidden = offset == null;
+        $(id).disabled = !ready || !geometry || !currentPage || !!starsSelectionLookup;
+      }
+      const point = selectedAppearanceStar();
+      const active = starsPointReady() && starInSelectionView(point, geometry) && !starsPointLookup
+        && (!authoringBusy() || !!starsSubmission)
+        && (point.target.domain === "authored" || row?.stars_pickable && point.view === geometry.view);
+      const adjustment = point ? starAdjustment(point) : {size_percent:100, warmth_percent:0};
+      const selectedLabel = point ? starSelectionLabel(point) : "";
+      if ($("starsSelectedStatus").textContent !== selectedLabel) $("starsSelectedStatus").textContent = selectedLabel;
+      for (const [input, output, value] of [["starsPointSize", "starsSizeValue", adjustment.size_percent],
+        ["starsPointWarmth", "starsWarmthValue", adjustment.warmth_percent]]) {
+        $(input).value = String(value);
+        $(input).ariaValueText = value + "%";
+        if ($(output).textContent !== value + "%") $(output).textContent = value + "%";
+        $(input).disabled = !active;
+      }
+      $("starsResetAppearance").disabled = !active || adjustment.size_percent === 100 && adjustment.warmth_percent === 0;
+    }
+    function renderStarsCandidates() {
+      const list = $("starsCandidates"), prompt = document.createElement("option");
+      prompt.value = "";
+      prompt.textContent = "Choose a star";
+      list.replaceChildren(prompt, ...(starsSelectionPage?.points ?? []).map((point, index) => {
+        const option = document.createElement("option");
+        option.value = String(index);
+        option.textContent = starSelectionLabel(point);
+        return option;
+      }));
+    }
+    function clearStarsCandidates() {
+      starsSelectionLookup = null;
+      starsSelectionPage = null;
+      renderStarsCandidates();
+    }
+    function starsSelectionBinding() {
+      return starsJSON({...starsSelectionGeometry(), view_key:imageKey, revision:workingEffectRevision()?.revision_manifest_sha256 ?? null,
+        inputs_digest:state.inputs_digest});
+    }
+    function useStarsCandidate(point, geometry) {
+      if (point.target.domain === "authored") {
+        starsGeneratedSelection = null;
+        starsDraft.selectedPoint = point.target.id;
+        renderStarsPointList();
+        loadStarsPointFields();
+      } else {
+        starsDraft.selectedPoint = "";
+        starsGeneratedSelection = {...point, view:geometry.view, donor:workingEffectRevision().revision_manifest_sha256};
+        renderStarsPointList();
+        $("starsPointRole").value = "";
+      }
+      updateStarsControls(); draw(); drawPlacedStarsPoints();
+    }
+    async function findStarsNear(centre, offset = 0, chooseClosest = true) {
+      const geometry = starsSelectionGeometry();
+      if (!starsSelectionReady() || !geometry) return;
+      const row = workingEffectRevision(), binding = starsSelectionBinding(), pending = {};
+      if (offset === 0) {
+        $("starsPointX").value = String(centre[0]);
+        $("starsPointY").value = String(centre[1]);
+        starsDraft.armed = false;
+      }
+      starsSelectionLookup = pending;
+      $("starsSelectionStatus").textContent = "Finding nearby stars…";
+      updateStarsControls();
+      try {
+        const result = await (await api("/api/stars-point/select", {
+          ...geometry, developed_id:state.developed_id, revision:row.revision,
+          revision_manifest_sha256:row.revision_manifest_sha256, inputs_digest:state.inputs_digest,
+          center_xy:centre, offset,
+        })).json();
+        if (starsSelectionLookup !== pending) return;
+        if (!starsSelectionReady() || starsSelectionBinding() !== binding) {
+          clearStarsCandidates();
+          $("starsSelectionStatus").textContent = "The view changed. Find nearby stars again.";
+          return;
+        }
+        const points = result.candidates.filter(point => point.target.domain !== "authored"
+          || starsDraft.points.some(item => item.id === point.target.id));
+        starsSelectionPage = {binding, geometry, centre, points, next:result.next_offset,
+          previous:offset > 0 ? Math.max(0, offset - 12) : null};
+        renderStarsCandidates();
+        $("starsSelectionStatus").textContent = points.length ? `${points.length} nearby ${points.length === 1 ? "star" : "stars"}.`
+          : result.next_offset !== null ? "More nearby stars are available." : "No star found nearby.";
+        if (chooseClosest && points.length) {
+          $("starsCandidates").value = "0";
+          useStarsCandidate(points[0], geometry);
+        }
+      } catch (error) {
+        if (starsSelectionLookup === pending) {
+          clearStarsCandidates();
+          $("starsSelectionStatus").textContent = error.message;
+        }
+      } finally {
+        if (starsSelectionLookup === pending) starsSelectionLookup = null;
+        updateStarsControls();
+      }
+    }
+    function changeStarAppearance(size, warmth) {
+      const point = selectedAppearanceStar(), geometry = starsSelectionGeometry();
+      if (!starsPointReady() || !starInSelectionView(point, geometry)) return;
+      if (starsDraft.pointView && starsDraft.pointView !== geometry.view) {
+        updateStarsSelectionControls();
+        throw Error("Apply pending star edits before changing another Point view");
+      }
+      const previous = starAdjustment(point);
+      if (previous.size_percent === size && previous.warmth_percent === warmth) return;
+      const saved = editableStarsAppearance(JSON.parse(starsDraft.base.record)?.settings);
+      const matches = item => compareStarsTargets(item.target, point.target) === 0;
+      starsDraft.appearance = starsDraft.appearance.filter(item => !matches(item));
+      if (size !== 100 || warmth !== 0 || saved.some(matches))
+        starsDraft.appearance.push({target:point.target, size_percent:size, warmth_percent:warmth});
+      starsDraft.pointView = geometry.view;
+      releaseUnusedStarsPointView();
+      markStarsDirty();
+    }
+    $("starsSelectPoint").onclick = guarded(() => {
+      if (!starsSelectionReady()) return;
+      starsSelecting = !starsSelecting;
+      starsDraft.armed = false;
+      gesture = null;
+      clearStarsCandidates();
+      $("starsSelectionStatus").textContent = starsSelecting ? "Click or tap the Result, or enter native X/Y." : "";
+      if (starsSelecting) $("starsPointX").focus?.();
+      updateStarsControls(); draw(); drawPlacedStarsPoints();
+    });
+    $("starsFindPoint").onclick = guarded(() => findStarsNear(currentStarsCoordinates()));
+    $("starsCandidates").onchange = guarded(() => {
+      const value = $("starsCandidates").value, page = starsSelectionPage;
+      if (value !== "" && page?.binding === starsSelectionBinding() && starsSelectionReady())
+        useStarsCandidate(page.points[Number(value)], page.geometry);
+    });
+    for (const [id, direction] of [["starsPreviousCandidates", "previous"], ["starsMoreCandidates", "next"]]) {
+      $(id).onclick = guarded(() => {
+        const page = starsSelectionPage;
+        if (page?.[direction] != null && page.binding === starsSelectionBinding())
+          return findStarsNear(page.centre, page[direction], false);
+      });
+    }
+    for (const id of ["starsPointX", "starsPointY"]) $(id).oninput = () => {
+      if (starsSelectionLookup || starsSelectionPage) {
+        clearStarsCandidates();
+        $("starsSelectionStatus").textContent = "Coordinates changed. Find nearby stars again.";
+        updateStarsControls();
+      }
+    };
+    for (const id of ["starsPointSize", "starsPointWarmth"]) $(id).oninput = guarded(() =>
+      changeStarAppearance(Number($("starsPointSize").value), Number($("starsPointWarmth").value)));
+    $("starsResetAppearance").onclick = guarded(() => changeStarAppearance(100, 0));
     function pointVisibility(info, role) {
       if (info.protected) return role === "foreground"
         ? "In front suppressed by hard protection." : "Centre blocked by hard protection.";
@@ -4923,6 +5190,7 @@
           ensureStarsSeed();
         }
         draft.selectedPoint = point.id; draft.pointView = view; draft.armed = false;
+        starsGeneratedSelection = null;
         releaseUnusedStarsPointView();
         renderStarsPointList(); loadStarsPointFields();
         $("starsPointStatus").textContent = pointVisibility(info, role);
@@ -4938,13 +5206,20 @@
         }
       }
     }
+    function starMarkers() {
+      const generated = selectedAppearanceStar();
+      if (generated && generated.target.domain !== "authored")
+        return [{center_xy:generated.center_xy, selected:true}];
+      if (!starsDraft.armed && !starsDraft.selectedPoint) return [];
+      return starsDraft.points.map(point => ({center_xy:point.center_xy, selected:point.id === starsDraft.selectedPoint}));
+    }
     function drawStarsPoints(scale) {
-      if (!starsPointReady() || !starsDraft.armed && !starsDraft.selectedPoint) return;
+      if (!starsPointReady()) return;
       ctx.lineWidth = 1.5 / scale;
-      for (const point of starsDraft.points) {
+      for (const point of starMarkers()) {
         const [x,y] = point.center_xy;
         if (x < crop[0] || y < crop[1] || x >= crop[2] || y >= crop[3]) continue;
-        ctx.strokeStyle = point.id === starsDraft.selectedPoint ? "#ffe285" : "#91c3ff";
+        ctx.strokeStyle = point.selected ? "#ffe285" : "#91c3ff";
         ctx.beginPath(); ctx.arc(x - crop[0], y - crop[1], 6 / scale, 0, 2 * Math.PI); ctx.stroke();
       }
     }
@@ -4952,16 +5227,16 @@
       const markers = $("starsPlacedMarkers"), image = $("libraryPlacedImage");
       markers.replaceChildren();
       if (!state?.stars_placement || !placedViewReady || image.hidden || !image.naturalWidth
-        || !starsPointReady() || !starsDraft.armed && !starsDraft.selectedPoint) return;
+        || !starsPointReady()) return;
       const placement = state.stars_placement, [width, height] = placement.output_dimensions_wh;
       const rect = containedImageRect(image.getBoundingClientRect(), [image.naturalWidth,image.naturalHeight]);
       const stage = $("libraryPlacedStage").getBoundingClientRect();
-      for (const point of starsDraft.points) {
+      for (const point of starMarkers()) {
         const [x,y] = point.center_xy.map((coordinate, axis) => coordinate + placement.translation_xy[axis]);
         if (x < 0 || y < 0 || x >= width || y >= height) continue;
         const marker = document.createElement("span");
         marker.style.cssText = "position:absolute;transform:translate(-50%,-50%);width:12px;height:12px;border-radius:50%;border:2px solid "
-          + (point.id === starsDraft.selectedPoint ? "#ffe285" : "#91c3ff");
+          + (point.selected ? "#ffe285" : "#91c3ff");
         marker.style.left = (rect.left - stage.left + x * rect.width / width) + "px";
         marker.style.top = (rect.top - stage.top + y * rect.height / height) + "px";
         markers.append(marker);
@@ -4970,15 +5245,18 @@
     $("starsAddPoint").onclick = guarded(() => {
       if (!starsPointReady()) throw Error("Load the editable working Result before placing Stars");
       starsDraft.selectedPoint = ""; starsDraft.armed = true; gesture = null;
+      starsSelecting = false; starsGeneratedSelection = null; clearStarsCandidates();
+      $("starsSelectionStatus").textContent = "";
       renderStarsPointList(); loadStarsPointFields();
       $("starsPointStatus").textContent = "Click or tap the selected Result, or enter native coordinates.";
       $("starsPointX").focus?.();
       updateStarsControls(); draw(); drawPlacedStarsPoints();
     });
-    $("starsSetPoint").onclick = guarded(() => setStarsPoint([
+    const currentStarsCoordinates = () => [
       effectNumber("starsPointX", "Star X", -(2**53 - 1), 2**53 - 1),
       effectNumber("starsPointY", "Star Y", -(2**53 - 1), 2**53 - 1)
-    ]));
+    ];
+    $("starsSetPoint").onclick = guarded(() => setStarsPoint(currentStarsCoordinates()));
     function inspectSelectedStarsPoint() {
       const inspection = {};
       starsPointInspection = inspection;
@@ -5006,28 +5284,36 @@
     }
     $("starsPoints").onchange = guarded(() => {
       starsDraft.selectedPoint = $("starsPoints").value; starsDraft.armed = false;
+      starsSelecting = false; starsGeneratedSelection = null; clearStarsCandidates();
       loadStarsPointFields(); updateStarsControls(); draw(); drawPlacedStarsPoints(); inspectSelectedStarsPoint();
     });
     $("starsPointView").onchange = guarded(() => {
+      clearStarsCandidates();
+      updateStarsSelectionControls();
       inspectSelectedStarsPoint();
       if ($("starsPointView").value === "placed" && !placedViewKey) return openPlacedView();
     });
     $("starsRemovePoint").onclick = guarded(() => {
       if (!starsPointReady() || !selectedStarsPoint()) return;
       starsDraft.points = starsDraft.points.filter(point => point.id !== starsDraft.selectedPoint);
+      starsDraft.appearance = starsDraft.appearance.filter(item => item.target.id !== starsDraft.selectedPoint);
       starsDraft.selectedPoint = ""; starsDraft.armed = false;
       releaseUnusedStarsPointView();
       renderStarsPointList(); loadStarsPointFields(); markStarsDirty();
     });
     function cancelStarsPoint() {
+      const wasSelecting = starsSelecting;
       starsPointLookup = null;
       starsDraft.armed = false;
+      starsSelecting = false;
+      clearStarsCandidates();
+      $("starsSelectionStatus").textContent = "";
       loadStarsPointFields(); updateStarsControls(); draw(); drawPlacedStarsPoints();
-      $("starsAddPoint").focus?.();
+      $(wasSelecting ? "starsSelectPoint" : "starsAddPoint").focus?.();
     }
     $("starsCancelPoint").onclick = guarded(cancelStarsPoint);
     $("starsPointControls").onkeydown = event => {
-      if (event.key === "Escape" && starsDraft?.armed) {
+      if (event.key === "Escape" && (starsDraft?.armed || starsSelecting)) {
         event.preventDefault();
         cancelStarsPoint();
       }
@@ -6370,6 +6656,7 @@
         placedViewReady = true;
         drawPlacedStarsPoints();
         inspectSelectedStarsPoint();
+        updateStarsControls();
       };
       $("starsPointView").value = "placed";
       image.src = placedViewUrl;
@@ -6383,11 +6670,12 @@
     });
     new ResizeObserver(drawPlacedStarsPoints).observe($("libraryPlacedImage"));
     $("libraryPlacedImage").onpointerdown = event => {
-      if (!starsDraft?.armed || $("starsPointView").value !== "placed" || !placedViewReady || event.button !== 0) return;
+      const picking = starsSelecting && starsSelectionReady();
+      if (!starsDraft?.armed && !picking || $("starsPointView").value !== "placed" || !placedViewReady || event.button !== 0) return;
       const image = $("libraryPlacedImage");
       const point = screenToPlacedNative([event.clientX, event.clientY], image.getBoundingClientRect(),
         [image.naturalWidth,image.naturalHeight], state.stars_placement);
-      if (point) void setStarsPoint(point).catch(error => message(error.message));
+      if (point) void (picking ? findStarsNear(point) : setStarsPoint(point)).catch(error => message(error.message));
     };
     function wholePixels(id) {
       const text = String($(id).value).trim(), value = Number(text);
@@ -6919,9 +7207,10 @@
       return loadImage();
     });
     canvas.onpointerdown = (event) => {
-      if (starsDraft?.armed && !event.shiftKey && event.button === 0) {
+      const picking = starsSelecting && starsSelectionReady();
+      if ((starsDraft?.armed || picking) && !event.shiftKey && event.button === 0) {
         const point = $("starsPointView").value === "native" ? nativePosition(event) : null;
-        if (point) void setStarsPoint(point).catch(error => message(error.message));
+        if (point) void (picking ? findStarsNear(point) : setStarsPoint(point)).catch(error => message(error.message));
         return;
       }
       const spatialMode=$("authorMode").value==="spatial";
@@ -7159,7 +7448,7 @@
     canvas.onkeydown = (event) => {
       if (editStarsOvalKey(event)) return;
       if (event.key === "Escape" && gesture?.rim) { event.preventDefault(); gesture = null; draw(); return; }
-      if (event.key === "Escape" && starsDraft?.armed) { event.preventDefault(); cancelStarsPoint(); return; }
+      if (event.key === "Escape" && (starsDraft?.armed || starsSelecting)) { event.preventDefault(); cancelStarsPoint(); return; }
       if (event.key === "Escape" && (["mist", "mist-placement", ...finishPrefixes].includes($("authorMode").value) || $("authorMode").value.startsWith("cloud-"))) { event.preventDefault(); gesture = null; draw(); return; }
       if (event.key === "Escape" && $("authorMode").value === "background-light" && !authoringBusy()) {event.preventDefault(); gesture = null; reloadBackgroundLight(); return;}
       if (event.key === "Escape" && $("authorMode").value === "reduction") {event.preventDefault(); gesture = null; reloadFadeReduction(); return;}

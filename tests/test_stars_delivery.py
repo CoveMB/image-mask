@@ -25,7 +25,7 @@ from test_mist_project import mist_request
 from test_operations import request
 from test_spatial_fade import spatial_request, spatial_settings
 from test_stars import integral
-from test_stars_lifecycle import stars_edit, stars_request
+from test_stars_lifecycle import appearance_edit, per_star, stars_edit, stars_request
 from test_stars_project import settings
 from test_stars_relief import _expected_rgb16, _linear, _srgb
 
@@ -147,7 +147,10 @@ def test_historical_v2_stars_effects_and_translated_delivery(tmp_path, monkeypat
     np.testing.assert_array_equal(runpy.run_path(str(runner))["result"], native)
 
 
-def test_authored_padding_survives_native_companion_replay_and_framed_export(tmp_path, monkeypatch):
+@pytest.mark.parametrize("appearance", [False, True])
+def test_authored_padding_survives_native_companion_replay_and_framed_export(
+    tmp_path, monkeypatch, appearance
+):
     from test_framing import margins
     from test_member_presentations import write_placement
 
@@ -157,9 +160,14 @@ def test_authored_padding_survives_native_companion_replay_and_framed_export(tmp
     write_placement(project, revision, developed, revision_hash)
     view = digest(_json_bytes(json.loads((project / "member-placement.json").read_bytes())))
     point = {"id": "near-edge", "center_xy": [-0.003, 1.5], "role": "background"}
-    applied = operations.apply_operation(
-        project, stars_edit(project, dict(settings(), star_count=0, amount=1), [point], view=view)
+    config = dict(settings(lift=appearance), star_count=0, amount=1)
+    adjustment = per_star({"domain": "authored", "id": point["id"]}, 200, 100)
+    change = (
+        appearance_edit(project, config, [point], [adjustment], view=view)
+        if appearance
+        else stars_edit(project, config, [point], view=view)
     )
+    applied = operations.apply_operation(project, change)
     options = {"variants": ("editable",), "framing": margins(2, 1, 1, 2)}
     oversized = margins(0, 11994, 0, 7996)
     with pytest.raises(ProjectError, match="512 MiB"):
@@ -170,12 +178,22 @@ def test_authored_padding_survives_native_companion_replay_and_framed_export(tmp
     assert result["mode"] == "add-margins"
     directory = Path(result["directory"])
     record = load_record(directory)
-    assert record["export_version"] == "requested-result-v14"
+    assert record["export_version"] == (
+        "requested-result-v15" if appearance else "requested-result-v14"
+    )
     assert record["stars"] == applied["stars"]
     framed = export.read_rgb16(directory / "result_rgb16.tif")
     assert (framed[2, 1] > 0).all() and (framed[2, 2] > 0).all()
+    if appearance:
+        plain = Path(deliver(project, revision, framing=options["framing"])["directory"])
+        unlit = export.read_rgb16(plain / "result_rgb16.tif")[2, 1]
+        base = np.array([_linear(sample / 65535) for sample in unlit])
+        lit = np.array([_linear(sample / 65535) for sample in framed[2, 1]])
+        light = (lit - base) / (1 - base)
+        assert light[0] > light[1] > light[2] > 0
     companion = Path(result["editable_companion"]["directory"])
     expected = export.read_rgb16(companion / "result_rgb16.tif")
+    np.testing.assert_array_equal(framed[1:5, 2:8], expected)
     assert (expected[1, 0] > 0).all()
     assert deliver(project, applied["revision"], **options)["reused"]
     notes = (companion / "README.txt").read_text()

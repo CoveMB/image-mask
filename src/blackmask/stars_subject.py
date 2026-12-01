@@ -73,9 +73,8 @@ def _candidate_counts(catalog: "StarCatalog", settings: "StarsSettings") -> tupl
     return settings["star_count"], len(catalog.near.x) if depth_active(settings, "near") else 0
 
 
-def subject_placement_visits(catalog: "StarCatalog", settings: "StarsSettings") -> int:
-    width, height = catalog.native_size_wh
-    candidates = sum(_candidate_counts(catalog, settings))
+def subject_placement_visits(native_size_wh: tuple[int, int], candidates: int) -> int:
+    width, height = native_size_wh
     return (
         min(width, _GRID_AXIS) * min(height, _GRID_AXIS) + candidates * (1 + _RINGS * _SPOKES)
         if candidates

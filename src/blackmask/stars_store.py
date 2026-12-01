@@ -9,6 +9,7 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Iterator
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import chain
@@ -40,23 +41,32 @@ from .project import (
 from .stars import (
     AUTHORED_STARS_PROFILE,
     MAX_AUTHORED_STARS,
+    MAX_STARS_JSON_BYTES,
     STARS_ALGORITHM,
+    STARS_APPEARANCE_PROFILE,
     SUBJECT_STARS_ALGORITHM,
     VARIED_STARS_ALGORITHM,
     Pair,
     StarsOperands,
+    StarTarget,
+    appearance_overrides,
+    generated_star_active,
     make_star_catalog,
+    star_centre_visible,
     star_in_native,
+    star_points,
+    star_selection_visits,
     stars_active,
     validate_star_points,
     validate_stars_algorithm,
+    validate_stars_appearance,
     validate_stars_settings,
 )
 
 if TYPE_CHECKING:
     from .presentations import Placement
 
-MAX_STARS_REQUEST_BYTES = 65_536
+MAX_STARS_REQUEST_BYTES = MAX_STARS_JSON_BYTES
 SETTINGS_ROLE = "stars/settings.json"
 ALPHA_ROLE = "base_alpha16.png"
 _KINDS = ("prepare", "effects", "matte", "repair")
@@ -76,6 +86,13 @@ _RECORD_FIELDS = {
 def target_stars_algorithm(
     change: dict[str, Any] | None, donor: dict[str, Any] | None
 ) -> str | None:
+    if (
+        change is not None
+        and change["action"] in ("apply", "edit")
+        and (donor or {}).get("schema_version") == 3
+        and not extended_stars_edit(change)
+    ):
+        raise ProjectError("Use Stars Edit (schema version 2) to preserve per-star appearance")
     if change is not None and change["action"] == "apply":
         if donor is not None and donor.get("schema_version") == 2:
             raise ProjectError("Use Stars Edit (schema version 1) to preserve authored settings")
@@ -88,12 +105,29 @@ def target_stars_algorithm(
     return validate_stars_algorithm(donor["algorithm"]) if donor is not None else None
 
 
-def stars_execution_version(algorithm: str, *, rim_present: bool, authored: bool = False) -> str:
-    if authored:
+def stars_execution_version(algorithm: str, *, rim_present: bool, record_schema: int) -> str:
+    if record_schema == 3:
+        return "validated-effects-v17-star-appearance"
+    if record_schema == 2:
         return "validated-effects-v16-authored-stars"
     if algorithm == SUBJECT_STARS_ALGORITHM:
         return "validated-effects-v15-subject-stars"
     return "validated-effects-v14-rim-light" if rim_present else "validated-effects-v13-stars"
+
+
+def extended_stars_edit(change: dict[str, Any] | None) -> bool:
+    return bool(change and change["action"] == "edit" and change["schema_version"] == 2)
+
+
+def stars_record_schema(settings: dict[str, Any]) -> int:
+    return 3 if "appearance" in settings else 2 if "authored" in settings else 1
+
+
+def validate_stars_edit_donor(change: dict[str, Any] | None, manifest_sha256: str) -> None:
+    if extended_stars_edit(change):
+        assert change is not None
+        if change["donor_manifest_sha256"] != manifest_sha256:
+            raise ProjectError("Stale Stars appearance donor manifest; reload the selected Result")
 
 
 def parse_stars_json(raw: bytes, *, bounded: bool = True) -> dict[str, Any]:
@@ -134,37 +168,52 @@ def validate_stars_request(value: Any, native_size_wh: tuple[int, int]) -> dict[
             return {"action": "disable"}
         if set(value) == {"action", "settings"} and value["action"] == "apply":
             settings = validate_stars_settings(value["settings"], native_size_wh)
+            if "appearance" in settings:
+                raise ProjectError("Per-star appearance requires Stars Edit (schema version 2)")
             if "authored" in settings:
                 raise ProjectError("Authored points require Stars Edit (schema version 1)")
             return {
                 "action": "apply",
                 "settings": settings,
             }
-        if set(value) == {
+        edit_fields = {
             "action",
             "schema_version",
             "pattern",
             "view",
             "settings",
             "authored",
-        } and (
-            value["action"] == "edit"
-            and type(value["schema_version"]) is int
-            and value["schema_version"] == 1
+        }
+        version = value.get("schema_version")
+        if type(version) is int and version == 2:
+            edit_fields.update(("donor_manifest_sha256", "appearance"))
+        if (
+            set(value) == edit_fields
+            and value["action"] == "edit"
+            and type(version) is int
+            and version in (1, 2)
             and value["pattern"] in ("keep", "new")
             and isinstance(value["view"], str)
             and (value["view"] == "native" or re.fullmatch(r"[0-9a-f]{64}", value["view"]))
         ):
             settings = validate_stars_settings(value["settings"], native_size_wh)
             if "authored" in settings:
-                raise ProjectError("Stars edit points belong in the authored list")
-            return dict(
+                raise ProjectError("Stars Edit keeps authored and appearance outside its settings")
+            normalized = dict(
                 value,
                 settings=settings,
                 authored=validate_star_points(value["authored"], native_size_wh, saved=False),
             )
+            if version == 2:
+                checksum = value["donor_manifest_sha256"]
+                if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+                    raise ProjectError("Stars appearance needs the exact donor manifest SHA-256")
+                normalized["appearance"] = validate_stars_appearance(
+                    value["appearance"], native_size_wh, normalized["authored"], saved=False
+                )
+            return normalized
     raise ProjectError(
-        "Stars requires a complete Apply, a complete Edit (schema version 1), or Disable alone"
+        "Stars requires a complete Apply, a complete Edit (schema version 1 or 2), or Disable alone"
     )
 
 
@@ -205,6 +254,14 @@ def _pattern_initialized(donor: dict[str, Any] | None, change: dict[str, Any] | 
     return False
 
 
+@dataclass(frozen=True)
+class StarsEdit:
+    settings: dict[str, Any]
+    foreground_centres: tuple[Pair, ...]
+    placed_changes: bool
+    generated_targets: frozenset[StarTarget]
+
+
 def effective_stars_edit(
     change: dict[str, Any],
     donor: dict[str, Any] | None,
@@ -213,7 +270,7 @@ def effective_stars_edit(
     placement: dict[str, Any] | None,
     *,
     alpha16: np.ndarray | None = None,
-) -> tuple[dict[str, Any], tuple[Pair, ...], bool]:
+) -> StarsEdit:
     """Resolve edit intent using the donor and placement captured by the writer."""
     from .presentations import member_placement_from_record
 
@@ -250,8 +307,45 @@ def effective_stars_edit(
         if draft["role"] == "foreground":
             new_foreground.append((x, y))
         points.append(point)
-    settings = validate_stars_settings(dict(change["settings"], authored=points), size)
-    return settings, tuple(new_foreground), placed_changes
+    settings = dict(change["settings"], authored=points)
+    generated_targets = set()
+    if extended_stars_edit(change):
+        overrides = appearance_overrides(change)
+        old = appearance_overrides((donor or {}).get("settings", {}))
+        if change["pattern"] == "new" and any(target.domain != "authored" for target in overrides):
+            raise ProjectError("A new Stars pattern cannot carry generated appearance targets")
+        touched_authored = set()
+        for target, entry in overrides.items():
+            if entry == old.get(target) or (
+                target in old and (entry["size_percent"], entry["warmth_percent"]) == (100, 0)
+            ):
+                continue
+            if target.domain == "authored":
+                touched_authored.add(target.key)
+            else:
+                generated_targets.add(target)
+        for point in points:
+            if point["id"] in touched_authored:
+                x, y = point["center_xy"]
+                star_position_in_view((x, y), size, geometry)
+        if geometry is not None and not placed_changes and (touched_authored or generated_targets):
+            if alpha16 is not None:
+                geometry.layout(alpha16)
+            placed_changes = True
+        if change["pattern"] == "new":
+            surviving_ids = {point["id"] for point in points}
+            overrides = {
+                target: entry
+                for target, entry in old.items()
+                if target.domain == "authored" and target.key in surviving_ids
+            } | overrides
+        settings["appearance"] = {"profile_version": 1, "overrides": list(overrides.values())}
+    return StarsEdit(
+        validate_stars_settings(settings, size),
+        tuple(new_foreground),
+        placed_changes,
+        frozenset(generated_targets),
+    )
 
 
 def validate_stars_operation(operation: Any, native_size_wh: tuple[int, int]) -> dict[str, Any]:
@@ -289,7 +383,10 @@ def validate_stars_operation(operation: Any, native_size_wh: tuple[int, int]) ->
         or scope != [0, 0, *native_size_wh]
     ):
         raise ProjectError("Stars scope must cover the full native image")
-    return validate_stars_request(operation["stars"], native_size_wh)
+    change = validate_stars_request(operation["stars"], native_size_wh)
+    if len(_json_bytes(operation)) > MAX_STARS_REQUEST_BYTES:
+        raise ProjectError("Stars request exceeds 65536 bytes")
+    return change
 
 
 def stars_settings_to_recipe(settings: dict[str, Any]) -> dict[str, Any]:
@@ -433,6 +530,125 @@ def _verify_foreground_samples(
 _cached_foreground_samples = lru_cache(maxsize=128)(_verify_foreground_samples)
 
 
+def _generated_field(
+    manifest: dict[str, Any], targets: frozenset[StarTarget], size: tuple[int, int]
+) -> tuple[str, int]:
+    """Check the exact donor's active domains before grouping its catalogue scan."""
+    from .effects import effects_stale
+
+    record = manifest.get("stars")
+    if record is None or record["alpha_sha256"] is None or effects_stale(manifest):
+        raise ProjectError("Stars appearance targets require the current saved Stars Result")
+    settings = validate_stars_settings(record["settings"], size)
+    algorithm = validate_stars_algorithm(record["algorithm"])
+    if not settings["enabled"] or not settings["amount"] or not settings["star_count"]:
+        raise ProjectError("Stars appearance targets require an active saved pattern")
+    if any(not generated_star_active(target, settings, algorithm) for target in targets):
+        raise ProjectError("Stars appearance target is outside the saved pattern")
+    return algorithm, settings["seed"]
+
+
+def _catalogue_lookup_settings(seed: int, targets: set[StarTarget]) -> dict[str, Any]:
+    from .stars import default_stars_settings
+
+    # Within one seed and native operand pair the catalogue and v2 fractions have
+    # stable prefixes. Validate the required domains on each donor separately.
+    count = max((int(t.key) + 1 for t in targets if t.domain in ("base", "foreground")), default=1)
+    near = any(target.domain == "near" for target in targets)
+    far = any(target.domain == "far" for target in targets)
+    return dict(
+        default_stars_settings(),
+        enabled=True,
+        seed=seed,
+        star_count=count,
+        depth={
+            "amount": float(near or far),
+            "placement": "both" if near and far else "near" if near else "far",
+        },
+    )
+
+
+def _verify_catalogue_selection(
+    operands: StarsOperands, witnesses: AbstractSet[tuple[StarTarget, "Placement | None"]]
+) -> None:
+    targets = {target for target, _ in witnesses}
+    centres = {
+        point.target: (point.x, point.y)
+        for point in star_points(operands)
+        if point.target in targets and star_centre_visible(point, operands)
+    }
+    if centres.keys() != targets:
+        raise ProjectError("Stars appearance target is missing or hidden in the saved pattern")
+    for target, geometry in witnesses:
+        star_position_in_view(centres[target], operands.native_size_wh, geometry)
+
+
+def verify_generated_stars_edit(
+    edit: StarsEdit,
+    manifest: dict[str, Any],
+    alpha16: np.ndarray,
+    protection: np.ndarray,
+    placement: dict[str, Any] | None,
+) -> None:
+    from .presentations import member_placement_from_record
+
+    if not edit.generated_targets:
+        return
+    size = alpha16.shape[1], alpha16.shape[0]
+    algorithm, seed = _generated_field(manifest, edit.generated_targets, size)
+    geometry = (
+        None
+        if placement is None
+        else member_placement_from_record(placement, manifest["developed_id"])
+    )
+    operands = StarsOperands(
+        _catalogue_lookup_settings(seed, set(edit.generated_targets)),
+        make_star_catalog(seed, size, algorithm=algorithm),
+        size,
+        alpha16,
+        protection,
+        algorithm=algorithm,
+    )
+    _verify_catalogue_selection(operands, {(target, geometry) for target in edit.generated_targets})
+
+
+def generated_edit_visits(edit: StarsEdit, manifest: dict[str, Any], size: tuple[int, int]) -> int:
+    if not edit.generated_targets:
+        return 0
+    algorithm, seed = _generated_field(manifest, edit.generated_targets, size)
+    settings = _catalogue_lookup_settings(seed, set(edit.generated_targets))
+    return star_selection_visits(settings, size, algorithm)
+
+
+def _verify_history_catalogue(
+    alpha_source: tuple[Path, tuple[int, ...]],
+    lock_source: tuple[Path, tuple[int, ...]],
+    size: tuple[int, int],
+    algorithm: str,
+    seed: int,
+    witnesses: frozenset[tuple[StarTarget, "Placement | None"]],
+    layouts: frozenset["Placement"],
+) -> None:
+    alpha = _read_stars_plane(alpha_source[0], size, alpha=True)
+    protection = _read_stars_plane(lock_source[0], size, alpha=False)
+    for geometry in layouts:
+        geometry.layout(alpha)
+    operands = StarsOperands(
+        _catalogue_lookup_settings(seed, {target for target, _ in witnesses}),
+        make_star_catalog(seed, size, algorithm=algorithm),
+        size,
+        alpha,
+        protection,
+        algorithm=algorithm,
+    )
+    _verify_catalogue_selection(operands, witnesses)
+    if any(_file_signature(path) != signature for path, signature in (alpha_source, lock_source)):
+        raise ProjectError("Stars native operand changed during catalogue verification")
+
+
+_cached_history_catalogue = lru_cache(maxsize=32)(_verify_history_catalogue)
+
+
 @dataclass
 class _HistoryVerification:
     """Collect native operand reads during text validation; admit the whole walk before decode."""
@@ -447,6 +663,10 @@ class _HistoryVerification:
     equal_masks: set[tuple[RasterKey, RasterKey]] = field(default_factory=set)
     changed_masks: dict[tuple[RasterKey, str], tuple[Path, str]] = field(default_factory=dict)
     foreground_points: dict[RasterKey, set[tuple[int, int]]] = field(default_factory=dict)
+    catalogues: dict[
+        tuple[RasterKey, RasterKey, str, int], set[tuple[StarTarget, "Placement | None"]]
+    ] = field(default_factory=dict)
+    layouts: dict[RasterKey, set["Placement"]] = field(default_factory=dict)
 
     def charge(self, visits: int, live_bytes: int) -> None:
         self.visits += visits
@@ -543,6 +763,56 @@ class _HistoryVerification:
             self.charge(len(new), 0)
             positions.update(new)
 
+    def add_edit(
+        self,
+        directory: Path,
+        manifest: dict[str, Any],
+        edit: StarsEdit,
+        placement: dict[str, Any] | None,
+        *,
+        extended: bool,
+    ) -> None:
+        from .presentations import member_placement_from_record
+
+        self.add_foreground_points(directory, manifest, edit.foreground_centres)
+        geometry = (
+            member_placement_from_record(placement, manifest["developed_id"])
+            if extended and edit.placed_changes and placement is not None
+            else None
+        )
+        if geometry is not None:
+            alpha_key = self.bind(directory, manifest, ALPHA_ROLE)
+            layouts = self.layouts.setdefault(alpha_key, set())
+            if geometry not in layouts:
+                self.sample_count += 1
+                self.charge(0, 0)
+                layouts.add(geometry)
+        if edit.generated_targets:
+            algorithm, seed = _generated_field(manifest, edit.generated_targets, self.size)
+            alpha_key = self.bind(directory, manifest, ALPHA_ROLE)
+            lock_key = self.bind(directory, manifest, PROTECTION_ROLE)
+            witnesses = self.catalogues.setdefault((alpha_key, lock_key, algorithm, seed), set())
+            new = {(target, geometry) for target in edit.generated_targets} - witnesses
+            self.sample_count += len(new)
+            self.charge(len(new), 0)
+            witnesses.update(new)
+
+    def admit_edit_scans(self) -> None:
+        pixels = math.prod(self.size)
+        alpha_bytes = pillow_mask_decode_bytes(self.size, "I;16")
+        for geometries in self.layouts.values():
+            self.charge(
+                len(geometries) * pixels,
+                max(alpha_bytes, 3 * pixels + 128 * self.size[0] + 4 * 2**20),
+            )
+        for (_, _, algorithm, seed), witnesses in self.catalogues.items():
+            settings = _catalogue_lookup_settings(seed, {target for target, _geometry in witnesses})
+            self.charge(
+                star_selection_visits(settings, self.size, algorithm),
+                max(alpha_bytes, 2 * pixels + pillow_mask_decode_bytes(self.size, "L"), 3 * pixels)
+                + 4 * 2**20,
+            )
+
     def verify(self) -> None:
         paths: dict[RasterKey, tuple[Path, tuple[int, ...]]] = {}
         for key, directory in self.rasters.items():
@@ -565,6 +835,29 @@ class _HistoryVerification:
                 else _verify_foreground_samples
             )
             verify(*paths[key], tuple(sorted(positions)), is_alpha=key[0] == ALPHA_ROLE)
+        layouts = self.layouts.copy()
+        for (alpha_key, lock_key, algorithm, seed), witnesses in self.catalogues.items():
+            witness_layouts = frozenset(layouts.pop(alpha_key, ()))
+            # Cache bounded witness successes, with both exact asset signatures.
+            verify_catalogue = (
+                _cached_history_catalogue
+                if len(witnesses) + len(witness_layouts) <= MAX_AUTHORED_STARS
+                else _verify_history_catalogue
+            )
+            verify_catalogue(
+                paths[alpha_key],
+                paths[lock_key],
+                self.size,
+                algorithm,
+                seed,
+                frozenset(witnesses),
+                witness_layouts,
+            )
+        for alpha_key, geometries in layouts.items():
+            alpha = _read_stars_plane(paths[alpha_key][0], self.size, alpha=True)
+            for geometry in geometries:
+                geometry.layout(alpha)
+            del alpha
         if any(_file_signature(path) != signature for path, signature in paths.values()):
             raise ProjectError("Stars native operand changed during historical verification")
 
@@ -597,10 +890,12 @@ def _record_settings(
         != (
             _RECORD_FIELDS | {"pattern_initialized"}
             if record.get("schema_version") == 2
+            else _RECORD_FIELDS | {"pattern_initialized", "appearance_profile"}
+            if record.get("schema_version") == 3
             else _RECORD_FIELDS
         )
         or type(record["schema_version"]) is not int
-        or record["schema_version"] not in (1, 2)
+        or record["schema_version"] not in (1, 2, 3)
         or record["developed_id"] != manifest["developed_id"]
         or type(record["width"]) is not int
         or type(record["height"]) is not int
@@ -611,9 +906,13 @@ def _record_settings(
     algorithm = validate_stars_algorithm(record["algorithm"])
     settings = validate_stars_settings(record["settings"], size)
     if (
-        record["schema_version"] != (2 if "authored" in settings else 1)
-        or (algorithm == VARIED_STARS_ALGORITHM and record["schema_version"] != 2)
-        or (record["schema_version"] == 2 and type(record["pattern_initialized"]) is not bool)
+        record["schema_version"] != stars_record_schema(settings)
+        or (algorithm == VARIED_STARS_ALGORITHM and record["schema_version"] < 2)
+        or (record["schema_version"] >= 2 and type(record["pattern_initialized"]) is not bool)
+        or (
+            record["schema_version"] == 3
+            and record["appearance_profile"] != STARS_APPEARANCE_PROFILE
+        )
     ):
         raise ProjectError("Invalid saved Stars algorithm or authored schema")
     raw = read_stars_request_bytes(revision_asset(project, directory, manifest, SETTINGS_ROLE))
@@ -943,7 +1242,8 @@ def _validate_algorithm_edge(
             "Saved Stars algorithm differs from the bound parent or retained request"
         )
     execution = reuse.get("execution")
-    authored = record.get("schema_version") == 2
+    schema = record.get("schema_version", 1)
+    authored = schema >= 2
     if authored and record["pattern_initialized"] != _pattern_initialized(
         donor.get("stars"), change
     ):
@@ -957,9 +1257,11 @@ def _validate_algorithm_edge(
             or execution["algorithms"].get("stars") != algorithm
             or execution["algorithms"].get("authored_stars")
             != (AUTHORED_STARS_PROFILE if authored else None)
+            or execution["algorithms"].get("stars_appearance")
+            != (STARS_APPEARANCE_PROFILE if schema == 3 else None)
             or execution.get("version")
             != stars_execution_version(
-                algorithm, rim_present="rim_light" in manifest, authored=authored
+                algorithm, rim_present="rim_light" in manifest, record_schema=schema
             )
         )
     ):
@@ -1060,6 +1362,7 @@ def _plan_history(project: Path, directory: Path, manifest: dict[str, Any]) -> _
             or digest(raw) != manifest.get("parent_manifest_sha256")
         ):
             raise ProjectError("Invalid Stars parent manifest binding")
+        validate_stars_edit_donor(change, digest(raw))
         if kind != "effects":
             validate_rim_parent(manifest, donor, None, size)
         if "rim_light" in manifest or "rim_light" in donor:
@@ -1077,12 +1380,15 @@ def _plan_history(project: Path, directory: Path, manifest: dict[str, Any]) -> _
             placement = (
                 (manifest.get("effects_reuse") or {}).get("inputs", {}).get("stars_placement")
             )
-            expected, new_foreground, _ = effective_stars_edit(
+            edit = effective_stars_edit(
                 change, donor.get("stars"), size, source["developed_id"], placement
             )
+            expected = edit.settings
             if placement is not None:
                 verify_member_placement_origin(project, placement)
-            checks.add_foreground_points(parent_dir, donor, new_foreground)
+            checks.add_edit(
+                parent_dir, donor, edit, placement, extended=extended_stars_edit(change)
+            )
         elif change is not None and change["action"] == "apply":
             expected = change["settings"]
         else:
@@ -1112,14 +1418,17 @@ def _check_stars_history(
     directory: Path,
     manifest: dict[str, Any],
     *,
-    pending_foreground: tuple[Pair, ...] | None = None,
+    pending: StarsEdit | None = None,
+    placement: dict[str, Any] | None = None,
+    extended: bool = False,
 ) -> None:
     try:
         checks = _plan_history(project, directory, manifest)
-        if pending_foreground is None:
+        if pending is not None:
+            checks.add_edit(directory, manifest, pending, placement, extended=extended)
+        checks.admit_edit_scans()
+        if pending is None:
             checks.verify()
-        else:
-            checks.add_foreground_points(directory, manifest, pending_foreground)
     except ProjectError:
         raise
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
@@ -1131,12 +1440,20 @@ def validate_stars_revision(project: Path, directory: Path, manifest: dict[str, 
     _check_stars_history(project, directory, manifest)
 
 
-def preflight_stars_foreground_history(
-    project: Path, directory: Path, manifest: dict[str, Any], centres: tuple[Pair, ...]
+def preflight_stars_edit_history(
+    project: Path,
+    directory: Path,
+    manifest: dict[str, Any],
+    edit: StarsEdit,
+    placement: dict[str, Any] | None,
+    *,
+    extended: bool,
 ) -> None:
     """Admit a pending edit's cold history budget before creating its stage."""
     # An Effects edge preserves the donor's alpha and protection bindings.
-    _check_stars_history(project, directory, manifest, pending_foreground=centres)
+    _check_stars_history(
+        project, directory, manifest, pending=edit, placement=placement, extended=extended
+    )
 
 
 def stage_stars(
@@ -1178,7 +1495,9 @@ def stage_stars(
     change = validate_stars_request(request, size) if request is not None else None
     algorithm = target_stars_algorithm(change, old)
     if change is not None and change["action"] == "edit":
-        settings, _, _ = effective_stars_edit(change, old, size, source["developed_id"], placement)
+        settings = effective_stars_edit(
+            change, old, size, source["developed_id"], placement
+        ).settings
     elif change is not None and change["action"] == "apply":
         settings = change["settings"]
     elif old is None:
@@ -1200,15 +1519,15 @@ def stage_stars(
     protection_hash = bound_hash(current_lock_role)
     alpha_hash = bound_hash(current_alpha_role) if current_alpha_role is not None else None
     raw = _json_bytes(settings)
+    if len(raw) > MAX_STARS_REQUEST_BYTES:
+        raise ProjectError("Saved Stars settings exceed 65536 bytes")
+    schema = stars_record_schema(settings)
     (stage / "stars").mkdir()
     (stage / SETTINGS_ROLE).write_bytes(raw)
     return {
-        "schema_version": 2 if "authored" in settings else 1,
-        **(
-            {"pattern_initialized": _pattern_initialized(old, change)}
-            if "authored" in settings
-            else {}
-        ),
+        "schema_version": schema,
+        **({"pattern_initialized": _pattern_initialized(old, change)} if schema >= 2 else {}),
+        **({"appearance_profile": STARS_APPEARANCE_PROFILE} if schema == 3 else {}),
         "algorithm": algorithm,
         "developed_id": source["developed_id"],
         "width": size[0],
@@ -1218,6 +1537,14 @@ def stage_stars(
         "protection_sha256": protection_hash,
         "alpha_sha256": alpha_hash,
     }
+
+
+def _read_stars_plane(path: Path, size: tuple[int, int], *, alpha: bool) -> np.ndarray:
+    with open_mask_pixels(path) as raster:
+        modes = ("I;16", "I;16B", "I;16L") if alpha else ("L",)
+        if raster.size != size or raster.mode not in modes:
+            raise ProjectError("Invalid Stars native alpha or protection dimensions/precision")
+        return np.array(raster, dtype=np.uint16 if alpha else np.uint8)
 
 
 def saved_stars(
@@ -1252,17 +1579,13 @@ def saved_stars(
     if decode_peak + 2**20 > 512 * 2**20:
         raise ProjectError("Stars operand loading exceeds 512 MiB")
     if alpha16 is None:
-        with open_mask_pixels(revision_asset(project, directory, manifest, ALPHA_ROLE)) as raster:
-            if raster.size != size or raster.mode not in {"I;16", "I;16B", "I;16L"}:
-                raise ProjectError("Stars alpha operand must be grayscale16 PNG")
-            alpha16 = np.array(raster, dtype=np.uint16)
+        alpha16 = _read_stars_plane(
+            revision_asset(project, directory, manifest, ALPHA_ROLE), size, alpha=True
+        )
     if protection is None:
-        with open_mask_pixels(
-            revision_asset(project, directory, manifest, PROTECTION_ROLE)
-        ) as raster:
-            if raster.size != size or raster.mode != "L":
-                raise ProjectError("Invalid Stars native dimensions or protection precision")
-            protection = np.array(raster, dtype=np.uint8)
+        protection = _read_stars_plane(
+            revision_asset(project, directory, manifest, PROTECTION_ROLE), size, alpha=False
+        )
     return StarsOperands(
         settings,
         make_star_catalog(settings["seed"], size, algorithm=record["algorithm"]),

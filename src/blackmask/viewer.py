@@ -91,13 +91,20 @@ from .series_framing import (
     read_series_settings,
     save_series_settings,
 )
-from .stars import StarsOperands, StarViewport, default_stars_settings, validate_stars_settings
+from .stars import (
+    StarsOperands,
+    StarViewport,
+    default_stars_settings,
+    particles_active,
+    validate_stars_settings,
+)
 from .texture import TEXTURE_DEFAULTS, TEXTURE_PREFIX, parse_texture_json
 
 _PATTERN_PREVIEW_MAX_BYTES = 2 * 1024**3
 _SURFACE_IMPORT_PATH = "/api/surface-material-validate"
 _SURFACE_DISCARD_PATH = "/api/surface-material-discard"
 _FINISH_PREVIEW_PATH = "/api/result-finish-preview"
+_STAR_SELECTION_PATH = "/api/stars-point/select"
 _SURFACE_BODY_LIMIT = 12 * 2**20
 _FINISH_FIELDS = ("surface_texture", "film_grain")
 
@@ -221,6 +228,8 @@ class ReviewServer(ThreadingHTTPServer):
 
     @_validation_scope()
     def snapshot(self) -> dict[str, Any]:
+        from .effects import effects_stale
+
         # Capture action first: completion must never be paired with pre-action state.
         action = dict(self.action)
         # State pointers may advance during an active writer. Keep the established
@@ -421,6 +430,12 @@ class ReviewServer(ThreadingHTTPServer):
                         "background_light": manifest.get("background_light"),
                         "background_pattern": manifest.get("background_pattern"),
                         "stars": manifest.get("stars"),
+                        "stars_pickable": bool(
+                            manifest["final_acceptable"]
+                            and "stars" in manifest
+                            and particles_active(manifest["stars"]["settings"])
+                            and not effects_stale(manifest)
+                        ),
                         "rim_light": manifest.get("rim_light"),
                         "rim_area": read_rim_area(self.project, path, manifest)
                         if path.name == state["working_revision"] and "rim_light" in manifest
@@ -1244,6 +1259,148 @@ class ReviewServer(ThreadingHTTPServer):
                 "protected": protected,
                 "suggested_role": "foreground" if alpha and not protected else "background",
             }
+        finally:
+            self.framing_preview_lock.release()
+
+    @_validation_scope()
+    def select_star_point(self, data: Any) -> dict[str, Any]:
+        """Read a bounded page of the visible saved catalogue on the working Result."""
+        from .effects import effects_stale
+        from .presentations import member_placement_from_record
+        from .stars import (
+            MAX_STAR_SELECTION_OFFSET,
+            STARS_MAX_VISITS,
+            find_star_candidates,
+            star_selection_visits,
+            validate_star_points,
+        )
+        from .stars_store import current_stars_placement, saved_stars
+
+        if (
+            not isinstance(data, dict)
+            or set(data)
+            != {
+                "developed_id",
+                "revision",
+                "revision_manifest_sha256",
+                "inputs_digest",
+                "view",
+                "center_xy",
+                "visible_xyxy",
+                "screen_scale_xy",
+                "offset",
+            }
+            or any(
+                not isinstance(data[key], str) or re.fullmatch(r"[0-9a-f]{64}", data[key]) is None
+                for key in ("developed_id", "revision_manifest_sha256", "inputs_digest")
+            )
+            or not isinstance(data["view"], str)
+            or (data["view"] != "native" and re.fullmatch(r"[0-9a-f]{64}", data["view"]) is None)
+            or not isinstance(data["revision"], str)
+            or re.fullmatch(r"rev-[0-9]{3,}", data["revision"]) is None
+            or type(data["offset"]) is not int
+            or not 0 <= data["offset"] <= MAX_STAR_SELECTION_OFFSET
+        ):
+            raise ValueError("Invalid Stars selection request")
+        scale = data["screen_scale_xy"]
+        if (
+            type(scale) is not list
+            or len(scale) != 2
+            or any(type(value) not in (int, float) or not 1e-6 <= value <= 16384 for value in scale)
+        ):
+            raise ValueError("Invalid Stars selection display scale")
+        if not self.framing_preview_lock.acquire(blocking=False):
+            raise ProjectError("Stars lookup busy; try again")
+        try:
+            revision, developed = data["revision"], data["developed_id"]
+            paths = [
+                saved_asset(self.project, name)
+                for name in (
+                    "state.json",
+                    "source.json",
+                    f"revisions/{revision}/manifest.json",
+                )
+            ]
+            current, source_raw, raw = snapshot = tuple(path.read_bytes() for path in paths)
+            state, source, metadata = json.loads(current), json.loads(source_raw), json.loads(raw)
+            if (
+                revision != state["working_revision"]
+                or developed != state["developed_id"]
+                or developed != source["developed_id"]
+                or digest(raw) != data["revision_manifest_sha256"]
+                or operations.draft_digest(self.project) != data["inputs_digest"]
+            ):
+                raise ProjectError("Stale Stars selection; reload the working Result")
+            record = metadata.get("stars")
+            if not metadata["final_acceptable"] or effects_stale(metadata) or record is None:
+                raise ProjectError("Select star requires a working Result with current Stars")
+            size = source["metadata"]["width"], source["metadata"]["height"]
+            values = validate_stars_settings(record["settings"], size)
+            if not particles_active(values):
+                raise ProjectError("Select star requires visible saved Stars")
+            point = validate_star_points(
+                [{"id": "selection", "role": "background", "center_xy": data["center_xy"]}],
+                size,
+                saved=False,
+            )[0]
+            x, y = point["center_xy"]
+            placement = current_stars_placement(self.project, data["view"])
+            geometry = (
+                None if placement is None else member_placement_from_record(placement, developed)
+            )
+            width, height = size if geometry is None else geometry.output_dimensions_wh
+            dx, dy = (0, 0) if geometry is None else geometry.translation_xy
+            visible = data["visible_xyxy"]
+            if (
+                type(visible) is not list
+                or len(visible) != 4
+                or any(type(value) not in (int, float) for value in visible)
+                or not 0 <= visible[0] < visible[2] <= width
+                or not 0 <= visible[1] < visible[3] <= height
+            ):
+                raise ValueError("Invalid Stars selection visible bounds")
+            left, top, right, bottom = visible
+            if not (left <= x + dx < right and top <= y + dy < bottom):
+                raise ProjectError("Stars selection is outside the displayed Result")
+            pixels = size[0] * size[1]
+            work = star_selection_visits(values, size, record["algorithm"]) + (
+                pixels if geometry else 0
+            )
+            peak = (
+                max(
+                    pillow_mask_decode_bytes(size, "I;16"),
+                    2 * pixels + pillow_mask_decode_bytes(size, "L"),
+                    3 * pixels + (128 * size[0] if geometry else 0),
+                )
+                + 8 * 2**20
+            )
+            if work > STARS_MAX_VISITS or peak > 512 * 2**20:
+                raise ProjectError("Stars selection exceeds its work or memory budget")
+            manifest, checked = self._validated_revision(revision, developed)
+            if checked != raw:
+                raise ProjectError("Stale Stars selection revision")
+            operands = saved_stars(self.project, paths[-1].parent, manifest)
+            if operands is None:
+                raise ProjectError("Select star requires an active saved Result")
+            if geometry is not None:
+                geometry.layout(operands.alpha16)
+            matches = find_star_candidates(
+                operands,
+                (x, y),
+                (left - dx, top - dy, right - dx, bottom - dy),
+                (scale[0], scale[1]),
+                data["offset"],
+            )
+            if (
+                any(
+                    path.read_bytes() != before
+                    for path, before in zip(paths, snapshot, strict=True)
+                )
+                or operations.draft_digest(self.project) != data["inputs_digest"]
+                or current_stars_placement(self.project, data["view"]) != placement
+            ):
+                raise ProjectError("Stale Stars selection; reload the working Result")
+            return matches
         finally:
             self.framing_preview_lock.release()
 
@@ -2577,6 +2734,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             "/api/background-pattern-generate",
             "/api/background-pattern-preview",
             "/api/stars-point",
+            _STAR_SELECTION_PATH,
             _SURFACE_IMPORT_PATH,
             _SURFACE_DISCARD_PATH,
             _FINISH_PREVIEW_PATH,
@@ -2601,7 +2759,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             if not 0 < size <= (_SURFACE_BODY_LIMIT if importing else MAX_REQUEST_BYTES):
                 self.error(413, "Body too large or empty")
                 return
-            if self.path == "/api/stars-point" and size > 4096:
+            if self.path in {"/api/stars-point", _STAR_SELECTION_PATH} and size > 4096:
                 self.error(413, "Stars point preview body exceeds 4096 bytes")
                 return
             body = self.rfile.read(size)
@@ -2651,6 +2809,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
             elif self.path == "/api/stars-point":
                 result = self.server.preview_star_point(data)
                 self.reply(200, json.dumps(result, allow_nan=False).encode())
+            elif self.path == _STAR_SELECTION_PATH:
+                self.reply(200, _json_bytes(self.server.select_star_point(data)))
             elif self.path == "/api/appearance-recipe-create":
                 self.reply(
                     200,
@@ -2745,6 +2905,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
                     "/api/background-pattern-generate",
                     "/api/background-pattern-preview",
                     "/api/stars-point",
+                    _STAR_SELECTION_PATH,
                     _FINISH_PREVIEW_PATH,
                     _SURFACE_IMPORT_PATH,
                 }

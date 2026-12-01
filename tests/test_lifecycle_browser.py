@@ -756,6 +756,192 @@ def test_browser_stars_places_in_padding_and_petals_then_rerolls_and_exports(tmp
     (tmp_path / "stars-placement-browser-receipt.json").write_text(json.dumps(receipt, indent=2))
 
 
+def test_browser_selects_and_adjusts_one_generated_star_on_registered_result(tmp_path):
+    require_browser_lane()
+    from unittest.mock import patch
+
+    from playwright.sync_api import expect, sync_playwright
+    from test_matte_operations import StubSession
+    from test_member_presentations import write_placement
+    from test_operations import request
+    from test_stars_project import settings
+    from test_subject_stars import flower_alpha
+
+    from blackmask import operations
+    from blackmask.export import render_saved_result
+    from blackmask.presentations import read_member_placement, render_placed_result
+    from blackmask.project import digest
+
+    config_file, config, project, _ = imported_project(tmp_path)
+    flower = np.roll(flower_alpha((96, 64)), (4, -9), axis=(0, 1)) / 65535
+    with (
+        patch.object(operations, "VitMatteSession", StubSession),
+        patch.object(
+            StubSession, "predict", return_value=(flower, {"fixture": "asymmetric flower"})
+        ),
+    ):
+        base = operations.apply_operation(
+            project, request(project, kind="matte"), model_cache=tmp_path, storage_config=config
+        )
+    operations.accept_revision(project, base["revision"], storage_config=config)
+    developed = base["developed_id"]
+    original = operations.apply_operation(
+        project,
+        request(
+            project,
+            kind="effects",
+            scope_xyxy=[0, 0, 96, 64],
+            candidate_comparison=False,
+            stars={
+                "action": "edit",
+                "schema_version": 1,
+                "pattern": "new",
+                "view": "native",
+                "authored": [],
+                "settings": dict(settings(seed=157), star_count=3, amount=0.95),
+            },
+        ),
+        storage_config=config,
+    )
+    revision = original["revision"]
+    operations.accept_revision(project, revision, storage_config=config)
+    dimensions, translation = (1269, 309), (183, 71)
+    path = project / "revisions" / revision / "manifest.json"
+    write_placement(
+        project,
+        revision,
+        developed,
+        digest(path.read_bytes()),
+        output_dimensions_wh=dimensions,
+        translation_xy=translation,
+    )
+    _, plain = render_placed_result(project, base["revision"], read_member_placement(project))
+    unlit = Image.fromarray(plain)
+    unlit.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
+    evidence = {}
+
+    with (
+        sync_playwright() as playwright,
+        running_process(project, config_file, tmp_path) as server,
+        browser_session(playwright, server, tmp_path, "stars-appearance", evidence) as page,
+    ):
+        result = page.locator("#panel")
+        result.select_option("result")
+        ready(page)
+        select = page.get_by_role("button", name="Select star", exact=True)
+        expect(select).to_be_enabled()
+        with page.expect_response(lambda response: "/placed/" in response.url) as placed:
+            page.get_by_role("button", name="Open saved placement for Stars").click()
+        image = page.locator("#libraryPlacedImage")
+        page.wait_for_function(
+            "document.querySelector('#libraryPlacedImage').naturalWidth === 1200"
+        )
+        served = np.array(Image.open(BytesIO(placed.value.body())), dtype=np.int16)
+        delta = (served - np.asarray(unlit, dtype=np.int16)).max(axis=2)
+        row, col = np.unravel_index(delta.argmax(), delta.shape)
+        assert delta[row, col] > 8
+        image.evaluate("(image) => Object.assign(image.style, {width:'480px', height:'180px'})")
+        select.press("Enter")
+        image.scroll_into_view_if_needed()
+        box = image.bounding_box()
+        assert box
+        scale = min(box["width"] / served.shape[1], box["height"] / served.shape[0])
+        left = box["x"] + (box["width"] - served.shape[1] * scale) / 2
+        top = box["y"] + (box["height"] - served.shape[0] * scale) / 2
+        page.mouse.click(left + (col + 0.5) * scale, box["y"] + 5)
+        expect(page.locator("#starsSelectionStatus")).to_contain_text("Click or tap")
+        selector = lambda response: response.url.endswith("/api/stars-point/select")
+        with page.expect_response(selector) as picked:
+            page.mouse.click(left + (col + 0.5) * scale, top + (row + 0.5) * scale)
+        point = picked.value.json()["candidates"][0]
+        assert point["target"]["domain"] == "foreground"
+        assert (
+            abs((col + 0.5) * dimensions[0] / 1200 - translation[0] - point["center_xy"][0]) < 1.5
+        )
+        assert (
+            abs(
+                (row + 0.5) * dimensions[1] / served.shape[0]
+                - translation[1]
+                - point["center_xy"][1]
+            )
+            < 1.5
+        )
+        expect(page.locator("#starsPlacedMarkers span")).to_have_count(1)
+
+        x, y = (
+            page.get_by_label("Star X (native pixels)"),
+            page.get_by_label("Star Y (native pixels)"),
+        )
+        find = page.get_by_role("button", name="Find star near X/Y")
+        x.fill(str(point["center_xy"][0]))
+        y.fill(str(point["center_xy"][1]))
+        with page.expect_response(selector) as keyboard:
+            find.press("Enter")
+        assert keyboard.value.json()["candidates"][0]["target"] == point["target"]
+        size, warmth = (
+            page.get_by_label("Size (%)", exact=True),
+            page.get_by_label("Warmth (%)", exact=True),
+        )
+        expect(size).to_have_value("100")
+        expect(warmth).to_have_value("0")
+        size.press("Home")
+        for _ in range(25):
+            size.press("ArrowRight")
+        warmth.press("End")
+        expect(size).to_have_value("50")
+        adjusted = submit(page, "#starsApply", "effects", keyboard=True)
+        assert adjusted["stars"]["settings"]["appearance"]["overrides"] == [
+            {"target": point["target"], "size_percent": 50, "warmth_percent": 100},
+        ]
+        native = render_saved_result(project, adjusted["revision"], developed)
+        donor = render_saved_result(project, revision, developed)
+        px, py = map(int, point["center_xy"])
+        select_region = np.zeros(native.shape[:2], bool)
+        select_region[max(0, py - 3) : py + 4, max(0, px - 3) : px + 4] = True
+        np.testing.assert_array_equal(native[~select_region], donor[~select_region])
+        assert native[py, px, 2] < donor[py, px, 2]
+        assert adjusted["stars"]["alpha_sha256"] == original["stars"]["alpha_sha256"]
+
+        page.reload()
+        result.select_option("result")
+        ready(page)
+        page.locator("#zoom").fill("2")
+        x.fill(str(px + 0.5))
+        y.fill(str(py + 0.5))
+        held = []
+        page.route("**/api/stars-point/select", lambda route: held.append(route))
+        with page.expect_request(lambda req: req.url.endswith("/api/stars-point/select")):
+            find.press("Enter")
+        x.fill("1")
+        with page.expect_response(selector):
+            held[0].continue_()
+        page.unroute("**/api/stars-point/select")
+        expect(size).to_be_disabled()
+        page.locator("#fit").click()
+        ready(page)
+        x.fill("0.5")
+        y.fill("0.5")
+        find.press("Enter")
+        expect(page.locator("#starsSelectionStatus")).to_have_text("No star found nearby.")
+        x.fill(str(px + 0.5))
+        y.fill(str(py + 0.5))
+        find.press("Enter")
+        expect(size).to_have_value("50")
+        expect(warmth).to_have_value("100")
+        page.get_by_role("button", name="Reset selected star").press("Enter")
+        expect(size).to_have_value("100")
+        page.locator("#starsCandidate").check()
+        reset = submit(page, "#starsApply", "effects", keyboard=True)
+        assert reset["stars"]["settings"]["appearance"]["overrides"] == []
+        np.testing.assert_array_equal(
+            render_saved_result(project, reset["revision"], developed), donor
+        )
+        page.locator("#starsCompare").check()
+        ready(page)
+        expect(select).to_be_disabled()
+    (tmp_path / "stars-appearance-browser-receipt.json").write_text(json.dumps(evidence, indent=2))
+
+
 def test_browser_stars_keyboard_pointer_two_ovals_compare_and_reopen(tmp_path):
     require_browser_lane()
     from playwright.sync_api import expect, sync_playwright

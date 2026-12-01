@@ -93,6 +93,113 @@ def test_stars_point_suggestion_uses_bound_native_matte_and_placement(tmp_path):
         assert server.snapshot()["working_revision"] == row["revision"]
 
 
+def selection_request(snapshot, centre, *, view="native", bounds=None, scale=(1, 1), offset=0):
+    row = _row(snapshot, snapshot["working_revision"])
+    return {
+        "developed_id": snapshot["developed_id"],
+        "revision": row["revision"],
+        "revision_manifest_sha256": row["revision_manifest_sha256"],
+        "inputs_digest": snapshot["inputs_digest"],
+        "view": view,
+        "center_xy": list(centre),
+        "visible_xyxy": bounds or [0, 0, *snapshot["dimensions_wh"]],
+        "screen_scale_xy": list(scale),
+        "offset": offset,
+    }
+
+
+def test_star_selection_pages_dense_visible_candidates_in_stable_order(tmp_path):
+    from test_stars_lifecycle import stars_edit
+
+    from blackmask.stars import star_points
+    from blackmask.stars_store import saved_stars
+
+    project, _, base = fixture_project(tmp_path)
+    applied = operations.apply_operation(
+        project, stars_edit(project, dict(settings(seed=157), star_count=8192), [], pattern="new")
+    )
+    revision, developed = applied["revision"], base["developed_id"]
+    manifest = project_store.read_revision(project, revision, developed)
+    operands = saved_stars(project, project / "revisions" / revision, manifest)
+    first = next(star_points(operands))
+    assert first.glow
+    route = "/api/stars-point/select"
+    with running(project) as server:
+        initial = server.snapshot()
+        query = selection_request(initial, (first.x, first.y), scale=(2, 2))
+        status, body, _ = http(server, route, "POST", query)
+        assert status == 200, body
+        page = json.loads(body)
+        assert page["candidates"][0]["target"] == first.target.record()
+        assert len(page["candidates"]) == 12 and page["next_offset"] == 12
+        status, body, _ = http(server, route, "POST", dict(query, offset=page["next_offset"]))
+        assert status == 200
+        following = json.loads(body)
+        all_candidates = page["candidates"] + following["candidates"]
+        identities = [json.dumps(point["target"], sort_keys=True) for point in all_candidates]
+        assert len(identities) == len(set(identities))
+        for point in all_candidates:
+            x, y = map(int, point["center_xy"])
+            assert not operands.protection[y, x]
+            if point["target"]["domain"] != "foreground":
+                assert operands.alpha16[y, x] < 65535
+        assert http(server, route, "POST", dict(query, visible_xyxy=[0, 0, 1, 1]))[0] == 409
+        assert http(server, route, "POST", dict(query, inputs_digest="0" * 64))[0] == 409
+        assert http(server, route, "POST", dict(query, screen_scale_xy=[1, True]))[0] == 400
+        assert server.snapshot()["working_revision"] == revision
+
+
+def test_star_selection_uses_registered_padding_and_admits_before_decode(tmp_path, monkeypatch):
+    from test_member_presentations import write_placement
+    from test_stars_lifecycle import appearance_edit, per_star
+
+    from blackmask import stars
+
+    project, _, base = fixture_project(tmp_path)
+    origin = project / "revisions" / base["revision"] / "manifest.json"
+    write_placement(
+        project, base["revision"], base["developed_id"], project_store.digest(origin.read_bytes())
+    )
+    raw = json.loads((project / "member-placement.json").read_bytes())
+    view = project_store.digest(project_store._json_bytes(raw))
+    point = {"id": "padding", "role": "background", "center_xy": [-0.5, 0.5]}
+    appearance = per_star({"domain": "authored", "id": "padding"}, 150, 100)
+    changed = operations.apply_operation(
+        project,
+        appearance_edit(project, dict(settings(), star_count=0), [point], [appearance], view=view),
+    )
+    with running(project) as server:
+        initial = server.snapshot()
+        route = "/api/stars-point/select"
+        query = selection_request(
+            initial,
+            point["center_xy"],
+            view=view,
+            bounds=[0, 0, *raw["output_dimensions_wh"]],
+            scale=(12, 12),
+        )
+        status, body, _ = http(server, route, "POST", query)
+        assert status == 200, body
+        assert json.loads(body)["candidates"] == [
+            dict(appearance, center_xy=point["center_xy"], role="background")
+        ]
+        miss = selection_request(initial, (4.5, 2.5), scale=(50, 50))
+        status, body, _ = http(server, route, "POST", miss)
+        assert status == 200 and not json.loads(body)["candidates"]
+        with monkeypatch.context() as context:
+
+            def forbidden(*args):
+                pytest.fail(
+                    "selection reached revision/raster validation beyond its admitted visits"
+                )
+
+            context.setattr(stars, "STARS_MAX_VISITS", 24)
+            context.setattr(server, "_validated_revision", forbidden)
+            status, body, _ = http(server, route, "POST", query)
+        assert status == 409 and b"budget" in body
+        assert server.snapshot()["working_revision"] == changed["revision"]
+
+
 def test_padding_edit_tracks_which_working_matte_fits_the_placement(tmp_path):
     from test_matte_operations import approve, run_matte
     from test_member_presentations import write_placement

@@ -50,10 +50,211 @@ def stars_edit(project, config, authored, *, pattern="keep", view="native", cand
             "schema_version": 1,
             "pattern": pattern,
             "view": view,
-            "settings": {key: value for key, value in config.items() if key != "authored"},
+            "settings": {
+                key: value for key, value in config.items() if key not in {"authored", "appearance"}
+            },
             "authored": authored,
         },
     )
+
+
+def appearance_edit(project, config, authored, overrides, **options):
+    operation = stars_edit(project, config, authored, **options)
+    parent = project / "revisions" / operation["base_revision"] / "manifest.json"
+    operation["stars"].update(
+        schema_version=2,
+        donor_manifest_sha256=digest(parent.read_bytes()),
+        appearance={"profile_version": 1, "overrides": overrides},
+    )
+    return operation
+
+
+def per_star(target, size=50, warmth=65):
+    return {"target": target, "size_percent": size, "warmth_percent": warmth}
+
+
+@pytest.mark.parametrize("generator", ["legacy", "subject", "varied"])
+def test_single_star_edit_keeps_generator_and_reopens_through_cli(tmp_path, monkeypatch, generator):
+    from test_stars_delivery import historical_stars
+
+    from blackmask.stars import star_points
+    from blackmask.stars_store import saved_stars
+
+    if generator == "legacy":
+        project, _ = historical_stars(tmp_path)
+        state = read_project(project)
+        donor = read_revision(project, state["working_revision"], state["developed_id"])
+    else:
+        project, _, _ = fixture_project(tmp_path)
+        config = dict(settings(), star_count=30)
+        donor = operations.apply_operation(
+            project,
+            stars_request(project, config)
+            if generator == "subject"
+            else stars_edit(project, config, [], pattern="new"),
+        )
+    developed = donor["developed_id"]
+    revision = donor["revision"]
+    donor = read_revision(project, revision, developed)
+    directory = project / "revisions" / revision
+    saved = saved_stars(project, directory, donor)
+    points = list(star_points(saved))
+    point = next(
+        point
+        for point in points
+        if point.glow
+        or (
+            saved.alpha16[int(point.y), int(point.x)] == 0
+            and not saved.protection[int(point.y), int(point.x)]
+        )
+    )
+    target = {"domain": point.target.domain, "index": point.target.key}
+    if point.target.anchor_xy is not None:
+        target["anchor_xy"] = list(point.target.anchor_xy)
+    adjustment = per_star(target)
+    operation = appearance_edit(project, saved.settings, [], [adjustment])
+    request_path = tmp_path / "appearance.json"
+    request_path.write_bytes(_json_bytes(operation))
+    monkeypatch.setattr(
+        sys, "argv", ["blackmask", "run", str(project), "--request", str(request_path)]
+    )
+    assert main() == 0
+    state = read_project(project)
+    updated = read_revision(project, state["working_revision"], developed)
+    record = updated["stars"]
+    assert record["schema_version"] == 3 and not record["settings"]["authored"]
+    assert record["algorithm"] == donor["stars"]["algorithm"]
+    assert record["settings"]["seed"] == saved.settings["seed"]
+    assert record["settings"]["appearance"]["overrides"] == [adjustment]
+    new_dir = project / "revisions" / updated["revision"]
+    assert [p.target for p in star_points(saved_stars(project, new_dir, updated))] == [
+        p.target for p in points
+    ]
+    muted = operations.apply_operation(project, stars_request(project, disable=True))
+    assert muted["stars"]["settings"] == dict(record["settings"], enabled=False)
+    assert muted["stars"]["appearance_profile"] == record["appearance_profile"]
+    legacy_config = {key: value for key, value in saved.settings.items() if key != "authored"}
+    for old in (stars_request(project, legacy_config), stars_edit(project, saved.settings, [])):
+        with pytest.raises(ProjectError, match="appearance"):
+            operations.apply_operation(project, old)
+    operations.restore_revision(project, updated["revision"], replace_drafts=True)
+    assert read_project(project)["working_revision"] == updated["revision"]
+    reset = operations.apply_operation(
+        project, appearance_edit(project, saved.settings, [], [per_star(target, 100, 0)])
+    )
+    assert reset["stars"]["settings"]["appearance"]["overrides"] == []
+    effective = tomllib.loads(
+        (project / "revisions" / reset["revision"] / "recipe.toml").read_text()
+    )
+    assert (
+        stars_settings_from_recipe(effective["stars"], saved.native_size_wh)
+        == reset["stars"]["settings"]
+    )
+
+
+def test_foreground_appearance_rejects_swapped_valid_anchors_on_write_and_reopen(tmp_path):
+    from test_stars_project import SETTINGS, edit_file, save_manifest, write_recipe
+
+    from blackmask.project import _validation_scope
+    from blackmask.stars import star_points
+    from blackmask.stars_store import saved_stars
+
+    project, _, _ = fixture_project(tmp_path)
+    config = dict(settings(seed=157), star_count=12)
+    donor = operations.apply_operation(project, stars_edit(project, config, [], pattern="new"))
+    donor = read_revision(project, donor["revision"], donor["developed_id"])
+    donor_dir = project / "revisions" / donor["revision"]
+    first, second, *_ = star_points(saved_stars(project, donor_dir, donor))
+    assert first.glow and second.glow
+    correct = [
+        {"domain": "foreground", "index": p.target.key, "anchor_xy": list(p.target.anchor_xy)}
+        for p in (first, second)
+    ]
+    swapped = [
+        dict(correct[0], anchor_xy=correct[1]["anchor_xy"]),
+        dict(correct[1], anchor_xy=correct[0]["anchor_xy"]),
+    ]
+    state = (project / "state.json").read_bytes()
+    revisions = set((project / "revisions").iterdir())
+    for bad in (swapped, [{"domain": "base", "index": 0}]):
+        operation = appearance_edit(project, config, [], [per_star(target) for target in bad])
+        with pytest.raises(ProjectError, match="Stars.*target"):
+            operations.apply_operation(project, operation)
+        assert (project / "state.json").read_bytes() == state
+        assert set((project / "revisions").iterdir()) == revisions
+    operation = appearance_edit(project, config, [], [per_star(target) for target in correct])
+    operation["stars"]["donor_manifest_sha256"] = "0" * 64
+    with pytest.raises(ProjectError, match="Stars.*donor"):
+        operations.apply_operation(project, operation)
+    updated = operations.apply_operation(
+        project, appearance_edit(project, config, [], [per_star(target) for target in correct])
+    )
+    folder = project / "revisions" / updated["revision"]
+    manifest = read_revision(project, updated["revision"], donor["developed_id"])
+    with _validation_scope():
+        read_revision(project, updated["revision"], donor["developed_id"])
+        forged = {"profile_version": 1, "overrides": [per_star(target) for target in swapped]}
+        manifest["stars"]["settings"]["appearance"] = forged
+        raw = _json_bytes(manifest["stars"]["settings"])
+        edit_file(folder, manifest, SETTINGS, raw)
+        manifest["stars"]["settings_sha256"] = digest(raw)
+        write_recipe(folder, manifest, manifest["stars"]["settings"])
+        retained = json.loads((folder / "request.json").read_bytes())
+        retained["stars"]["appearance"] = forged
+        manifest["effects_reuse"]["request"]["stars"]["appearance"] = forged
+        edit_file(folder, manifest, "request.json", _json_bytes(retained))
+        save_manifest(folder, manifest)
+        with pytest.raises(ProjectError, match="Stars.*target"):
+            read_revision(project, updated["revision"], donor["developed_id"])
+    with pytest.raises(ProjectError, match="Stars.*target"):
+        read_revision(project, updated["revision"], donor["developed_id"])
+
+
+def test_dormant_appearance_and_new_pattern_preserve_surviving_authored_ids(tmp_path):
+    from blackmask.export import render_saved_result
+    from blackmask.stars import star_points
+    from blackmask.stars_store import saved_stars
+
+    project, _, base = fixture_project(tmp_path)
+    developed = base["developed_id"]
+    config = dict(settings(seed=157), star_count=12)
+    point = {"id": "accent", "center_xy": [1.5, 1.5], "role": "background"}
+    donor = operations.apply_operation(project, stars_edit(project, config, [point], pattern="new"))
+    folder = project / "revisions" / donor["revision"]
+    verified = read_revision(project, donor["revision"], developed)
+    target = next(star_points(saved_stars(project, folder, verified))).target.record()
+    automatic, authored = per_star(target), per_star({"domain": "authored", "id": "accent"})
+    adjusted = operations.apply_operation(
+        project, appearance_edit(project, config, [point], [automatic, authored])
+    )
+    disabled_count = operations.apply_operation(
+        project,
+        appearance_edit(project, dict(config, star_count=0), [point], [automatic, authored]),
+    )
+    assert disabled_count["stars"]["settings"]["appearance"]["overrides"] == [authored, automatic]
+    with pytest.raises(ProjectError, match="active saved pattern"):
+        operations.apply_operation(
+            project, appearance_edit(project, config, [point], [per_star(target, 75), authored])
+        )
+    visible = operations.apply_operation(
+        project, appearance_edit(project, config, [point], [automatic, authored])
+    )
+    np.testing.assert_array_equal(
+        render_saved_result(project, visible["revision"], developed),
+        render_saved_result(project, adjusted["revision"], developed),
+    )
+    next_config = dict(config, seed=158)
+    with pytest.raises(ProjectError, match="new Stars pattern"):
+        operations.apply_operation(
+            project,
+            appearance_edit(project, next_config, [point], [automatic, authored], pattern="new"),
+        )
+    rerolled = operations.apply_operation(
+        project, appearance_edit(project, next_config, [point], [], pattern="new")
+    )
+    assert rerolled["stars"]["settings"]["appearance"]["overrides"] == [authored]
+    removed = operations.apply_operation(project, appearance_edit(project, next_config, [], []))
+    assert removed["stars"]["settings"]["appearance"]["overrides"] == []
 
 
 @pytest.mark.parametrize("historical", [False, True])
@@ -349,15 +550,24 @@ def test_stars_toml_apply_matte_restore_publication(tmp_path, enabled, lift, sha
     assert (project / "recipe.toml").read_bytes() == pending
 
 
-@pytest.mark.parametrize("authored", [False, True])
+@pytest.mark.parametrize("authored", [False, True, "appearance"])
 def test_prepare_matte_repair_rebind_saved_stars(tmp_path, authored):
     project, _, base = fixture_project(tmp_path)
     config = settings(lift=True)
     point = {"id": "later-protected", "center_xy": [2.5, 0.5], "role": "foreground"}
     update = (
-        stars_edit(project, dict(config, star_count=0), [point])
-        if authored
-        else stars_request(project, config)
+        appearance_edit(
+            project,
+            dict(config, star_count=0),
+            [point],
+            [per_star({"domain": "authored", "id": point["id"]}, 150, 80)],
+        )
+        if authored == "appearance"
+        else (
+            stars_edit(project, dict(config, star_count=0), [point])
+            if authored
+            else stars_request(project, config)
+        )
     )
     applied = operations.apply_operation(project, update)
     pending = pending_recipe(project, stars=stars_settings_to_recipe(settings(seed=58, shade=True)))

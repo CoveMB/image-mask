@@ -154,6 +154,313 @@ def flower_alpha(size):
     return np.rint(np.clip(edge * height + 0.5, 0, 1) * 65535).astype(np.uint16)
 
 
+def test_varied_points_keep_native_slot_and_anchor_identity():
+    size = (768, 512)
+    value = settings(seed=157, star_count=8, depth={"amount": 0.5, "placement": "both"})
+    algorithm = stars.VARIED_STARS_ALGORITHM
+    catalog = stars.make_star_catalog(157, size, algorithm=algorithm)
+    alpha = flower_alpha(size)
+    lock = np.zeros_like(alpha, bool)
+    operand = stars.StarsOperands(value, catalog, size, alpha, lock, algorithm=algorithm)
+    points = list(stars.star_points(operand))
+    assert [point.target.domain for point in points] == (
+        ["foreground"] * 3 + ["base"] * 5 + ["near"] * 4 + ["far"] * 12
+    )
+    for slot, point in enumerate(points[:3]):
+        assert point.target == stars.StarTarget("foreground", slot, (int(point.x), int(point.y)))
+        assert point.x % 1 == point.y % 1 == 0.5
+        colour = np.array([18000, 23000, 35000], np.uint16)
+        result = np.broadcast_to(colour, (1, 1, 3)).copy()
+        view = stars.StarViewport((1, 1), (int(point.x), int(point.y)), (1, 1))
+        stars.blend_stars_into_result(result, operand, view)
+        assert (result[0, 0] > colour).all()
+    assert list(stars.star_points(operand.crop(10, 20, 30, 40))) == points
+
+    shorter = stars.StarsOperands(
+        dict(value, star_count=5, depth={"amount": 0.5, "placement": "far"}),
+        catalog,
+        size,
+        alpha,
+        lock,
+        algorithm=algorithm,
+    )
+    assert [(p.target, p.x, p.y) for p in stars.star_points(shorter)] == [
+        (p.target, p.x, p.y) for p in points[:5] + points[-12:]
+    ]
+    first = points[0]
+    lock[int(first.y), int(first.x)] = True
+    assert first.target not in {point.target for point in stars.star_points(operand)}
+    clear = stars.StarsOperands(
+        value, catalog, size, np.zeros_like(alpha), lock, algorithm=algorithm
+    )
+    assert next(stars.star_points(clear)).target == stars.StarTarget("base", 0)
+    lock[int(first.y), int(first.x)] = False
+    assert next(stars.star_points(operand)).target == first.target
+
+
+def test_authored_target_survives_move_into_registered_padding():
+    size = (48, 50)
+    catalog = stars.make_star_catalog(1, size)
+    alpha = np.zeros(size[::-1], np.uint16)
+    native = {"id": "my-star", "center_xy": [1.0, 8.0], "role": "background", "profile_version": 1}
+    padding = dict(
+        native,
+        center_xy=[-2.5, 7.5],
+        placement={
+            "sha256": "0" * 64,
+            "output_dimensions_wh": [64, 64],
+            "translation_xy": [10, 2],
+        },
+    )
+    for record in (native, padding):
+        operand = stars.StarsOperands(
+            settings(star_count=0, authored=[record]), catalog, size, alpha, alpha.astype(bool)
+        )
+        (point,) = stars.star_points(operand)
+        assert point.target == stars.StarTarget("authored", "my-star")
+        assert [point.x, point.y] == record["center_xy"]
+
+
+def test_halving_one_foreground_glow_narrows_its_optics_and_preserves_siblings():
+    size = (1024, 1024)
+    value = settings(seed=157, star_count=24, amount=0.75)
+    algorithm = stars.VARIED_STARS_ALGORITHM
+    catalog = stars.make_star_catalog(157, size, algorithm=algorithm)
+    alpha = flower_alpha(size)
+    lock = np.zeros_like(alpha, bool)
+    original = stars.StarsOperands(value, catalog, size, alpha, lock, algorithm=algorithm)
+    first, second, third, *_ = stars.star_points(original)
+    assert first.glow and second.glow and third.glow
+    x, y = int(first.x), int(first.y)
+    lock[y + 2, x + 1] = True
+    assert next(stars.star_points(original)).target == first.target
+    override = {"target": first.target.record(), "size_percent": 50, "warmth_percent": 0}
+    adjusted = dict(value, authored=[], appearance={"profile_version": 1, "overrides": [override]})
+    narrower = stars.StarsOperands(adjusted, catalog, size, alpha, lock, algorithm=algorithm)
+    source = np.broadcast_to(np.array([18500, 31000, 42000], np.uint16), (*size[::-1], 3)).copy()
+    native = original.native_viewport()
+    before = stars.blend_stars_into_result(source.copy(), original, native)
+    after = stars.blend_stars_into_result(source.copy(), narrower, native)
+    assert np.any(after != before)
+    outside = np.ones_like(alpha, bool)
+    outside[y - 34 : y + 35, x - 34 : x + 35] = False
+    np.testing.assert_array_equal(after[outside], before[outside])
+    np.testing.assert_array_equal(after[lock], source[lock])
+    for p in (second, third):
+        sx, sy = int(p.x), int(p.y)
+        np.testing.assert_array_equal(
+            after[sy - 3 : sy + 4, sx - 3 : sx + 4], before[sy - 3 : sy + 4, sx - 3 : sx + 4]
+        )
+    crop = narrower.crop(x - 10, y - 10, x + 11, y + 11)
+    np.testing.assert_array_equal(
+        stars.blend_stars_into_result(
+            source[y - 10 : y + 11, x - 10 : x + 11].copy(), crop, crop.native_viewport()
+        ),
+        after[y - 10 : y + 11, x - 10 : x + 11],
+    )
+    reset = stars.StarsOperands(
+        dict(
+            adjusted,
+            appearance={"profile_version": 1, "overrides": [dict(override, size_percent=100)]},
+        ),
+        catalog,
+        size,
+        alpha,
+        lock,
+        algorithm=algorithm,
+    )
+    np.testing.assert_array_equal(
+        stars.blend_stars_into_result(source.copy(), reset, native), before
+    )
+
+    step = 0.05
+    fine = stars.StarViewport((1401, 1), (first.x - 700.5 * step, first.y - step / 2), (step, step))
+    half_widths = []
+    for operand in (original, narrower):
+        row = stars.blend_stars_into_result(np.zeros((1, 1401, 3), np.uint16), operand, fine)[
+            0, :, 0
+        ]
+        emission = np.array([_linear(float(sample) / 65535) for sample in row])
+        assert emission.argmax() == 700
+        half_widths.append(np.count_nonzero(emission >= emission.max() / 2) * step)
+    assert half_widths[1] == pytest.approx(half_widths[0] / 2, abs=2 * step)
+    assert np.any(before[y, x + 20] > after[y, x + 20])
+    np.testing.assert_array_equal(after[y, x + 20], source[y, x + 20])
+
+
+@pytest.mark.parametrize("warmth", [0, 50, 100])
+@pytest.mark.parametrize("incoming", [(23000, 23000, 23000), (18500, 31000, 42000)])
+def test_each_star_screens_its_own_linear_emission_with_partial_alpha(warmth, incoming):
+    size = (128, 128)
+    xy = (64.5, 64.5)
+    alpha = np.full(size[::-1], 32768, np.uint16)
+    lock = np.zeros_like(alpha, bool)
+    lock[64, 65] = True
+    points = [
+        {"id": "glow", "center_xy": list(xy), "role": "foreground", "profile_version": 1},
+        {"id": "rear", "center_xy": list(xy), "role": "background", "profile_version": 1},
+    ]
+    value = settings(
+        star_count=0,
+        amount=1,
+        authored=points,
+        appearance={
+            "profile_version": 1,
+            "overrides": [
+                {
+                    "target": {"domain": "authored", "id": "glow"},
+                    "size_percent": 100,
+                    "warmth_percent": warmth,
+                },
+                {
+                    "target": {"domain": "authored", "id": "rear"},
+                    "size_percent": 100,
+                    "warmth_percent": 20,
+                },
+            ],
+        },
+    )
+    operand = stars.StarsOperands(value, stars.make_star_catalog(1, size), size, alpha, lock)
+    native = np.full((3, 4, 3), incoming, np.uint16)
+    view = stars.StarViewport((4, 3), (63, 63), (1, 1))
+    actual = stars.blend_stars_into_result(native.copy(), operand, view)
+
+    def mass(x, y, sigma):
+        return integral(x, x + 1, xy[0], sigma, 128) * integral(y, y + 1, xy[1], sigma, 128)
+
+    for row, col in np.ndindex(native.shape[:2]):
+        x, y = col + 63, row + 63
+        if lock[y, x]:
+            np.testing.assert_array_equal(actual[row, col], incoming)
+            continue
+
+        front = 0.92 * (0.56 * mass(x, y, 0.35) + 0.44 * mass(x, y, 1.4))
+        rear = 0.84 * mass(x, y, 0.11875) * (1 - 32768 / 65535)
+        t = warmth / 100
+        expected = []
+        for sample, f, r in zip(
+            incoming, (1, 1 - 0.18 * t, 1 - 0.78 * t), (1, 0.964, 0.844), strict=True
+        ):
+            base = _linear(sample / 65535)
+            emission = 1 - (1 - front * f) * (1 - rear * r)
+            expected.append(round(65535 * _srgb(base + (1 - base) * emission)))
+        np.testing.assert_array_equal(actual[row, col], expected)
+
+
+@pytest.mark.parametrize("size_percent", [25, 200])
+def test_foreground_admission_covers_the_edited_and_relocated_default_glow(
+    monkeypatch, size_percent
+):
+    size = (1024, 1024)
+    value = settings(seed=157, star_count=1, amount=0.85, authored=[])
+    algorithm = stars.VARIED_STARS_ALGORITHM
+    catalog = stars.make_star_catalog(value["seed"], size, algorithm=algorithm)
+    lock = np.zeros(size[::-1], bool)
+    alpha, relocated = np.zeros(size[::-1], np.uint16), np.zeros(size[::-1], np.uint16)
+    alpha[450, 400] = relocated[450, 420] = 65535
+    target = {"domain": "foreground", "index": 0, "anchor_xy": [400, 450]}
+    edited = dict(
+        value,
+        appearance={
+            "profile_version": 1,
+            "overrides": [
+                {"target": target, "size_percent": size_percent, "warmth_percent": 85},
+            ],
+        },
+    )
+    view = stars.StarViewport((180, 180), (330, 375), (1, 1))
+    estimate = stars.estimate_stars_resources(edited, size, view, algorithm=algorithm)
+    profile_visits = 0
+    component = stars._component_mean
+
+    def observed(point, x_edges, y_edges, *args):
+        nonlocal profile_visits
+        profile_visits += (len(x_edges) - 1) * (len(y_edges) - 1)
+        return component(point, x_edges, y_edges, *args)
+
+    monkeypatch.setattr(stars, "_component_mean", observed)
+    output = np.zeros((180, 180, 3), np.uint16)
+    for mask in (alpha, relocated):
+        profile_visits = 0
+        operand = stars.StarsOperands(edited, catalog, size, mask, lock, algorithm=algorithm)
+        rendered = stars.blend_stars_into_result(output.copy(), operand, view)
+        assert 0 < profile_visits <= estimate.profile_visits
+        assert np.any(rendered)
+        if mask is relocated:
+            original = stars.StarsOperands(value, catalog, size, mask, lock, algorithm=algorithm)
+            np.testing.assert_array_equal(
+                stars.blend_stars_into_result(output.copy(), original, view), rendered
+            )
+
+
+def test_dense_field_reserves_rgb_scratch_for_a_single_warm_particle():
+    size = (800, 600)
+    algorithm = stars.VARIED_STARS_ALGORITHM
+    value = settings(star_count=8192, authored=[])
+    view = stars.StarViewport(size, (0, 0), (1, 1))
+    neutral = stars.estimate_stars_resources(value, size, view, algorithm=algorithm)
+    warm = dict(
+        value,
+        appearance={
+            "profile_version": 1,
+            "overrides": [
+                {
+                    "target": {"domain": "base", "index": 22},
+                    "size_percent": 100,
+                    "warmth_percent": 70,
+                },
+            ],
+        },
+    )
+    tinted = stars.estimate_stars_resources(warm, size, view, algorithm=algorithm)
+    assert neutral.total_visits == tinted.total_visits < stars.STARS_MAX_VISITS
+    assert neutral.peak_extra_bytes < tinted.peak_extra_bytes < 512 * 2**20
+    remaining = 512 * 2**20 - neutral.peak_extra_bytes
+    stars.estimate_stars_resources(
+        value, size, view, algorithm=algorithm, additional_native_bytes=remaining
+    )
+    with pytest.raises(ProjectError, match="512 MiB"):
+        stars.estimate_stars_resources(
+            warm, size, view, algorithm=algorithm, additional_native_bytes=remaining
+        )
+
+
+def test_enlarged_legacy_ray_projects_its_optical_width():
+    size = (512, 512)
+    catalog = stars.make_star_catalog(1, size)
+    alpha = np.zeros(size[::-1], np.uint16)
+    before = settings(star_count=1, amount=1)
+    after = dict(
+        before,
+        authored=[],
+        appearance={
+            "profile_version": 1,
+            "overrides": [
+                {
+                    "target": {"domain": "base", "index": 0},
+                    "size_percent": 200,
+                    "warmth_percent": 0,
+                },
+            ],
+        },
+    )
+    operand = stars.StarsOperands(before, catalog, size, alpha, alpha.astype(bool))
+    x, y, s = (float(field[0]) for field in (catalog.base.x, catalog.base.y, catalog.base.sigma))
+    origin, step = (x + 11 * s, y - 0.05 * s), 0.1 * s
+    viewport = stars.StarViewport((1, 1), origin, (step, step))
+    assert not stars.blend_stars_into_result(
+        np.zeros((1, 1, 3), np.uint16), operand, viewport
+    ).any()
+    edited = stars.StarsOperands(after, catalog, size, alpha, operand.protection)
+    actual = stars.blend_stars_into_result(np.zeros((1, 1, 3), np.uint16), edited, viewport)
+    mass = integral(origin[0], origin[0] + step, x, 6 * s, size[0]) * integral(
+        origin[1], origin[1] + step, y, 0.32 * s, size[1]
+    )
+    expected = round(_srgb(0.1 * catalog.base.intrinsic[0] * mass / step**2) * 65535)
+    assert expected > 0
+    np.testing.assert_array_equal(actual[0, 0], [expected] * 3)
+
+
 @pytest.mark.parametrize("seed", [17, 157, 492])
 def test_default_depth_glows_have_separated_supported_centres(seed):
     from blackmask.stars_subject import foreground_star_centres
