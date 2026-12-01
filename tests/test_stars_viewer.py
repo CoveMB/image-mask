@@ -54,6 +54,44 @@ def test_snapshot_apply_receipt_and_reopen(tmp_path):
         assert _row(reopened.snapshot(), receipt["revision"]) == saved
 
 
+def test_stars_point_suggestion_uses_bound_native_matte_and_placement(tmp_path):
+    from test_member_presentations import write_placement
+
+    project, _, base = fixture_project(tmp_path)
+    with running(project) as server:
+        initial = server.snapshot()
+        row = _row(initial, base["revision"])
+        request = {
+            "developed_id": initial["developed_id"],
+            "revision": row["revision"],
+            "revision_manifest_sha256": row["revision_manifest_sha256"],
+            "center_xy": [3.5, 1.5],
+            "view": "native",
+        }
+        status, data, _ = http(server, "/api/stars-point", "POST", request)
+        assert status == 200 and json.loads(data)["suggested_role"] == "foreground"
+        request["center_xy"] = [0.5, 1.5]
+        status, data, _ = http(server, "/api/stars-point", "POST", request)
+        assert status == 200 and json.loads(data)["suggested_role"] == "background"
+        request["center_xy"] = [-0.5, 1.5]
+        assert http(server, "/api/stars-point", "POST", request)[0] == 409
+        write_placement(
+            project, row["revision"], initial["developed_id"], row["revision_manifest_sha256"]
+        )
+        request["view"] = server.snapshot()["stars_placement"]["sha256"]
+        status, data, _ = http(server, "/api/stars-point", "POST", request)
+        assert status == 200 and json.loads(data)["padding"]
+        write_placement(
+            project,
+            row["revision"],
+            initial["developed_id"],
+            row["revision_manifest_sha256"],
+            translation_xy=(1, 1),
+        )
+        assert http(server, "/api/stars-point", "POST", request)[0] == 409
+        assert server.snapshot()["working_revision"] == row["revision"]
+
+
 def test_stars_relief_depth_compare_modes(tmp_path):
     project, _, base = fixture_project(tmp_path, np.full((64, 96, 3), 24000, np.uint16))
     config = settings(lift=True)
@@ -161,6 +199,44 @@ async function complete(settings, changes={}) {
   await refresh();return row;
 }
 """
+
+
+def test_new_automatic_seed_survives_failure_and_combines_with_authored_draft():
+    run_page(
+        STARS_PAGE
+        + r"""
+const draws = [];
+Object.defineProperty(globalThis, 'crypto', {value:{
+ getRandomValues(values){ draws.push(values.length); values[0]=24681012; return values; },
+ randomUUID(){return '1'.repeat(32);}
+}});
+const starsFetch = fetch;
+globalThis.fetch = async(path, options) => path==='/api/stars-point'
+ ? {ok:true,json:async()=>({suggested_role:'foreground',alpha:16384,protected:false,padding:false})}
+ : starsFetch(path, options);
+await ready();
+$('panel').value='result'; await $('panel').onchange();
+await $('starsAddPoint').onclick();
+assert.equal($('starsPointX').value,'');
+$('starsPointX').value='33.25'; $('starsPointY').value='21.5';
+await $('starsSetPoint').onclick();
+assert.equal($('starsCount').value,'0');
+assert.deepEqual(draws, []);
+edit('starsCount',128);
+assert.equal($('starsSeed').value,'24681012');
+await $('starsApply').onclick();
+const first = posts.at(-1).stars;
+assert.equal(first.action,'edit');assert.equal(first.pattern,'new');
+assert.equal(first.settings.seed,24681012);
+assert.deepEqual(first.authored.map(({center_xy, role})=>({center_xy, role})), [
+ {center_xy:[33.25,21.5],role:'foreground'}
+]);
+servedState.action={running:false,name:'effects',error:'synthetic test failure',result:null};
+await refresh(); await $('starsApply').onclick();
+assert.deepEqual(posts.at(-1).stars, first);
+assert.deepEqual(draws,[1]);
+"""
+    )
 
 
 def test_snapshot_apply_receipt_and_later_edits():

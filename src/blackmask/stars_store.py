@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import chain
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 import numpy as np
 
@@ -51,6 +51,9 @@ from .stars import (
     validate_stars_algorithm,
     validate_stars_settings,
 )
+
+if TYPE_CHECKING:
+    from .presentations import Placement
 
 MAX_STARS_REQUEST_BYTES = 65_536
 SETTINGS_ROLE = "stars/settings.json"
@@ -173,6 +176,32 @@ def current_stars_placement(project: Path, view: str) -> dict[str, Any] | None:
     return registered[1]
 
 
+def star_position_in_view(
+    centre: Pair, size: tuple[int, int], geometry: "Placement | None"
+) -> bool:
+    """Validate a centre in its selected view and report whether it is in the capture."""
+    x, y = centre
+    native = star_in_native(centre, size)
+    if geometry is None:
+        if not native:
+            raise ProjectError("Stars point is outside the native Result without placement")
+    else:
+        dx, dy = geometry.translation_xy
+        if not star_in_native((x + dx, y + dy), geometry.output_dimensions_wh):
+            raise ProjectError("Stars point is outside the selected placement")
+    return native
+
+
+def _pattern_initialized(donor: dict[str, Any] | None, change: dict[str, Any] | None) -> bool:
+    if donor is not None and donor.get("pattern_initialized", True):
+        return True
+    if change is not None and change["action"] == "edit":
+        return change["pattern"] == "new" or bool(
+            change["settings"]["enabled"] and change["settings"]["star_count"]
+        )
+    return False
+
+
 def effective_stars_edit(
     change: dict[str, Any],
     donor: dict[str, Any] | None,
@@ -197,15 +226,10 @@ def effective_stars_edit(
             points.append(old)
             continue
         x, y = draft["center_xy"]
-        native = star_in_native((x, y), size)
+        native = star_position_in_view((x, y), size, geometry)
         point = dict(draft, profile_version=1)
-        if geometry is not None:
-            dx, dy = geometry.translation_xy
-            if not star_in_native((x + dx, y + dy), geometry.output_dimensions_wh):
-                raise ProjectError("Stars point is outside the selected placement")
         if not native:
-            if geometry is None:
-                raise ProjectError("Stars point is outside the native Result without placement")
+            assert geometry is not None
             if draft["role"] != "background":
                 raise ProjectError("Stars foreground points require native subject support")
             point["placement"] = {
@@ -545,7 +569,12 @@ def _record_settings(
     record = manifest["stars"]
     if (
         not isinstance(record, dict)
-        or set(record) != _RECORD_FIELDS
+        or set(record)
+        != (
+            _RECORD_FIELDS | {"pattern_initialized"}
+            if record.get("schema_version") == 2
+            else _RECORD_FIELDS
+        )
         or type(record["schema_version"]) is not int
         or record["schema_version"] not in (1, 2)
         or record["developed_id"] != manifest["developed_id"]
@@ -557,8 +586,10 @@ def _record_settings(
         raise ProjectError("Invalid saved Stars identity, dimensions, algorithm or schema")
     algorithm = validate_stars_algorithm(record["algorithm"])
     settings = validate_stars_settings(record["settings"], size)
-    if record["schema_version"] != (2 if "authored" in settings else 1) or (
-        algorithm == VARIED_STARS_ALGORITHM and record["schema_version"] != 2
+    if (
+        record["schema_version"] != (2 if "authored" in settings else 1)
+        or (algorithm == VARIED_STARS_ALGORITHM and record["schema_version"] != 2)
+        or (record["schema_version"] == 2 and type(record["pattern_initialized"]) is not bool)
     ):
         raise ProjectError("Invalid saved Stars algorithm or authored schema")
     raw = read_stars_request_bytes(revision_asset(project, directory, manifest, SETTINGS_ROLE))
@@ -875,6 +906,10 @@ def _validate_algorithm_edge(
         )
     execution = reuse.get("execution")
     authored = record.get("schema_version") == 2
+    if authored and record["pattern_initialized"] != _pattern_initialized(
+        donor.get("stars"), change
+    ):
+        raise ProjectError("Saved Stars seed initialization differs from the bound edit")
     if (
         execution is not None
         and algorithm is not None
@@ -1109,6 +1144,11 @@ def stage_stars(
     (stage / SETTINGS_ROLE).write_bytes(raw)
     return {
         "schema_version": 2 if "authored" in settings else 1,
+        **(
+            {"pattern_initialized": _pattern_initialized(old, change)}
+            if "authored" in settings
+            else {}
+        ),
         "algorithm": algorithm,
         "developed_id": source["developed_id"],
         "width": size[0],

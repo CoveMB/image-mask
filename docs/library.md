@@ -99,7 +99,11 @@ To compare new Stars placement with a saved look, start a project from the
 viewed revision. In the CLI, pin both the revision and its manifest SHA-256.
 The new project starts unaccepted with the same saved effects and placement.
 After **Apply Stars**, use **Preview saved placement** to compare the two
-looks at the same geometry. [Stars workflow](workflow.md#stars)
+looks at the same geometry. In the working Result, **Open saved placement for
+Stars** and **Add star here** let you place a Background point in the centered
+padding. Each point keeps its oriented native position when the presentation
+changes. An editable framed delivery includes a native companion for replay.
+[Stars workflow](workflow.md#stars)
 
 Accepting a revision and exporting its ordinary native Result registers the final
 in that project's Results folder. Use `export PROJECT --accept-presentation` or the

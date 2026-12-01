@@ -492,6 +492,12 @@ def test_stars_actual_cli_limits_and_changed_reopen(tmp_path, monkeypatch, capsy
     with patch("blackmask.cli.apply_operation", side_effect=swap):
         assert main() != 0 and "Stale" in capsys.readouterr().err
     assert read_project(project)["working_revision"] == base["revision"]
+    point = {"id": "cli-point", "center_xy": [0.5, 1.5], "role": "background"}
+    path.write_bytes(_json_bytes(stars_edit(project, dict(settings(), star_count=0), [point])))
+    assert main() == 0
+    edited = json.loads(capsys.readouterr().out)
+    assert edited["stars"]["pattern_initialized"] is False
+    assert edited["stars"]["settings"]["authored"] == [dict(point, profile_version=1)]
     # A real prepare accepts the existing generic local JSON transport above 2 MB.
     path.write_bytes(_json_bytes(request(project)) + b" " * 2_000_001)
     assert main() == 0

@@ -401,14 +401,14 @@ accepted dependencies, failed stages or recovery material automatically.
 ## Stars recovery
 
 - **Count or Amount is zero, but the Result still changes.** These controls
-  disable particles only. Check Surface relief or use **Compare Stars OFF** to
+  leave Surface relief available. Count zero also keeps placed points. Check Surface relief or use **Compare Stars OFF** to
   bypass both stages. **Compare Relief OFF** retains particles; **Compare Depth
-  OFF** retains base stars and relief. Comparisons use saved settings, so a new
+  OFF** retains base stars, placed points and relief. Comparisons use saved settings, so a new
   unapplied form value does not change them.
 - **Few particles are visible, or depth looks weak.** Count selects catalog
-  entries before clipping, protection and occlusion. Subject-aware Stars
-  hides rear particles behind opaque alpha and favors a few foreground glints
-  near tips. The seed and matte can yield zero glints. Examine native
+  entries before clipping, protection and occlusion. A new pattern hides rear
+  particles behind opaque alpha and places separated foreground glows when
+  enough unprotected subject pixels are available. Examine native
   crops and delivery scale, and try a different seed if appropriate. Tiny dust
   can disappear in an RGB8 thumbnail. Do not infer missing native detail from
   that thumbnail or remove a hard lock merely to expose an accent.
@@ -422,6 +422,11 @@ accepted dependencies, failed stages or recovery material automatically.
   working revision, check **Explicitly compare Stars on an unaccepted candidate**.
   A prepared authoring snapshot can retain older raster roles. Choose a complete
   working revision for Stars edits.
+- **A placed star is hidden or its position is rejected.** Select the point to
+  check its role and status. Background is occluded by the subject. In front
+  requires native alpha and an unlocked centre. Open the current saved placement
+  to select its exterior padding. Re-enter pending padding positions if the
+  placement changed before Apply.
 - **Turn Stars OFF or a comparison is unavailable.** **Turn Stars OFF** requires
   a matching complete working view with saved Stars ON. The candidate checkbox
   gates Apply only. The three OFF comparisons use the currently viewed renderable

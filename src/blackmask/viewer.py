@@ -21,7 +21,13 @@ import tifffile
 from PIL import Image
 
 from . import members, operations
-from .assets import revision_hashes, saved_asset
+from .assets import (
+    open_mask_pixels,
+    pillow_mask_decode_bytes,
+    revision_asset,
+    revision_hashes,
+    saved_asset,
+)
 from .background import uses_backdrop_dither
 from .background_pattern import (
     PatternOperands,
@@ -195,19 +201,28 @@ class ReviewServer(ThreadingHTTPServer):
         )
         state["action"] = action
         state["library_members"] = None
+        state["stars_placement"] = None
+        from .presentations import read_member_placement_data
+
+        placement = None
+        placement_error = None
+        try:
+            data = read_member_placement_data(self.project)
+            if data is not None:
+                placement, record = data
+                read_revision(self.project, record["source_revision"], record["developed_id"])
+                state["stars_placement"] = dict(
+                    placement.record(), sha256=digest(_json_bytes(record))
+                )
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            placement = None
+            placement_error = str(error)
         registered_member = members.member_location(self.project, self.storage_config)
         if registered_member:
             from .base_mask import BASE_MASK, read_base_mask
-            from .presentations import read_member_placement
 
             photo, kind, name = registered_member
             registry = members.photo_registry(photo)
-            placement = None
-            placement_error = None
-            try:
-                placement = read_member_placement(self.project)
-            except (OSError, ValueError, TypeError, KeyError) as error:
-                placement_error = str(error)
             state["library_members"] = {
                 "current": {"kind": kind, "name": name},
                 "featured": registry["featured"],
@@ -771,6 +786,93 @@ class ReviewServer(ThreadingHTTPServer):
         return {key: data[key] for key in keys}, (master.shape[1], master.shape[0]), captured
 
     @_validation_scope()
+    @_validation_scope()
+    def preview_star_point(self, data: Any) -> dict[str, Any]:
+        """Classify a point against the bound working Result without editing the project."""
+        from .presentations import member_placement_from_record
+        from .stars import STARS_MAX_VISITS, validate_star_points
+        from .stars_store import current_stars_placement, star_position_in_view
+
+        if (
+            not isinstance(data, dict)
+            or set(data)
+            != {"developed_id", "revision", "revision_manifest_sha256", "view", "center_xy"}
+            or any(
+                not isinstance(data[key], str) or re.fullmatch(r"[0-9a-f]{64}", data[key]) is None
+                for key in ("developed_id", "revision_manifest_sha256")
+            )
+            or not isinstance(data["view"], str)
+            or (data["view"] != "native" and re.fullmatch(r"[0-9a-f]{64}", data["view"]) is None)
+        ):
+            raise ValueError("Invalid Stars point preview")
+        if not self.framing_preview_lock.acquire(blocking=False):
+            raise ProjectError("Stars point preview busy")
+        try:
+            state = _read_json(self.project, "state.json")
+            source = _read_json(self.project, "source.json")
+            if (data["revision"], data["developed_id"]) != (
+                state["working_revision"],
+                source["developed_id"],
+            ) or not state["working_revision"]:
+                raise ProjectError("Stale Stars working Result")
+            metadata = source["metadata"]
+            size = metadata["width"], metadata["height"]
+            point = validate_star_points(
+                [{"id": "preview", "role": "background", "center_xy": data["center_xy"]}],
+                size,
+                saved=False,
+            )[0]
+            x, y = point["center_xy"]
+            placement = current_stars_placement(self.project, data["view"])
+            geometry = (
+                None
+                if placement is None
+                else member_placement_from_record(placement, data["developed_id"])
+            )
+            native = star_position_in_view((x, y), size, geometry)
+            if native and (
+                2 * size[0] * size[1] > STARS_MAX_VISITS
+                or pillow_mask_decode_bytes(size, "I;16", numpy_copy=False)
+                + pillow_mask_decode_bytes(size, "L", numpy_copy=False)
+                > 512 * 2**20
+            ):
+                raise ProjectError("Stars point preview exceeds its work or memory budget")
+            manifest, raw = self._validated_revision(data["revision"], data["developed_id"])
+            if not manifest["final_acceptable"] or digest(raw) != data["revision_manifest_sha256"]:
+                raise ProjectError("Stale Stars revision or incomplete Result")
+            alpha, protected = 0, False
+            if native:
+                directory = saved_asset(self.project, f"revisions/{data['revision']}")
+                pixel = int(x), int(y)
+                with open_mask_pixels(
+                    revision_asset(self.project, directory, manifest, "base_alpha16.png")
+                ) as mask:
+                    sample = mask.getpixel(pixel)
+                    if type(sample) is not int:
+                        raise ProjectError("Invalid Stars preview matte sample")
+                    alpha = sample
+                with open_mask_pixels(
+                    revision_asset(self.project, directory, manifest, PROTECTION_ROLE)
+                ) as mask:
+                    protected = bool(mask.getpixel(pixel))
+            if (
+                _read_json(self.project, "state.json")["working_revision"] != data["revision"]
+                or saved_asset(
+                    self.project, f"revisions/{data['revision']}/manifest.json"
+                ).read_bytes()
+                != raw
+                or current_stars_placement(self.project, data["view"]) != placement
+            ):
+                raise ProjectError("Stale Stars point preview")
+            return {
+                "padding": not native,
+                "alpha": alpha,
+                "protected": protected,
+                "suggested_role": "foreground" if alpha and not protected else "background",
+            }
+        finally:
+            self.framing_preview_lock.release()
+
     def preview_framing(self, data: Any, *, series_mode: bool = False) -> dict[str, Any]:
         """Read-only final-result preview; never author or publish native assets."""
         if (
@@ -1955,13 +2057,31 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 )
             elif self.path == "/api/state":
                 self.reply(200, json.dumps(self.server.snapshot(), allow_nan=False).encode())
-            elif placed := re.fullmatch(r"/placed/(rev-[0-9]{3,})", self.path):
-                from .presentations import read_member_placement, render_placed_result
+            elif placed := re.fullmatch(
+                r"/placed/(rev-[0-9]{3,})(?:/([a-f0-9]{64})/([a-f0-9]{64}))?", self.path
+            ):
+                from .presentations import read_member_placement_data, render_placed_result
 
-                placement = read_member_placement(self.server.project)
-                if placement is None:
+                registered = read_member_placement_data(self.server.project)
+                if registered is None:
                     raise FileNotFoundError("This member has no saved placement")
+                placement, record = registered
+                read_revision(
+                    self.server.project, record["source_revision"], record["developed_id"]
+                )
+                _, raw = self.server._validated_revision(placed[1], record["developed_id"])
+                if placed[2] is not None and (
+                    placed[2] != digest(_json_bytes(record)) or placed[3] != digest(raw)
+                ):
+                    raise ProjectError("Stale saved placement preview")
                 _, pixels = render_placed_result(self.server.project, placed[1], placement)
+                if (
+                    saved_asset(
+                        self.server.project, f"revisions/{placed[1]}/manifest.json"
+                    ).read_bytes()
+                    != raw
+                ):
+                    raise ProjectError("Saved placement Result changed during preview")
                 view = Image.fromarray(pixels)
                 view.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
                 buffer = io.BytesIO()
@@ -1997,6 +2117,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
             "/api/appearance-layout-preview",
             "/api/background-pattern-generate",
             "/api/background-pattern-preview",
+            "/api/stars-point",
         }:
             self.error(404, "Unknown route")
             return
@@ -2012,6 +2133,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
             size = int(lengths[0])
             if not 0 < size <= MAX_REQUEST_BYTES:
                 self.error(413, "Body too large or empty")
+                return
+            if self.path == "/api/stars-point" and size > 4096:
+                self.error(413, "Stars point preview body exceeds 4096 bytes")
                 return
             body = self.rfile.read(size)
             if len(body) != size:
@@ -2030,6 +2154,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
                         "/api/spatial-",
                         "/api/fade-reduction-",
                         "/api/background-pattern-",
+                        "/api/stars-point",
                     )
                 )
                 else None,
@@ -2042,6 +2167,9 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 self.reply(200, json.dumps(result, allow_nan=False).encode())
             elif self.path == "/api/background-pattern-preview":
                 result = self.server.preview_background_pattern(data)
+                self.reply(200, json.dumps(result, allow_nan=False).encode())
+            elif self.path == "/api/stars-point":
+                result = self.server.preview_star_point(data)
                 self.reply(200, json.dumps(result, allow_nan=False).encode())
             elif self.path == "/api/appearance-recipe-create":
                 self.reply(
@@ -2136,6 +2264,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
                     "/api/appearance-layout-preview",
                     "/api/background-pattern-generate",
                     "/api/background-pattern-preview",
+                    "/api/stars-point",
                 }
                 and isinstance(error, ProjectError)
             )

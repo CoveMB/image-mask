@@ -1853,11 +1853,11 @@ saved bytes for recovery.
 
 ## Saved Stars
 
-Stars has two optional stages in one photo-specific record: temporary surface
-relief before Result composition, and continuous particles after Cloud and
-Mist/Vapor. The original renderer is `linear-srgb-continuous-stars-depth-relief-v1`.
-New applications use `linear-srgb-subject-aware-stars-v2`. The saved algorithm
-selects the renderer, including on reopening and replay. Stars requires revision
+Stars has two optional stages in one photo-specific record. Surface relief
+precedes Result composition. Particles follow Cloud and Mist/Vapor. The
+automatic generator is one of `linear-srgb-continuous-stars-depth-relief-v1`,
+`linear-srgb-subject-aware-stars-v2` and `linear-srgb-varied-stars-v3`.
+The saved generator and the authored profile version select replay. Stars requires revision
 schema 4, or schema 5 when Rim Light is present. Existing schema-2/3 projects
 remain readable without migration.
 
@@ -1903,12 +1903,31 @@ identities. The CLI operation carries `inputs_digest`, and the writer checks
 the actual saved base manifest and current snapshot. Viewer digest expectations
 are also checked by the writer.
 
-Both forms require `[0,0,W,H]` scope. The `stars` field is either
-`{"action":"apply","settings":...}` with the complete settings above, or
-`{"action":"disable"}`. Apply requires a complete working base and either
-acceptance of that base or `candidate_comparison: true`. Disable preserves the
-saved settings and ovals while switching the master OFF. Absent or already-OFF
-Stars can reuse the current revision.
+Both forms require `[0,0,W,H]` scope. Apply and Edit require a complete
+working base and either acceptance of that base or
+`candidate_comparison: true`. The `stars` field accepts three shapes.
+
+- `{"action":"apply","settings":...}` uses the complete settings above
+  on a record that still accepts the historical Apply contract.
+- Versioned Edit has exactly `action: "edit"`, `schema_version: 1`,
+  `pattern: "keep" | "new"`, `view`, the complete scalar and relief `settings`
+  above, and `authored`. Example point in `authored`:
+  `{"id":"sky-point","center_xy":[-4.25,420.5],"role":"background"}`.
+  The list replaces the previous list and contains at most 64 points.
+- `{"action":"disable"}` keeps saved settings, ovals and points while switching
+  the master OFF. Absent or already-OFF Stars can reuse the current revision.
+
+Point IDs are unique in the list and use 1–64 ASCII letters, digits, underscores
+or hyphens. Centres are finite oriented native pixel-edge coordinates with
+half-open bounds. The two roles are `background` and `foreground`. A moved or
+new centre is checked against the declared `view`. Use `"native"` for the capture
+or the SHA-256 of the current verified member-placement record for the centered
+view. The local viewer supplies this as `stars_placement.sha256` in its state.
+The digest uses the canonical JSON bytes and binds the placement's native revision.
+Only Background can be centered in placement padding. Foreground requires
+positive alpha and categorical protection zero at the center cell.
+The viewer's read-only point lookup checks the bound current Result and reports
+the actual matte, hard protection, padding and suggested role.
 
 Once a raw CLI operation or viewer action is classified as Stars, its **whole
 body** is limited to 65,536 bytes and strictly reparsed. Duplicate keys,
@@ -1932,9 +1951,14 @@ Appearance recipe import and export.
 ### Immutable record and inheritance
 
 The only local Stars member is canonical `stars/settings.json`. The manifest's
-closed `stars` record contains exactly `schema_version` (1), `algorithm`,
+closed schema-1 `stars` record contains exactly `schema_version` (1), `algorithm`,
 `developed_id`, `width`, `height`, `settings`, `settings_sha256`,
-`alpha_sha256` and `protection_sha256`. Settings bytes/hash, normalized settings,
+`alpha_sha256` and `protection_sha256`. Schema 2 adds the boolean
+`pattern_initialized` and includes `settings.authored` (also when empty).
+The per-point record adds `profile_version: 1`. An off-capture point also stores
+`placement` with `sha256`, `output_dimensions_wh` and `translation_xy`.
+Recipe TOML carries the same authored list and off-capture geometry.
+Settings bytes/hash, normalized settings,
 source registration and actual categorical hard-protection asset must agree.
 Completed effects/matte/repair revisions also bind the current
 `base_alpha16.png` bytes, even when Stars is OFF. A completed effective recipe
@@ -1955,17 +1979,28 @@ including an equivalent PNG encoding. The ancestry walk rejects cycles and
 substitution in an intermediate prepare. These are independent parent/operand
 witnesses; they cannot authenticate a wholly rewritten project history.
 
-Only a completed donor can supply a Stars-bearing effects edge. An explicit
-new Apply selects v2, even with identical settings or the master OFF.
-`effects_reuse.inputs.stars_algorithm` binds this choice to the retained Apply
-request. A historical Apply without that marker selects v1. Disable, unrelated
-effects (including Rim Light), prepare, matte and repair inherit the donor
-algorithm. Matte/repair also binds the current alpha and lock. Restore retains
-the normal recovery and acceptance rules. Viewer draft rebind requires matching
-alpha, source, dimensions and protection.
+Only a completed donor can supply a Stars-bearing effects edge. Historical
+Apply on a supported project selects v2, with v1 identified by the absent
+historical algorithm witness. Schema-2 records accept Edit and Disable.
+Edit with `keep` retains the donor's seed and generator. Edit with `new`, or
+an Edit that first creates a Stars record, selects v3. A point-only start
+can leave the automatic pattern uninitialized for a later automatic creation.
+`effects_reuse.inputs.stars_algorithm` binds the choice to the request.
+For a placed edit, the writer captures the registered member-placement record
+in `effects_reuse.inputs.stars_placement`. Replay derives geometry for each
+authored change from that witness and preserves evidence from the donor for
+unchanged points. Historical replay checks the originating native manifest
+and verifies originally eligible foreground centres against their bound matte
+and protection. Later loss of support suppresses a retained point at render time.
+Disable, unrelated effects, prepare, matte and repair retain the donor's
+generator and authored settings. Matte/repair binds the current alpha and lock.
+Restore uses the existing recovery and acceptance rules. Viewer draft rebind
+requires matching source, dimensions, alpha, protection and any active placement.
 
 When runtime metadata is available, record the algorithm at
-`effects_reuse.execution.algorithms.stars`. Execution versions are
+`effects_reuse.execution.algorithms.stars`. Schema-2 records also bind
+`algorithms.authored_stars=stars-authored-core-halo-v1` and use execution
+version `validated-effects-v16-authored-stars`. Earlier execution versions are
 `validated-effects-v15-subject-stars` for v2 with or without Rim Light,
 `validated-effects-v14-rim-light` for v1 with Rim Light, and
 `validated-effects-v13-stars` for v1 without Rim Light. Rim Light keeps its
@@ -2001,7 +2036,8 @@ For each catalog index `i` and channel `c=0..3`, compute the uint32 hash
 `h_c=coordinate_hash32(i,c,seed XOR salt)` and set `u_c=(h_c+0.5)/2**32`.
 The centre is `(W*u_0,H*u_1)` in pixel-edge coordinates. Native pixel `(x,y)`
 occupies `[x,x+1]×[y,y+1]` and has centre `(x+0.5,y+0.5)` in those coordinates.
-The salts and catalog constants are fixed by the algorithm.
+The salts and catalog constants are fixed by the algorithm. V1 and v2 use the
+following native catalogue.
 
 | Catalog | Salt | Indices | Reference sigma | Intrinsic intensity |
 | --- | --- | --- | --- | --- |
@@ -2014,12 +2050,12 @@ Multiply every reference sigma by `min(W,H)/1024`. Count selects the base
 prefix `[0,Count)` before support clipping, occlusion and protection. It neither
 normalizes the field nor reseeds it at crop edges. Nonzero Depth selects the
 configured accent classes with their own indices and leaves base points in
-place. Next pattern wraps the unsigned seed and leaves the ovals unchanged.
+place. Next pattern wraps the unsigned seed and retains authored points and ovals.
 See the [uint32 coordinate hash](../src/blackmask/pixel_math.py).
 
 For offset `d` and sigma `s`, the compact profile is
 `g(d,s)=max(exp(-d*d/(2*s*s))-exp(-4.5),0)/(1-exp(-4.5))` on `|d|<3*s`,
-with zero outside that interval. The core is `g(dx,s)*g(dy,s)`. Only base
+with zero outside that interval. The core is `g(dx,s)*g(dy,s)`. In v1 and v2, only base
 indices 0, 64 and 128 use a four-ray profile, a sum of separable components
 with weights 0.8 at sigmas `(s,s)`, 0.1 at `(3*s,0.16*s)` and 0.1 at
 `(0.16*s,3*s)`.
@@ -2057,11 +2093,31 @@ The profile has finite support and the halo reaches `9s` along each axis.
 The foreground profile preserves integrated energy before clipping,
 compositing and locks. Far retains its original occluded profile.
 
+V3 uses separate draws for position, size, intensity and the rare base ray.
+Base size skews toward fine particles and decays gradually with ordinal
+position. The native matte attenuates all rear light. With nonzero Count,
+the selector visits native support in bounded tiles, selecting separated
+centres with at least half alpha and no categorical protection. It reserves up
+to four base slots with a stable order at the given seed. Near can strengthen
+these glows and add its bounded background accents. Far remains behind the
+matte. [Catalogue and profile implementation](../src/blackmask/stars.py) ·
+[Foreground selection](../src/blackmask/stars_subject.py)
+
+The first authored profile uses a compact Background core with sigma
+`0.95*min(W,H)/1024`. In front uses a core plus halo with sigma
+`2.8*min(W,H)/1024` and four times that width, respectively. Their peak weights
+are 0.56 and 0.44. Authored intrinsic intensities are 0.84 (Background) and
+0.92 (In front). Seed, Depth and Count leave authored profiles fixed. Behind
+the matte, integrate each native subcell with its saved transmission.
+Exterior subcells have zero alpha. In-front support can cross the silhouette
+and the capture boundary. Categorical locks apply to both roles.
+
 Let `profile_mean_i` denote the combined visible footprint average using the
 saved algorithm. Each point's emission is
 `e_i=Amount*intrinsic_i*profile_mean_i*depth_factor`, where `depth_factor` is
-one for base points and `depth.amount` for a selected accent class. Combine
-these averages in ascending base, near, far order with `e=1-product(1-e_i)`.
+one for base and authored points and `depth.amount` for a selected accent class.
+Combine these averages in base, Near, Far and then authored list order with
+`e=1-product(1-e_i)`.
 Decode incoming RGB16 to linear sRGB, screen neutrally with `out=in+(1-in)*e`,
 and encode and quantize to RGB16 once with ties-to-even rounding.
 
@@ -2072,8 +2128,8 @@ precision loss from subtracting nearby erf values. It clamps axis mass to
 `[0,clipped_length]`. Use the delivered replay and matching numerical runtime
 for exact bytes. [Particle implementation](../src/blackmask/stars.py)
 
-Master OFF bypasses both stages. Count zero or particle Amount zero bypasses
-particles only; Depth amount zero removes only depth accents. Zero support,
+Master OFF bypasses both stages. Count zero bypasses automatic particles.
+Amount zero bypasses all particles. Depth zero keeps base and authored lights. Zero support,
 disabled classes and hard locks bypass conversion exactly. Stars does not
 change backdrop-only RGB8 dither eligibility. The `none`/`all`/`relief`/`depth`
 comparison modes are transient read-only rendering overrides; pending fields
@@ -2084,8 +2140,9 @@ never supply their operands or rewrite saved settings.
 Native crops retain full native support and coordinates. Active Stars composition
 requires the subject alpha to be the same scalar16 array view as the selected
 Stars crop, including origin, shape and strides. Final Add margins
-copies the fully decorated native rectangle exactly; exterior atmosphere gains
-neither Stars relief nor new particles. A reduced margin preview uses unchanged
+copies the fully decorated native rectangle exactly and composes the authored
+contribution once in its exterior after Cloud and Mist. Automatic particles
+and surface relief use native support. A reduced margin preview uses unchanged
 and relieved pre-particle native composites with the same frozen fade and one
 Cloud/Mist pass each. It chooses a relieved point sample only when that full
 display footprint is lock-free. A padding-centred sample receives no relief,
@@ -2125,7 +2182,8 @@ rechecks still follow. Match series and saved-placement can first need validated
 alpha, layout and sampling to estimate Stars work. This estimate precedes
 Stars rendering, composed-output allocation and publication of either delivery.
 A framed editable request sums the visits for its missing renders. A fresh Add
-margins pair decorates the native rectangle twice. A fresh Match series or saved-placement pair
+margins pair decorates the native rectangle twice and charges the exterior
+authored pass for its primary. A fresh Match series or saved-placement pair
 charges the native companion and the projected primary at their respective
 geometries. An intact validated companion contributes zero new visits, and a
 fully validated pair requires no new rendering. The memory limit applies to
@@ -2567,7 +2625,9 @@ target, `requested-result-v8` for the original Vapor pattern, or
 in both version fields. A v1 Stars record takes precedence over Cloud and
 uses `requested-result-v11`. A [Rim Light record](#saved-rim-light) on its own
 or with v1 Stars uses `requested-result-v12`. A v2 Stars record with or without
-Rim Light uses `requested-result-v13`. These rules include saved OFF records.
+Rim Light uses `requested-result-v13`. Schema-2 Stars uses
+`requested-result-v14`, binding authored profiles and placement with any
+supported automatic generator. These rules include saved OFF records.
 They also identify the selected revision,
 raw source/revision-manifest hashes, effective recipe hash, explicit draft status,
 mode/settings/geometry/algorithm, requested variants, native asset/effect identities,
