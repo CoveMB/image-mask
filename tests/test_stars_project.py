@@ -45,6 +45,42 @@ def settings(*, enabled=True, lift=False, shade=False, seed=91):
     }
 
 
+def test_stars_edit_validates_entire_inactive_list_and_recipe_roundtrip():
+    from blackmask.stars_store import (
+        stars_settings_from_recipe,
+        stars_settings_to_recipe,
+        validate_stars_request,
+    )
+
+    points = [
+        {"id": f"test-{index}", "center_xy": [0.5, 1.0], "role": "background"}
+        for index in range(64)
+    ]
+    draft = {
+        "action": "edit",
+        "schema_version": 1,
+        "pattern": "keep",
+        "view": "native",
+        "settings": settings(enabled=False),
+        "authored": points,
+    }
+    assert validate_stars_request(draft, SIZE)["authored"] == points
+    for bad in (
+        points + [dict(points[0], id="unique")],
+        [points[0], points[0]],
+        [dict(points[0], center_xy=[True, 1])],
+        [dict(points[0], center_xy=[float("inf"), 1])],
+        [dict(points[0], profile_version=1)],
+    ):
+        with pytest.raises(ProjectError, match="Stars"):
+            validate_stars_request(dict(draft, authored=bad), SIZE)
+    effective = dict(
+        draft["settings"], authored=[dict(point, profile_version=1) for point in points]
+    )
+    toml = tomli_w.dumps({"stars": stars_settings_to_recipe(effective)})
+    assert stars_settings_from_recipe(tomllib.loads(toml)["stars"], SIZE) == effective
+
+
 def save_manifest(directory, manifest):
     (directory / "manifest.json").write_bytes(_json_bytes(manifest))
 

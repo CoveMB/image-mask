@@ -1,8 +1,10 @@
 """Deterministic, native-registered area-integrated particles for the composed Result."""
 
 import math
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any, Literal, NamedTuple
 
 import numpy as np
@@ -34,6 +36,8 @@ _FILTER_VALIDATION_SCRATCH = 32 * 1024
 _TAIL = math.exp(-4.5)
 _GLOW_SIGMA = 2.8
 _GLOW_HALO_SCALE = 4
+MAX_AUTHORED_STARS = 64
+AUTHORED_STARS_PROFILE = "stars-authored-core-halo-v1"
 
 type StarsSettings = dict[str, Any]
 type Bounds = tuple[int, int, int, int]
@@ -131,10 +135,94 @@ def _active_ovals(settings: StarsSettings) -> Iterator[dict[str, Any]]:
                 yield relief[f"{role}_oval"]
 
 
+def star_in_native(centre: Pair | list[float], size: Size) -> bool:
+    return all(0 <= coordinate < limit for coordinate, limit in zip(centre, size, strict=True))
+
+
+def validate_star_points(value: Any, size: Size, *, saved: bool) -> list[dict[str, Any]]:
+    if type(value) is not list or len(value) > MAX_AUTHORED_STARS:
+        raise ProjectError("Stars needs a list of at most 64 authored points")
+    points = []
+    ids: set[str] = set()
+    for point in value:
+        if saved:
+            fields = "id center_xy role profile_version"
+            if isinstance(point, dict) and "placement" in point:
+                fields += " placement"
+        else:
+            fields = "id center_xy role"
+        item = _fields(point, fields)
+        identifier, centre, role = item["id"], item["center_xy"], item["role"]
+        if (
+            not isinstance(identifier, str)
+            or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", identifier) is None
+            or identifier in ids
+            or type(centre) is not list
+            or len(centre) != 2
+            or role not in ("background", "foreground")
+        ):
+            raise ProjectError("Stars needs unique point IDs, x/y centres and known depth roles")
+        ids.add(identifier)
+        xy = [_number(coordinate, 1 - 2**53, 2**53 - 1) or 0.0 for coordinate in centre]
+        normalized = {"id": identifier, "center_xy": xy, "role": role}
+        if saved:
+            if type(item["profile_version"]) is not int or item["profile_version"] != 1:
+                raise ProjectError("Unknown authored Stars profile")
+            normalized["profile_version"] = 1
+            if star_in_native(xy, size):
+                if "placement" in item:
+                    raise ProjectError("Native Stars points do not need padding evidence")
+            elif role != "background" or "placement" not in item:
+                raise ProjectError("Stars padding points require Background and placement evidence")
+            else:
+                placement = _fields(item["placement"], "sha256 output_dimensions_wh translation_xy")
+                limit, shift, checksum = (
+                    placement["output_dimensions_wh"],
+                    placement["translation_xy"],
+                    placement["sha256"],
+                )
+                if (
+                    not isinstance(checksum, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", checksum) is None
+                    or any(type(pair) is not list or len(pair) != 2 for pair in (limit, shift))
+                    or any(type(n) is not int for n in (*limit, *shift))
+                    or not all(
+                        -native < offset < out and 0 <= position + offset < out
+                        for position, offset, native, out in zip(
+                            xy, shift, size, limit, strict=True
+                        )
+                    )
+                ):
+                    raise ProjectError("Invalid authored Stars padding placement")
+                from .framing import validate_presentation_size
+
+                try:
+                    validate_presentation_size((limit[0], limit[1]))
+                except ValueError as error:
+                    raise ProjectError("Invalid authored Stars padding size") from error
+                normalized["placement"] = {
+                    "sha256": checksum,
+                    "output_dimensions_wh": list(limit),
+                    "translation_xy": list(shift),
+                }
+        points.append(normalized)
+    return points
+
+
+def foreground_star_supported(centre: Pair, alpha16: np.ndarray, protection: np.ndarray) -> bool:
+    if not star_in_native(centre, (alpha16.shape[1], alpha16.shape[0])):
+        return False
+    x, y = map(math.floor, centre)
+    return bool(alpha16[y, x] and not protection[y, x])
+
+
 def validate_stars_settings(value: Any, native_size_wh: Size) -> StarsSettings:
     """Return independent canonical dictionaries, including inactive settings and null ovals."""
     size = _size(native_size_wh)
-    s = _fields(value, "enabled star_count amount seed depth relief")
+    fields = "enabled star_count amount seed depth relief"
+    if isinstance(value, dict) and "authored" in value:
+        fields += " authored"
+    s = _fields(value, fields)
     d = _fields(s["depth"], "amount placement")
     r = _fields(s["relief"], "enabled lift_ev shade_ev lift_oval shade_oval")
     if d["placement"] not in ("both", "near", "far"):
@@ -155,11 +243,17 @@ def validate_stars_settings(value: Any, native_size_wh: Size) -> StarsSettings:
     }
     if r["enabled"] and not any(_active_ovals(result)):
         raise ProjectError("Enabled Stars relief needs an oval with positive strength")
+    if "authored" in s:
+        result["authored"] = validate_star_points(s["authored"], size, saved=True)
     return result
 
 
 def particles_active(settings: StarsSettings) -> bool:
-    return bool(settings["enabled"] and settings["star_count"] and settings["amount"])
+    return bool(
+        settings["enabled"]
+        and settings["amount"]
+        and (settings["star_count"] or settings.get("authored"))
+    )
 
 
 def depth_active(settings: StarsSettings, domain: str) -> bool:
@@ -388,6 +482,7 @@ class _Point(NamedTuple):
     far: bool
     foreground_fraction: float = 0.0
     glow: bool = False
+    authored: bool = False
 
 
 def _glow_point(centre: Pair, size: Size, intensity: float) -> _Point:
@@ -401,7 +496,7 @@ def _active_points(
     *,
     front_centres: tuple[Pair, ...] = (),
 ) -> Iterator[_Point]:
-    if not particles_active(settings):
+    if not particles_active(settings) or not settings["star_count"]:
         return
     depth = settings["depth"]
     varied = catalog.algorithm == VARIED_STARS_ALGORITHM
@@ -431,6 +526,19 @@ def _active_points(
                 varied or name == "far",
                 0.0 if fractions is None else float(fractions[i]),
             )
+
+
+def _authored_points(
+    settings: StarsSettings, size: Size, operands: StarsOperands | None = None
+) -> Iterator[_Point]:
+    for point in settings.get("authored", ()):
+        x, y = point["center_xy"]
+        if point["role"] == "background":
+            yield _Point(x, y, 0.95 * min(size) / 1024, 0.84, False, True, authored=True)
+        elif operands is None or foreground_star_supported(
+            (x, y), operands.alpha16, operands.protection
+        ):
+            yield _glow_point((x, y), size, 0.92)._replace(authored=True)
 
 
 def canonical_relief_oval(oval: dict[str, Any]) -> dict[str, Any]:
@@ -699,10 +807,11 @@ def _unknown_glow_visits(
         samples *= span
         prefix = axis.optical_prefix
         optical *= int(np.max(prefix[span:] - prefix[:-span]))
-        if (prefix := axis.subject_prefix) is None:
+        subject_prefix = axis.subject_prefix
+        if subject_prefix is None:
             subject = 0
         else:
-            subject *= int(np.max(prefix[span:] - prefix[:-span]))
+            subject *= int(np.max(subject_prefix[span:] - subject_prefix[:-span]))
     return 2 * samples, samples + optical + subject
 
 
@@ -748,7 +857,7 @@ def _estimate(
         )
         metadata = 2**20
         if particles_active(settings):
-            metadata += (settings["star_count"] + 16) * 1024
+            metadata += (settings["star_count"] + len(settings.get("authored", ())) + 16) * 1024
             if subject_aware or varied:
                 metadata += PLACEMENT_SCRATCH_BYTES
         extra = additional + scratch + metadata + tile_pixels * 512
@@ -799,7 +908,7 @@ def _estimate(
             if subject_aware:
                 placement = subject_placement_visits(catalog, settings)
                 check_visits()
-            if varied:
+            if varied and settings["star_count"]:
                 placement = size[0] * size[1]
                 glow_count = min(settings["star_count"], MAX_FOREGROUND_STARS)
                 glow_profiles, glow_locks = _unknown_glow_visits(axes, viewport, size)
@@ -816,6 +925,9 @@ def _estimate(
                     # The halo bounds the union for accumulation and lock checks.
                     charge(_component_bounds(p, s, s, size), "base", profile_passes=2)
                     charge(_component_bounds(p, p.sigma, p.sigma, size), "base", check_locks=False)
+            for point in _authored_points(settings, size):
+                for _, sx, sy, _ in _point_profiles(point, False):
+                    charge(_component_bounds(point, sx, sy, size), "far" if point.far else "base")
         for oval in _active_ovals(settings):
             charge(oval_native_bounds(oval, size), "relief")
     else:
@@ -1076,10 +1188,13 @@ def blend_stars_into_result(
     entries = []
     centres = (
         foreground_star_centres(operands.alpha16, operands.protection, settings["seed"])
-        if operands.algorithm == VARIED_STARS_ALGORITHM
+        if operands.algorithm == VARIED_STARS_ALGORITHM and settings["star_count"]
         else ()
     )
-    for p in _active_points(settings, operands.catalog, fractions, front_centres=centres):
+    for p in chain(
+        _active_points(settings, operands.catalog, fractions, front_centres=centres),
+        _authored_points(settings, operands.native_size_wh, operands),
+    ):
         s = _point_extent(p, p.foreground_fraction > 0)
         rect = _output_bounds(axes, _component_bounds(p, s, s, operands.native_size_wh))
         if rect[2] > rect[0] and rect[3] > rect[1]:

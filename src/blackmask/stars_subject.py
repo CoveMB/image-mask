@@ -56,8 +56,8 @@ def foreground_star_centres(
     wanted = 2 + seed % (MAX_FOREGROUND_STARS - 1)
     separation = max(2.0, min(width, height) / 25)
     centres: list[tuple[float, float]] = []
-    for _, x, y in sorted(candidates, reverse=True):
-        centre = (x + 0.5, y + 0.5)
+    for _, column, row in sorted(candidates, reverse=True):
+        centre = (column + 0.5, row + 0.5)
         if all(math.dist(centre, other) >= separation for other in centres):
             centres.append(centre)
             if len(centres) == wanted:
@@ -68,7 +68,7 @@ def foreground_star_centres(
 def _candidate_counts(catalog: "StarCatalog", settings: "StarsSettings") -> tuple[int, int]:
     from .stars import depth_active, particles_active
 
-    if not particles_active(settings):
+    if not particles_active(settings) or not settings["star_count"]:
         return 0, 0
     return settings["star_count"], len(catalog.near.x) if depth_active(settings, "near") else 0
 

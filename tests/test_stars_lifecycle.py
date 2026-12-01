@@ -39,6 +39,139 @@ def stars_request(project, config=None, *, disable=False, candidate=True):
     )
 
 
+def stars_edit(project, config, authored, *, pattern="keep", view="native", candidate=True):
+    return request(
+        project,
+        kind="effects",
+        scope_xyxy=[0, 0, *SIZE],
+        candidate_comparison=candidate,
+        stars={
+            "action": "edit",
+            "schema_version": 1,
+            "pattern": pattern,
+            "view": view,
+            "settings": {key: value for key, value in config.items() if key != "authored"},
+            "authored": authored,
+        },
+    )
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_authored_native_edit_preserves_and_restores_donor_pixels(tmp_path, historical):
+    from blackmask.export import render_saved_result, render_saved_result_with_alpha
+
+    project, _, parent = fixture_project(tmp_path)
+    config = dict(settings(), star_count=128 if historical else 0, amount=0.7)
+    if historical:
+        parent = operations.apply_operation(project, stars_request(project, config))
+    developed = parent["developed_id"]
+    baseline = render_saved_result(project, parent["revision"], developed)
+    point = {"id": "single", "center_xy": [0.5, 1.5], "role": "background"}
+    placed = operations.apply_operation(project, stars_edit(project, config, [point]))
+    assert placed["stars"]["algorithm"] == (V2 if historical else "linear-srgb-varied-stars-v3")
+    record = placed["stars"]
+    assert record["settings"]["authored"] == [dict(point, profile_version=1)]
+    assert read_revision(project, placed["revision"], developed)["stars"] == record
+    updated = render_saved_result(project, placed["revision"], developed)
+    expected_support = np.zeros(baseline.shape[:2], bool)
+    expected_support[1, 0] = True
+    assert (updated[expected_support] > baseline[expected_support]).all()
+    np.testing.assert_array_equal(updated[~expected_support], baseline[~expected_support])
+    np.testing.assert_array_equal(
+        render_saved_result_with_alpha(
+            project, placed["revision"], developed, stars_compare="depth"
+        )[0],
+        updated,
+    )
+    repeat = operations.apply_operation(project, stars_edit(project, config, [point]))
+    assert repeat["reused"] and repeat["revision"] == placed["revision"]
+    with pytest.raises(ProjectError, match="author|edit"):
+        operations.apply_operation(project, stars_request(project, config))
+    removed = operations.apply_operation(project, stars_edit(project, config, []))
+    np.testing.assert_array_equal(
+        render_saved_result(project, removed["revision"], developed), baseline
+    )
+
+
+def test_edit_pattern_and_master_controls_keep_authored_points(tmp_path):
+    from blackmask.export import render_saved_result
+
+    project, _, parent = fixture_project(tmp_path)
+    point = {"id": "petal", "center_xy": [3.5, 1.5], "role": "foreground"}
+    config = dict(settings(seed=2**32 - 1), star_count=0)
+    first = operations.apply_operation(project, stars_edit(project, config, [point], pattern="new"))
+    developed = parent["developed_id"]
+    baseline = render_saved_result(project, parent["revision"], developed)
+    authored = render_saved_result(project, first["revision"], developed)
+    assert (authored[1, 3] > baseline[1, 3]).all()
+    with pytest.raises(ProjectError, match="pattern|seed"):
+        operations.apply_operation(project, stars_edit(project, dict(config, seed=0), [point]))
+    changed = operations.apply_operation(
+        project, stars_edit(project, dict(config, seed=0), [point], pattern="new")
+    )
+    assert changed["stars"]["settings"]["seed"] == 0
+    assert changed["stars"]["settings"]["authored"] == first["stars"]["settings"]["authored"]
+    np.testing.assert_array_equal(
+        render_saved_result(project, changed["revision"], developed), authored
+    )
+    muted = operations.apply_operation(
+        project, stars_edit(project, dict(config, seed=0, amount=0), [point])
+    )
+    off = operations.apply_operation(project, stars_request(project, disable=True))
+    for result in (muted, off):
+        assert result["stars"]["settings"]["authored"] == first["stars"]["settings"]["authored"]
+        np.testing.assert_array_equal(
+            render_saved_result(project, result["revision"], developed), baseline
+        )
+
+
+def test_padding_edit_is_bound_to_verified_placement_and_survives_reframing(tmp_path):
+    from test_member_presentations import write_placement
+    from test_stars_project import SETTINGS, edit_file, save_manifest, write_recipe
+
+    project, _, parent = fixture_project(tmp_path)
+    developed, revision = parent["developed_id"], parent["revision"]
+    hashed = digest((project / "revisions" / revision / "manifest.json").read_bytes())
+    write_placement(project, revision, developed, hashed)
+    path = project / "member-placement.json"
+    view = digest(_json_bytes(json.loads(path.read_bytes())))
+    point = {"id": "padding", "center_xy": [-0.5, 1.25], "role": "background"}
+    config = dict(settings(), star_count=0)
+    with pytest.raises(ProjectError, match="placement|native"):
+        operations.apply_operation(project, stars_edit(project, config, [point]))
+    with pytest.raises(ProjectError, match="foreground|support"):
+        operations.apply_operation(
+            project, stars_edit(project, config, [dict(point, role="foreground")], view=view)
+        )
+    pending = stars_edit(project, config, [point], view=view)
+    write_placement(project, revision, developed, hashed, translation_xy=(1, 1))
+    with pytest.raises(ProjectError, match="placement"):
+        operations.apply_operation(project, pending)
+    write_placement(project, revision, developed, hashed)
+    placed = operations.apply_operation(project, pending)
+    recorded = placed["stars"]["settings"]["authored"][0]
+    assert recorded["center_xy"] == [-0.5, 1.25]
+    assert recorded["placement"]["translation_xy"] == [2, 1]
+    write_placement(project, revision, developed, hashed, translation_xy=(1, 1))
+    assert read_revision(project, placed["revision"], developed)["stars"] == placed["stars"]
+    retained = operations.apply_operation(project, stars_edit(project, config, [point]))
+    assert retained["stars"]["settings"]["authored"] == [recorded]
+    origin = project / "revisions" / placed["revision"]
+    manifest = json.loads((origin / "manifest.json").read_bytes())
+    changed = digest(_json_bytes(json.loads(path.read_bytes())))
+    forged = manifest["stars"]["settings"]
+    forged["authored"][0]["placement"].update(sha256=changed, translation_xy=[1, 1])
+    retained_request = json.loads((origin / "request.json").read_bytes())
+    retained_request["stars"]["view"] = changed
+    edit_file(origin, manifest, "request.json", _json_bytes(retained_request))
+    edit_file(origin, manifest, SETTINGS, _json_bytes(forged))
+    write_recipe(origin, manifest, forged)
+    manifest["stars"]["settings_sha256"] = manifest["files"][SETTINGS]
+    save_manifest(origin, manifest)
+    with pytest.raises(ProjectError, match="placement witness"):
+        read_revision(project, placed["revision"], developed)
+
+
 def viewer_action(project, operation):
     return {
         **{k: v for k, v in operation.items() if k not in {"kind", "schema_version"}},
@@ -216,9 +349,17 @@ def test_stars_toml_apply_matte_restore_publication(tmp_path, enabled, lift, sha
     assert (project / "recipe.toml").read_bytes() == pending
 
 
-def test_prepare_matte_repair_rebind_saved_stars(tmp_path):
+@pytest.mark.parametrize("authored", [False, True])
+def test_prepare_matte_repair_rebind_saved_stars(tmp_path, authored):
     project, _, base = fixture_project(tmp_path)
-    applied = operations.apply_operation(project, stars_request(project, settings(lift=True)))
+    config = settings(lift=True)
+    point = {"id": "later-protected", "center_xy": [2.5, 0.5], "role": "foreground"}
+    update = (
+        stars_edit(project, dict(config, star_count=0), [point])
+        if authored
+        else stars_request(project, config)
+    )
+    applied = operations.apply_operation(project, update)
     pending = pending_recipe(project, stars=stars_settings_to_recipe(settings(seed=58, shade=True)))
     repair_guides(project, [1, 1, 5, 3])
     lock = {
@@ -255,6 +396,15 @@ def test_prepare_matte_repair_rebind_saved_stars(tmp_path):
     assert repaired["stars"]["alpha_sha256"] != applied["stars"]["alpha_sha256"]
     assert (project / "recipe.toml").read_bytes() == pending
     assert read_project(project)["accepted_revision"] == base["revision"]
+    if authored:
+        from blackmask.stars import blend_stars_into_result
+
+        old = np.full((*before.alpha16.shape, 3), 24000, np.uint16)
+        new = old.copy()
+        blend_stars_into_result(old, before, before.native_viewport())
+        blend_stars_into_result(new, after, after.native_viewport())
+        assert (old[0, 2] > 24000).all()
+        assert (new == 24000).all()
 
 
 def test_unrelated_pending_state_survives(tmp_path):

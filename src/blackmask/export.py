@@ -381,7 +381,9 @@ def _comparison_settings(
         settings = dict(settings, relief=dict(settings["relief"], enabled=False))
     elif stars_compare == "depth":
         settings = dict(settings, depth=dict(settings["depth"], amount=0))
-    return settings if include_particles else dict(settings, star_count=0)
+    if include_particles:
+        return settings
+    return dict(settings, star_count=0, **({"authored": []} if "authored" in settings else {}))
 
 
 def _native_stars_render_estimate(
