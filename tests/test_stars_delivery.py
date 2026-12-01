@@ -20,7 +20,9 @@ from test_cloud_project import cloud_request
 from test_effects import fixture_project
 from test_export import mode_arguments
 from test_exposure import exposure_request
+from test_framing import protected_project
 from test_mist_project import mist_request
+from test_operations import request
 from test_spatial_fade import spatial_request, spatial_settings
 from test_stars import integral
 from test_stars_lifecycle import stars_request
@@ -94,6 +96,55 @@ def test_legacy_stars_delivery_replays_original_pixels_and_notes(tmp_path, monke
     (tmp_path / "source.tif").unlink()
     monkeypatch.chdir(detached)
     np.testing.assert_array_equal(runpy.run_path(str(runner))["result"], expected)
+
+
+def test_historical_v2_stars_effects_and_translated_delivery(tmp_path, monkeypatch):
+    fixture = Path(__file__).with_name("fixtures") / "stars-v2.json"
+    captured = json.loads(fixture.read_bytes())
+    project, _, parent = protected_project(tmp_path)
+    updated = operations.apply_operation(
+        project,
+        request(
+            project,
+            kind="effects",
+            scope_xyxy=[0, 0, 6, 4],
+            candidate_comparison=True,
+            stars={"action": "apply", "settings": captured["settings"]},
+        ),
+    )
+    assert updated["stars"]["algorithm"] == captured["algorithm"]
+    native, alpha = export.render_saved_result_with_alpha(
+        project, updated["revision"], updated["developed_id"]
+    )
+    donor = export.render_saved_result(project, parent["revision"], parent["developed_id"])
+    locked = np.zeros_like(alpha, dtype=bool)
+    locked[1, [2, 5]] = True
+    np.testing.assert_array_equal(alpha[locked], [32768, 65535])
+    np.testing.assert_array_equal(native[locked], donor[locked])
+    assert np.any(native[~locked] != donor[~locked])
+    assert digest(native.astype("<u2", copy=False).tobytes()) == captured["native_rgb16_sha256"]
+
+    revision = updated["revision"]
+    translated = Path(
+        deliver(project, revision, variants=("editable",), **mode_arguments("add-margins"))[
+            "directory"
+        ]
+    )
+    framed = export.read_rgb16(translated / "result_rgb16.tif")
+    np.testing.assert_array_equal(framed[2:6, 1:7], native)
+    assert digest(framed.astype("<u2", copy=False).tobytes()) == captured["translated_rgb16_sha256"]
+
+    detached = tmp_path / "editable"
+    delivery = Path(deliver(project, revision, variants=("editable",))["directory"])
+    shutil.copytree(delivery, detached)
+    project.rename(tmp_path / "offline")
+    (tmp_path / "source.tif").unlink()
+    notes = (detached / "README.txt").read_text()
+    replay = notes.split("BEGIN PYTHON REPLAY\n", 1)[1].split("\nEND PYTHON REPLAY", 1)[0]
+    runner = tmp_path / "replay.py"
+    runner.write_text(replay)
+    monkeypatch.chdir(detached)
+    np.testing.assert_array_equal(runpy.run_path(str(runner))["result"], native)
 
 
 def test_off_stars_is_versioned_and_editable(tmp_path, monkeypatch):
