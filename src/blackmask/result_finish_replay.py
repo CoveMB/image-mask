@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import tifffile
 
-from .assets import open_mask_pixels
+from .assets import open_mask_pixels, pillow_mask_decode_bytes
 from .background_light import combine_background_light
 from .background_pattern import PatternOperands, display_background
 from .cloud import CloudOperands
@@ -17,19 +17,21 @@ from .export import (
     RESULT_FINISH_EXPORT_VERSION,
     _check_flat_delivery,
     _file_digest,
+    _finish_sampling_record,
     _member_signature,
     _pixel_digest,
     compose_native_result,
     read_rgb16,
 )
-from .framing import frame_result, validate_margins, validate_presentation_size
-from .mist import MistOperands, validate_mist_area
+from .framing import frame_result, framed_geometry, validate_margins, validate_presentation_size
+from .mist import MistOperands, make_mist_clear, validate_mist_area
 from .previews import _read_regular
 from .project import ProjectError, _json_bytes, digest
 from .result_finish import (
     FinishEffectOperands,
     ResultFinish,
     SurfaceOperands,
+    _dimensions,
     finish_resource_bytes,
 )
 from .series_framing import (
@@ -41,6 +43,8 @@ from .series_framing import (
 from .spatial_fade import SpatialFadeOperands
 from .stars import StarsOperands, make_star_catalog, stars_active
 from .surface_material import material_pyramid_bytes, read_surface_material
+
+_RENDER_LIMIT = 2**31
 
 
 def _receipt(directory: Path) -> tuple[dict[str, Any], str]:
@@ -74,7 +78,10 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
     record, primary_checksum = _receipt(directory)
     if "editable" not in record["requested_variants"]:
         raise ProjectError("Result finishing replay requires an editable delivery")
-    if record["mode"] == "native":
+    mode = record["mode"]
+    if mode not in {"native", "add-margins", "match-series", "saved-placement"}:
+        raise ProjectError("Unknown Result finishing presentation")
+    if mode == "native":
         if native_directory is not None and native_directory != directory:
             raise ProjectError("Native Result finishing delivery is its own editable companion")
         native_directory = directory
@@ -98,8 +105,26 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
         k: v for k, v in record["result_finish"].items() if k != "sampling"
     }:
         raise ProjectError("Result finishing operands differ between companion and presentation")
-    native_size = validate_presentation_size(tuple(binding["sampling"]["native_dimensions_wh"]))
-    output_size = validate_presentation_size(tuple(record["output_dimensions_wh"]))
+    native_size = _dimensions(tuple(native["source_dimensions_wh"]))
+    native_rectangle = (0, 0, *native_size)
+    if (
+        _json_bytes(binding["sampling"])
+        != _json_bytes(_finish_sampling_record(native_size, "native", native_rectangle))
+        or json.dumps(native["source_rect_xyxy"]) != json.dumps(list(native_rectangle))
+        or _dimensions(tuple(native["output_dimensions_wh"])) != native_size
+        or _dimensions(tuple(record["source_dimensions_wh"])) != native_size
+    ):
+        raise ProjectError(
+            "Result finishing native companion geometry differs from the frozen request"
+        )
+    output_size = (
+        native_size
+        if mode == "native"
+        else validate_presentation_size(tuple(record["output_dimensions_wh"]))
+    )
+    retained = 28 * (native_size[0] * native_size[1]) + 6 * (output_size[0] * output_size[1])
+    if max(retained, pillow_mask_decode_bytes(native_size, "I;16")) > _RENDER_LIMIT:
+        raise ProjectError("Detached Result finishing exceeds the 2 GiB render estimate")
     hashes = binding["native_operands_sha256"]
     signatures = {}
     for name, checksum in hashes.items():
@@ -122,19 +147,58 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
     def plane(name: str, *, categorical: bool = False) -> np.ndarray:
         if name not in signatures:
             raise ProjectError(f"Missing frozen Result finishing operand: {name}")
-        with open_mask_pixels(native_directory / name) as image:
+        with open_mask_pixels(native_directory / name, expected_sha256=hashes[name]) as image:
             if image.size != native_size:
                 raise ProjectError(f"Invalid replay operand dimensions: {name}")
-            return (
-                np.asarray(image.convert("L")) != 0
-                if categorical
-                else np.array(image, dtype=np.uint16)
-            )
+            if categorical:
+                values = np.asarray(image)
+                if image.mode != "L" or np.any((values != 0) & (values != 255)):
+                    raise ProjectError(f"Invalid categorical replay operand: {name}")
+                return values != 0
+            if image.mode not in {"I;16", "I;16B", "I;16L"}:
+                raise ProjectError(f"Replay operand must be grayscale16: {name}")
+            return np.array(image, dtype=np.uint16)
 
     def settings(name: str) -> Any:
         if name not in signatures:
             raise ProjectError(f"Missing frozen Result finishing operand: {name}")
         return json.loads(_read_regular(native_directory, name, 2_000_000))
+
+    alpha = plane("alpha16.png")
+    sampling = None
+    margins = None
+    rectangle = native_rectangle
+    if mode == "add-margins":
+        margins = validate_margins(record["margins"], native_size)
+        width, height, rectangle = framed_geometry(native_size, margins)
+        if (width, height) != output_size or json.dumps(record["source_rect_xyxy"]) != json.dumps(
+            list(rectangle)
+        ):
+            raise ProjectError("Result finishing margin geometry differs from the frozen request")
+    elif mode in {"match-series", "saved-placement"}:
+        if mode == "match-series":
+            layout = compute_series_layout(alpha, validate_series_settings(record["settings"]))
+        else:
+            from .presentations import Placement
+
+            settings_record = record["settings"]
+            placement = Placement(
+                output_size,
+                tuple(settings_record["translation_xy"]),
+                settings_record["rgb8_encoding"],
+            )
+            if _json_bytes(placement.record()) != _json_bytes(settings_record):
+                raise ProjectError("Result finishing placement differs from the frozen request")
+            layout = placement.layout(alpha)
+        sampling = series_sampling_plan(layout)
+        if layout.output_dimensions_wh != output_size or _json_bytes(
+            sampling.to_dict()
+        ) != _json_bytes(record["sampling"]):
+            raise ProjectError("Result finishing replay sampling differs from the frozen request")
+    if _json_bytes(record["result_finish"]["sampling"]) != _json_bytes(
+        _finish_sampling_record(native_size, mode, rectangle, sampling)
+    ):
+        raise ProjectError("Result finishing presentation geometry differs from the frozen request")
 
     areas = {
         kind: validate_mist_area(
@@ -143,7 +207,8 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
         for kind in binding["effects"]
     }
     material_size = binding.get("material_dimensions_wh")
-    projected = record["mode"] in {"match-series", "saved-placement"}
+    projected = sampling is not None and not sampling.identity
+    has_authored_clear = any(area["regions"] for area in areas.values())
     extra = finish_resource_bytes(
         native_size,
         output_size,
@@ -151,27 +216,39 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
         if material_size is None
         else 9 * 2**20 + 2 * material_size[0] * material_size[1],
         pyramid_bytes=0 if material_size is None else material_pyramid_bytes(tuple(material_size)),
-        rebuild_clear=projected and any(area["regions"] for area in areas.values()),
+        rebuild_clear=projected and has_authored_clear,
         projected=projected,
     )
-    if (
-        28 * (native_size[0] * native_size[1]) + 6 * (output_size[0] * output_size[1]) + extra
-        > 2**31
-    ):
+    if retained + extra > _RENDER_LIMIT:
         raise ProjectError("Detached Result finishing exceeds the 2 GiB render estimate")
-    foreground_path = native_directory / "foreground_rgb16.tif"
-    signatures[foreground_path.name] = _member_signature(foreground_path)
-    foreground = rgb(foreground_path.name)
-    if _pixel_digest(foreground) != binding["foreground_pixel_sha256"]:
-        raise ProjectError("Pre-finish foreground differs from the frozen request")
+    # Check the authored maps before retaining the foreground and other scene rasters.
+    if (
+        has_authored_clear
+        and alpha.nbytes
+        + finish_resource_bytes(
+            native_size,
+            native_size,
+            retained_material_bytes=0,
+            pyramid_bytes=0,
+            rebuild_clear=True,
+            projected=False,
+        )
+        > _RENDER_LIMIT
+    ):
+        raise ProjectError("Detached Result finishing Clear validation exceeds the 2 GiB estimate")
 
     protection = plane("result_finish_protection.png", categorical=True)
-    alpha = plane("alpha16.png")
     finish: ResultFinish
     surface = None
     grain = None
     for kind, effect in binding["effects"].items():
         clear = plane(f"{kind}_clear16.png")
+        if not np.array_equal(
+            clear, make_mist_clear(areas[kind], native["developed_id"], protection)
+        ):
+            raise ProjectError(
+                "Replayed Result finishing Clear map differs from authored area and protection"
+            )
         values = (effect["settings"], clear, areas[kind], native["developed_id"])
         if kind == "surface_texture":
             material = read_surface_material(
@@ -184,6 +261,11 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
         else:
             raise ProjectError("Unknown Result finishing effect")
     finish = surface, grain, protection
+    foreground_path = native_directory / "foreground_rgb16.tif"
+    signatures[foreground_path.name] = _member_signature(foreground_path)
+    foreground = rgb(foreground_path.name)
+    if _pixel_digest(foreground) != binding["foreground_pixel_sha256"]:
+        raise ProjectError("Pre-finish foreground differs from the frozen request")
     shading = native.get("shading", {})
     weight = plane("shadow_weight16.png") if shading else None
     opacity = shading["opacity"] if shading.get("enabled") else 0
@@ -218,25 +300,15 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
         values_stars = stars_record["settings"]
         stars = StarsOperands(
             values_stars,
-            make_star_catalog(values_stars["seed"], native_size),
+            make_star_catalog(
+                values_stars["seed"], native_size, algorithm=stars_record["algorithm"]
+            ),
             native_size,
             alpha,
             protection,
             algorithm=stars_record["algorithm"],
         )
-    if record["mode"] in {"match-series", "saved-placement"}:
-        if record["mode"] == "match-series":
-            layout = compute_series_layout(alpha, validate_series_settings(record["settings"]))
-        else:
-            from .presentations import Placement
-
-            placement = record["settings"]
-            layout = Placement(
-                output_size, tuple(placement["translation_xy"]), placement["rgb8_encoding"]
-            ).layout(alpha)
-        sampling = series_sampling_plan(layout)
-        if sampling.to_dict() != record["sampling"]:
-            raise ProjectError("Result finishing replay sampling differs from the frozen request")
+    if sampling is not None:
         result = render_series(
             foreground,
             alpha,
@@ -283,17 +355,16 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
             stars=stars,
             finish=finish,
         )
-        if record["mode"] == "add-margins":
+        if margins is not None:
             result = frame_result(
                 result,
                 shown if shown is not None else background,
-                validate_margins(record["margins"], native_size),
+                margins,
                 mist=mist,
                 cloud=cloud,
+                stars=stars,
                 finish=finish,
             )
-        elif record["mode"] != "native":
-            raise ProjectError("Unknown Result finishing presentation")
     if (
         result.shape != (*output_size[::-1], 3)
         or any(

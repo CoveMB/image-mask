@@ -163,6 +163,27 @@ def _grain(clear16, **changes):
     return FinishEffectOperands(settings, clear16, {"regions": [], "protection": []}, "synthetic")
 
 
+def test_projected_grain_preserves_partial_coverage_under_hard_protection_alone():
+    rgb = np.full((1, 2, 3), (35000, 20000, 10000), dtype=np.uint16)
+    coverage = np.array([[32768, 16384]], dtype=np.uint16)
+    shape = (3, 6)
+    grain = _grain(np.zeros(shape, dtype=np.uint16), size_px=4, target="subject")
+    geometry = FinishGeometry(
+        (6, 3),
+        np.array([1.0, 4.0]),
+        np.array([1.0]),
+        (2.0, 2.0),
+        ((np.array([0, 3]), np.array([3, 6])), (np.array([0]), np.array([3]))),
+    )
+    protection = np.zeros(shape, dtype=bool)
+    unlocked = apply_result_finish(rgb, coverage, geometry, protection=protection, grain=grain)
+    assert np.all(np.any(unlocked != rgb, axis=2))
+    protection[1, 0] = True
+    locked = apply_result_finish(rgb, coverage, geometry, protection=protection, grain=grain)
+    np.testing.assert_array_equal(locked[0, 0], rgb[0, 0])
+    np.testing.assert_array_equal(locked[0, 1], unlocked[0, 1])
+
+
 def test_finish_does_not_mutate_aliased_black_or_partial_protected_samples():
     rgb = np.full((1, 4, 3), (35000, 20000, 10000), dtype=np.uint16)
     original = rgb.copy()

@@ -4,12 +4,40 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 from test_effects import fixture_project
 from test_export import mode_arguments
 from test_operations import request
+from test_result_finish_project import SIZE, finish_request
 
 from blackmask import export, operations
 from blackmask.project import ProjectError, _json_bytes, digest
+
+AUTHORED_CLEAR = {
+    "regions": [
+        {
+            "id": "clear",
+            "role": "support",
+            "shape": "rectangle",
+            "xyxy": [1, 1, 3, 3],
+            "feather_px": 0,
+        }
+    ],
+    "protection": [],
+}
+
+
+def write_bound_manifest(path, record):
+    record["identity_sha256"] = digest(
+        _json_bytes(
+            {
+                key: value
+                for key, value in record.items()
+                if key not in {"files", "editable_companion", "identity_sha256"}
+            }
+        )
+    )
+    path.write_bytes(_json_bytes(record))
 
 
 @pytest.mark.parametrize("mode", ["native", "add-margins", "match-series"])
@@ -18,8 +46,6 @@ def test_detached_editable_result_finish_and_variants(tmp_path, mode):
     options = {"variants": ("black", "transparent", "editable"), **mode_arguments(mode)}
     before = export.export_project(project, **options)
     material_file = tmp_path / "test tile.png"
-    from PIL import Image
-
     Image.fromarray(np.array([[0, 193, 411], [65535, 12000, 1800]], dtype=np.uint16)).save(
         material_file
     )
@@ -71,6 +97,15 @@ def test_detached_editable_result_finish_and_variants(tmp_path, mode):
     (tmp_path / "source.tif").rename(tmp_path / "unavailable-source.tif")
     replayed = export.replay_result_finish_delivery(detached, native_directory=detached_native)
     np.testing.assert_array_equal(replayed, export.read_rgb16(detached / "result_rgb16.tif"))
+    if mode == "add-margins":
+        delivered_manifest = detached / "manifest.json"
+        original = delivered_manifest.read_bytes()
+        frame = json.loads(original)
+        frame["result_finish"]["sampling"]["source_rect_xyxy"][0] += 1
+        write_bound_manifest(delivered_manifest, frame)
+        with pytest.raises(ProjectError, match="presentation geometry differs"):
+            export.replay_result_finish_delivery(detached, native_directory=detached_native)
+        delivered_manifest.write_bytes(original)
     tile = detached_native / "surface_material16.png"
     tile.write_bytes(tile.read_bytes() + b"tampered")
     manifest = detached_native / "manifest.json"
@@ -148,3 +183,130 @@ def test_pattern_mist_and_both_finishes_share_saved_result_and_replay(tmp_path):
         ]
     )
     np.testing.assert_array_equal(export.replay_result_finish_delivery(output), finished)
+
+
+def test_native_finish_replay_accepts_width_beyond_the_framing_limit(tmp_path):
+    width, height = 32769, 4
+    source = np.full((height, width, 3), [20000, 30000, 40000], dtype=np.uint16)
+    project, _, _ = fixture_project(tmp_path, source=source)
+    grain = finish_request(project, "film_grain", scope=(0, 0, width, height))
+    revision = operations.apply_operation(project, grain)["revision"]
+    delivery = export.export_project(project, revision=revision, draft=True, variants=("editable",))
+    folder = Path(delivery["directory"])
+    replayed = export.replay_result_finish_delivery(folder)
+    assert replayed.shape == (height, width, 3)
+    np.testing.assert_array_equal(replayed, export.read_rgb16(folder / "result_rgb16.tif"))
+
+
+def test_match_series_admits_identity_finish_under_the_native_clear_budget(tmp_path, monkeypatch):
+    from blackmask import result_finish_store
+    from blackmask.series_framing import SeriesSettings
+
+    width, height = 60, 40
+    source = np.full((height, width, 3), 30000, dtype=np.uint16)
+    project, _, _ = fixture_project(tmp_path, source=source)
+    grain = finish_request(project, "film_grain", scope=(0, 0, width, height))
+    grain["film_grain"]["clear_area"] = AUTHORED_CLEAR
+    revision = operations.apply_operation(project, grain)["revision"]
+
+    # Enough for native Clear validation, too little for a projected Clear rebuild.
+    monkeypatch.setattr(result_finish_store, "_RENDER_BYTES_LIMIT", 850_000)
+    delivery = export.export_project(
+        project,
+        revision=revision,
+        draft=True,
+        series=SeriesSettings("Identity", width, height, 0, 0).to_dict(),
+    )
+    assert delivery["settings"]["output_width_px"] == width
+    assert delivery["layout"]["scale"] == 1
+    assert delivery["layout"]["translation_xy"] == [0, 0]
+
+
+def test_placed_finish_replay_uses_identity_budget_and_checks_clear_area(tmp_path, monkeypatch):
+    from test_member_presentations import write_placement
+    from test_previews import generate, managed
+
+    from blackmask import result_finish_replay
+
+    _, storage, project = managed(tmp_path)
+    generated = generate(project, storage)
+    revision, developed = generated["revision"], generated["developed_id"]
+    manifest = project / "revisions" / revision / "manifest.json"
+    write_placement(
+        project, revision, developed, digest(manifest.read_bytes()), translation_xy=(0, 0)
+    )
+    placement_path = project / "member-placement.json"
+    placement = json.loads(placement_path.read_bytes())
+    placement["output_dimensions_wh"] = list(SIZE)
+    placement_path.write_bytes(_json_bytes(placement))
+
+    grain = finish_request(project, "film_grain")
+    grain["film_grain"]["clear_area"] = AUTHORED_CLEAR
+    applied = operations.apply_operation(project, grain, storage_config=storage)["revision"]
+    operations.accept_revision(project, applied, storage_config=storage)
+    delivery = export.export_project(
+        project, storage_config=storage, accept_presentation=True, variants=("editable",)
+    )
+    folder = Path(delivery["directory"])
+    native = Path(delivery["editable_companion"]["directory"])
+    assert delivery["mode"] == "saved-placement"
+    estimate = result_finish_replay.finish_resource_bytes
+
+    def budget(*args, projected, **kwargs):
+        # Model a placement that can validate its Clear map but cannot afford a projected rebuild.
+        if projected:
+            return result_finish_replay._RENDER_LIMIT
+        return estimate(*args, projected=projected, **kwargs)
+
+    monkeypatch.setattr(result_finish_replay, "finish_resource_bytes", budget)
+    replayed = export.replay_result_finish_delivery(folder, native_directory=native)
+    np.testing.assert_array_equal(replayed, export.read_rgb16(folder / "result_rgb16.tif"))
+
+    clear_path = native / "film_grain_clear16.png"
+    with Image.open(clear_path) as image:
+        clear = np.array(image)
+    assert clear[1, 1] == 65535
+    clear[1, 1] = 0
+    Image.fromarray(clear).save(clear_path)
+    checksum = digest(clear_path.read_bytes())
+    manifest_path = native / "manifest.json"
+    record = json.loads(manifest_path.read_bytes())
+    record["files"][clear_path.name].update(sha256=checksum, bytes=clear_path.stat().st_size)
+    record["result_finish"]["native_operands_sha256"][clear_path.name] = checksum
+    grain_record = record["result_finish"]["effects"]["film_grain"]
+    grain_record["clear_sha256"] = checksum
+    record["effects"]["film_grain"]["record_sha256"] = digest(_json_bytes(grain_record))
+    write_bound_manifest(manifest_path, record)
+    with pytest.raises(ProjectError, match="Clear map differs from authored area"):
+        export.replay_result_finish_delivery(native)
+
+
+def test_authored_stars_and_finish_use_one_editable_replay(tmp_path):
+    from test_framing import margins
+    from test_member_presentations import write_placement
+    from test_stars_lifecycle import stars_edit
+    from test_stars_project import settings
+
+    project, _, base = fixture_project(tmp_path)
+    developed, revision = base["developed_id"], base["revision"]
+    revision_hash = digest((project / "revisions" / revision / "manifest.json").read_bytes())
+    write_placement(project, revision, developed, revision_hash)
+    view = digest(_json_bytes(json.loads((project / "member-placement.json").read_bytes())))
+    point = {"id": "near-edge", "center_xy": [-0.003, 1.5], "role": "background"}
+    operations.apply_operation(
+        project, stars_edit(project, dict(settings(), star_count=0, amount=1), [point], view=view)
+    )
+    finished = operations.apply_operation(project, finish_request(project, "film_grain"))[
+        "revision"
+    ]
+    options = {"revision": finished, "draft": True, "variants": ("editable",)}
+    delivery = export.export_project(project, **options, framing=margins(2, 1, 1, 2))
+    folder = Path(delivery["directory"])
+    companion = Path(delivery["editable_companion"]["directory"])
+    notes = (companion / "README.txt").read_text()
+    assert "replay_result_finish_delivery" in notes and "BEGIN PYTHON REPLAY" not in notes
+    expected = export.read_rgb16(folder / "result_rgb16.tif")
+    assert (expected[2, 1] > 0).all()
+    np.testing.assert_array_equal(
+        export.replay_result_finish_delivery(folder, native_directory=companion), expected
+    )

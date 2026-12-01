@@ -64,10 +64,12 @@ from .spatial_fade import (
     uses_lit_fade_target,
 )
 from .stars import (
+    AUTHORED_STARS_PROFILE,
     STARS_ALGORITHM,
     STARS_MAX_VISITS,
     STARS_TILE_SIZE,
     SUBJECT_STARS_ALGORITHM,
+    VARIED_STARS_ALGORITHM,
     StarsOperands,
     StarsResourceEstimate,
     StarsSettings,
@@ -395,7 +397,9 @@ def _comparison_settings(
         settings = dict(settings, relief=dict(settings["relief"], enabled=False))
     elif stars_compare == "depth":
         settings = dict(settings, depth=dict(settings["depth"], amount=0))
-    return settings if include_particles else dict(settings, star_count=0)
+    if include_particles:
+        return settings
+    return dict(settings, star_count=0, **({"authored": []} if "authored" in settings else {}))
 
 
 def _native_stars_render_estimate(
@@ -1064,6 +1068,7 @@ CLOUD_EXPORT_VERSION = "requested-result-v10"
 STARS_EXPORT_VERSION = "requested-result-v11"
 RIM_EXPORT_VERSION = "requested-result-v12"
 SUBJECT_STARS_EXPORT_VERSION = "requested-result-v13"
+AUTHORED_STARS_EXPORT_VERSION = "requested-result-v14"
 RESULT_FINISH_EXPORT_VERSION = "result-finish-v1"
 _FINISH_PROTECTION = "result_finish_protection.png"
 _FINISH_KINDS = ("surface_texture", "film_grain")
@@ -1149,6 +1154,24 @@ def _finish_delivery_binding(
             _json_bytes(_delivery_effect_record(manifest["shading"]))
         )
     return binding
+
+
+def _finish_sampling_record(
+    native_size: tuple[int, int],
+    mode: str,
+    rectangle: tuple[int, int, int, int],
+    sampling: SeriesSamplingPlan | None = None,
+) -> dict[str, Any]:
+    return {
+        "version": "developed-centres-categorical-support-v1",
+        "native_dimensions_wh": list(native_size),
+        "mode": mode,
+        **(
+            {"plan": sampling.to_dict()}
+            if sampling is not None
+            else {"source_rect_xyxy": list(rectangle)}
+        ),
+    }
 
 
 _RIM_DELIVERY_ROLES = {
@@ -1351,7 +1374,7 @@ END PYTHON REPLAY
 """
 
 
-def _delivery_notes(record: dict[str, Any]) -> bytes:
+def _delivery_notes(record: dict[str, Any], *, legacy_finish_stars_replay: bool = False) -> bytes:
     mode = record["mode"]
     has_pattern = "background_pattern" in record
     lit_fade_target = uses_lit_fade_target(record.get("spatial_fade"))
@@ -1540,12 +1563,52 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
     if "stars" in record:
         algorithm = validate_stars_algorithm(record["stars"]["algorithm"])
         subject_aware = algorithm == SUBJECT_STARS_ALGORITHM
-        text += f"Stars uses {algorithm}. " + _STARS_RENDER_NOTES
-        text += _STARS_SUBJECT_VISIBILITY_NOTES if subject_aware else _STARS_LEGACY_VISIBILITY_NOTES
-        text += _STARS_COMPOSITION_NOTES
-        if mode == "native" and "editable" in record["requested_variants"]:
-            text += _STARS_NATIVE_REPLAY_START
-            if subject_aware:
+        authored = record["stars"]["schema_version"] == 2
+        render_notes = _STARS_RENDER_NOTES
+        visibility = (
+            _STARS_SUBJECT_VISIBILITY_NOTES if subject_aware else _STARS_LEGACY_VISIBILITY_NOTES
+        )
+        composition = _STARS_COMPOSITION_NOTES
+        if algorithm == VARIED_STARS_ALGORITHM:
+            render_notes = render_notes.split("\n\nThe particle field", 1)[0] + "\n\n"
+            visibility = (
+                "Rebuild the varied catalogue with its saved algorithm and seed. Count selects "
+                "the base prefix, including the first eligible subject glows. The native matte "
+                "attenuates base background, Near background and Far particles.\n"
+            )
+        if authored:
+            render_notes = render_notes.replace(
+                "Count or\nAmount zero bypasses particles only. Depth zero bypasses only accents.",
+                "Count zero keeps authored points. Amount zero mutes particles. "
+                "Depth zero keeps base and authored particles.",
+            )
+            composition = composition.replace(
+                "In ascending base, near, far order", "In base, Near, Far, then authored list order"
+            ).replace(
+                "its exterior has no\nStars.", "its exterior integrates authored emission once."
+            )
+        text += f"Stars uses {algorithm}. " + render_notes + visibility
+        if authored:
+            text += (
+                f" Authored points use {AUTHORED_STARS_PROFILE}. Their centres and role profiles "
+                "stay fixed when the seed changes. In front requires unprotected native alpha "
+                "at the centre. Integrate Background through the native matte and across padding "
+                "with zero exterior alpha. Saved point placement preserves off-capture registration.\n"
+            )
+        text += composition
+        if (
+            mode == "native"
+            and "editable" in record["requested_variants"]
+            and ("result_finish" not in record or legacy_finish_stars_replay)
+        ):
+            replay = _STARS_NATIVE_REPLAY_START
+            if authored:
+                replay = replay.replace(
+                    'make_star_catalog(value["seed"], size)',
+                    'make_star_catalog(value["seed"], size, algorithm=record["stars"]["algorithm"])',
+                )
+            text += replay
+            if subject_aware or authored:
                 text += ', algorithm=record["stars"]["algorithm"]'
             text += _STARS_NATIVE_REPLAY_END
     if has_rim:
@@ -1993,8 +2056,14 @@ def _validate_delivery(
                 raise ValueError("Differing existing files")
             if name == "recipe.toml" and metadata["sha256"] != request_record["recipe_sha256"]:
                 raise ValueError("Recipe binding mismatch")
-            if name == "README.txt" and path.read_bytes() != _delivery_notes(request_record):
-                raise ValueError("Notes binding mismatch")
+            if name == "README.txt":
+                notes = path.read_bytes()
+                if notes != _delivery_notes(request_record) and not (
+                    "result_finish" in request_record
+                    and "stars" in request_record
+                    and notes == _delivery_notes(request_record, legacy_finish_stars_replay=True)
+                ):
+                    raise ValueError("Notes binding mismatch")
             if name in stars_hashes and metadata["sha256"] != stars_hashes[name]:
                 raise ValueError("Stars operand binding mismatch")
             if name in rim_hashes and metadata["sha256"] != rim_hashes[name]:
@@ -2270,6 +2339,8 @@ def _delivery_version(manifest: dict[str, Any]) -> str:
 
 def _upstream_delivery_version(manifest: dict[str, Any]) -> str:
     stars = manifest.get("stars")
+    if stars is not None and stars["schema_version"] == 2:
+        return AUTHORED_STARS_EXPORT_VERSION
     if (
         stars is not None
         and validate_stars_algorithm(stars["algorithm"]) == SUBJECT_STARS_ALGORITHM
@@ -2601,6 +2672,12 @@ def _delivery_request_record(
         subject_aware = stars["algorithm"] == SUBJECT_STARS_ALGORITHM
         particle_stage = "stars-subject-aware-base-near-far" if subject_aware else _STARS_CHAIN[-1]
         record["stars_compositing_chain"] = [*_STARS_CHAIN[:-1], particle_stage]
+        authored = stars["schema_version"] == 2
+        if stars["algorithm"] == VARIED_STARS_ALGORITHM:
+            record["stars_compositing_chain"][-1] = "stars-varied-base-near-far"
+        if authored:
+            record["stars_compositing_chain"].append(AUTHORED_STARS_PROFILE)
+            record["encoding"]["authored_stars"] = AUTHORED_STARS_PROFILE
         record["encoding"]["packages"]["scipy"] = importlib.metadata.version("scipy")
         if mode == "native":
             record["result_compositing"] += (
@@ -2608,7 +2685,9 @@ def _delivery_request_record(
                 "subject RGB for F in composition."
             )
             record["result_compositing"] += (
-                " Apply subject-aware Stars after Cloud and Mist."
+                " Apply automatic and authored Stars after Cloud and Mist."
+                if authored
+                else " Apply subject-aware Stars after Cloud and Mist."
                 if subject_aware
                 else " Apply base/near/far Stars after Cloud and Mist."
             )
@@ -2632,16 +2711,7 @@ def _delivery_request_record(
     if finish_binding is not None:
         record["result_finish"] = {
             **finish_binding,
-            "sampling": {
-                "version": "developed-centres-categorical-support-v1",
-                "native_dimensions_wh": list(size),
-                "mode": mode,
-                **(
-                    {"plan": sampling.to_dict()}
-                    if sampling is not None
-                    else {"source_rect_xyxy": list(rectangle)}
-                ),
-            },
+            "sampling": _finish_sampling_record(size, mode, rectangle, sampling),
         }
         for name, effect in finish_binding["effects"].items():
             record["effects"][name] = {
@@ -2789,18 +2859,14 @@ def _preflight_delivery_stars(
     algorithm: str = STARS_ALGORITHM,
     retained_bytes: int,
     needs_native_companion: bool,
+    margins: Margins | None = None,
 ) -> None:
     """Admit missing renders together, with a separate peak-memory bound per phase."""
     if not stars_active(settings):
         return
-    projected_visits = None
-    if sampling is not None:
-        from .series_framing import preflight_series_stars
-
-        projected_visits = preflight_series_stars(
-            sampling, size, settings, algorithm=algorithm, retained_bytes=retained_bytes
-        ).estimate.total_visits
-    if needs_native_companion:
+    projected_visits = 0
+    native_visits = 0
+    if needs_native_companion or margins is not None:
         native_visits = preflight_native_stars(
             settings,
             size,
@@ -2809,10 +2875,22 @@ def _preflight_delivery_stars(
             retained_bytes=retained_bytes,
             additional_native_bytes=size[0] * size[1],
         )
-        # Add margins decorates a native rectangle in each of its two writers.
-        primary_visits = native_visits if projected_visits is None else projected_visits
-        if native_visits + primary_visits > STARS_MAX_VISITS:
-            raise ProjectError("Combined Stars delivery exceeds 100 million work visits")
+    if sampling is not None:
+        from .series_framing import preflight_series_stars
+
+        projected_visits = preflight_series_stars(
+            sampling, size, settings, algorithm=algorithm, retained_bytes=retained_bytes
+        ).estimate.total_visits
+    elif margins is not None:
+        from .framing import preflight_framed_stars
+
+        projected_visits = native_visits + preflight_framed_stars(
+            size, margins, settings, algorithm=algorithm
+        )
+    elif needs_native_companion:
+        projected_visits = native_visits
+    if projected_visits + (native_visits if needs_native_companion else 0) > STARS_MAX_VISITS:
+        raise ProjectError("Combined Stars delivery exceeds 100 million work visits")
 
 
 def _export_delivery(
@@ -2856,11 +2934,24 @@ def _export_delivery(
         raise ProjectError("Stale export revision manifest; reload the selected result")
     source = json.loads(captured["source.json"])
     captured_manifest = json.loads(captured[manifest_name])
-    finish_bytes = 0
-    if any(name in captured_manifest for name in _FINISH_KINDS):
+    native_size = (source["metadata"]["width"], source["metadata"]["height"])
+
+    def estimate_finish(output_size: tuple[int, int], *, projected: bool = False) -> int:
         from .result_finish_store import preflight_result_finish
 
-        native_size = (source["metadata"]["width"], source["metadata"]["height"])
+        return preflight_result_finish(
+            project,
+            saved_asset(project, f"revisions/{revision}"),
+            captured_manifest,
+            native_size,
+            output_size,
+            projected=projected,
+            retained_bytes=20 * native_size[0] * native_size[1]
+            + 6 * output_size[0] * output_size[1],
+        )
+
+    finish_bytes = 0
+    if any(name in captured_manifest for name in _FINISH_KINDS):
         output_size = native_size
         if series is not None:
             from .series_framing import validate_series_settings
@@ -2878,19 +2969,8 @@ def _export_delivery(
             saved_placement = read_member_placement(project)
             if saved_placement is not None:
                 output_size = saved_placement.output_dimensions_wh
-        finish_bytes = (
-            preflight_result_finish(
-                project,
-                saved_asset(project, f"revisions/{revision}"),
-                captured_manifest,
-                native_size,
-                output_size,
-                projected=series is not None,
-                retained_bytes=20 * native_size[0] * native_size[1]
-                + 6 * output_size[0] * output_size[1],
-            )
-            or 0
-        )
+        # Admit known allocations before decoding. Charge projection once the layout is known.
+        finish_bytes = estimate_finish(output_size)
     base, alpha, manifest = validated_layer_inputs(project, revision, state["developed_id"])
     if _json_bytes(captured_manifest) != _json_bytes(manifest):
         raise ProjectError("Stale export revision manifest")
@@ -2936,6 +3016,8 @@ def _export_delivery(
             sampling = series_sampling_plan(placement.layout(alpha))
             width, height = placement.output_dimensions_wh
             settings, mode = placement.record(), "saved-placement"
+    if finish_bytes and sampling is not None and not sampling.identity:
+        finish_bytes = estimate_finish((width, height), projected=True)
     recipe = saved_asset(project, f"revisions/{revision}/recipe.toml").read_bytes()
     foreground, untextured_digest, pre_rim_digest = _delivery_selection(
         project, manifest, base, alpha, variants
@@ -3029,6 +3111,7 @@ def _export_delivery(
             algorithm=manifest["stars"]["algorithm"],
             retained_bytes=base.nbytes + alpha.nbytes,
             needs_native_companion=native_record is not None and binding is None,
+            margins=margins_settings,
         )
     # Conservative bound covers retained native operands, both pending deliveries and scratch.
     pending = base.nbytes * (22 if "background" in manifest else 18)
@@ -3627,6 +3710,7 @@ def _write_delivery(
                     margins_settings,
                     mist=result_mist,
                     cloud=result_cloud,
+                    stars=stars if stem == "result" else None,
                     finish=finish if stem == "result" else None,
                 )
                 if margins_settings is not None

@@ -36,7 +36,6 @@ from .project import (
     _read_json,
     digest,
 )
-from .repair import scalar16
 from .surface_material import MATERIAL_CANONICAL_LIMIT, MATERIAL_ENCODED_LIMIT
 
 if TYPE_CHECKING:
@@ -472,10 +471,13 @@ class _FinishBinding:
     settings: dict[str, Any]
     area: dict[str, Any]
     clear: Path
+    clear_sha256: str
 
 
-def _read_protection(path: Path, size_wh: tuple[int, int]) -> np.ndarray:
-    with open_mask_pixels(path) as image:
+def _read_protection(
+    path: Path, size_wh: tuple[int, int], *, expected_sha256: str | None = None
+) -> np.ndarray:
+    with open_mask_pixels(path, expected_sha256=expected_sha256) as image:
         if image.size != size_wh or image.mode != "L":
             raise ProjectError("Invalid Result finishing native protection dimensions or precision")
         protection = np.array(image)
@@ -486,11 +488,13 @@ def _read_protection(path: Path, size_wh: tuple[int, int]) -> np.ndarray:
     return protection != 0
 
 
-def _read_clear(path: Path, size_wh: tuple[int, int]) -> np.ndarray:
-    clear = scalar16(path)
-    if clear.shape != size_wh[::-1]:
-        raise ProjectError("Saved Result finishing Clear map differs from native geometry")
-    return clear
+def _read_clear(path: Path, size_wh: tuple[int, int], expected_sha256: str) -> np.ndarray:
+    with open_mask_pixels(path, expected_sha256=expected_sha256) as image:
+        if image.size != size_wh or image.mode not in {"I;16", "I;16B", "I;16L"}:
+            raise ProjectError(
+                "Saved Result finishing Clear map differs from native geometry or precision"
+            )
+        return np.array(image, dtype=np.uint16)
 
 
 def _read_binding(
@@ -543,15 +547,17 @@ def _read_binding(
         developed_id,
         size_wh,
     )
-    return _FinishBinding(settings, area, paths[f"{prefix}/clear16.png"])
+    return _FinishBinding(settings, area, paths[f"{prefix}/clear16.png"], record["clear_sha256"])
 
 
 @lru_cache(maxsize=128)
 def _validate_clear_and_material(
     clear_path: Path,
     clear_signature: tuple[int, ...],
+    clear_sha256: str,
     lock_path: Path,
     lock_signature: tuple[int, ...],
+    lock_sha256: str,
     area_bytes: bytes,
     developed_id: str,
     size_wh: tuple[int, int],
@@ -560,8 +566,8 @@ def _validate_clear_and_material(
     descriptor_bytes: bytes | None,
 ) -> None:
     area = parse_finish_json(area_bytes)
-    protection = _read_protection(lock_path, size_wh)
-    clear = _read_clear(clear_path, size_wh)
+    protection = _read_protection(lock_path, size_wh, expected_sha256=lock_sha256)
+    clear = _read_clear(clear_path, size_wh, clear_sha256)
     if not np.array_equal(clear, make_mist_clear(area, developed_id, protection)):
         raise ProjectError(
             "Saved Result finishing Clear map differs from authored area and protection"
@@ -646,22 +652,29 @@ def _retained_finish_action(
     return name, change
 
 
-def _validate_finish_inheritance(
-    project: Path,
-    directory: Path,
-    manifest: dict[str, Any],
-    size: tuple[int, int],
-    descriptor: dict[str, Any] | None,
-) -> None:
+def _finish_donor(project: Path, manifest: dict[str, Any], *, required: bool) -> dict[str, Any]:
     parent = manifest.get("parent")
     if (
         not isinstance(parent, str)
         or re.fullmatch(r"rev-[0-9]{3,}", parent) is None
         or parent == manifest["revision"]
     ):
+        if not required:
+            return {}
         raise ProjectError("Saved Result finishing requires a bound parent revision")
-    raw = _asset(project, f"revisions/{parent}/manifest.json").read_bytes()
+    try:
+        raw = _asset(project, f"revisions/{parent}/manifest.json").read_bytes()
+    except FileNotFoundError:
+        if not required:
+            return {}
+        raise
     donor = json.loads(raw)
+    if (
+        not required
+        and isinstance(donor, dict)
+        and not any(kind in donor for kind in FINISH_EFFECTS)
+    ):
+        return {}
     if (
         not isinstance(donor, dict)
         or digest(raw) != manifest.get("parent_manifest_sha256")
@@ -670,6 +683,17 @@ def _validate_finish_inheritance(
         or donor.get("complete") is not True
     ):
         raise ProjectError("Saved Result finishing parent manifest differs from its binding")
+    return donor
+
+
+def _validate_finish_inheritance(
+    project: Path,
+    directory: Path,
+    manifest: dict[str, Any],
+    size: tuple[int, int],
+    descriptor: dict[str, Any] | None,
+) -> None:
+    donor = _finish_donor(project, manifest, required=True)
     records = {name: manifest[name] for name in FINISH_EFFECTS if name in manifest}
     name, change = (
         _retained_finish_action(project, directory, manifest, records, size, descriptor)
@@ -717,8 +741,15 @@ def _read_saved_bindings(
         raise ProjectError("Invalid Result finishing revision directory")
     validate_finish_bindings(directory, manifest)
     kinds = [kind for kind in FINISH_EFFECTS if kind in manifest]
-    if not kinds and manifest.get("kind") == "prepare":
-        return {}, None, None, None
+    if not kinds:
+        donor = _finish_donor(project, manifest, required=False)
+        for kind in FINISH_EFFECTS:
+            if kind in donor:
+                raise ProjectError(
+                    f"Saved {finish_label(kind)} was not carried forward from its parent"
+                )
+        if manifest.get("kind") == "prepare":
+            return {}, None, None, None
     recipe_path = revision_asset(project, directory, manifest, "recipe.toml")
     recipe_raw = recipe_path.read_bytes()
     if digest(recipe_raw) != manifest["files"].get("recipe.toml"):
@@ -774,8 +805,10 @@ def _read_saved_bindings(
         _validate_clear_and_material(
             binding.clear,
             _file_signature(binding.clear),
+            binding.clear_sha256,
             lock,
             _file_signature(lock),
+            hashes[PROTECTION_ROLE],
             _json_bytes(binding.area),
             manifest["developed_id"],
             size,
@@ -804,7 +837,7 @@ def _operands(
     bindings: dict[str, _FinishBinding],
     developed_id: str,
     size: tuple[int, int],
-    lock: Path,
+    protection: np.ndarray,
     descriptor: dict[str, Any] | None,
     material: Path | None,
 ) -> ResultFinish:
@@ -816,7 +849,7 @@ def _operands(
         saved = bindings["surface_texture"]
         surface = SurfaceOperands(
             saved.settings,
-            _read_clear(saved.clear, size),
+            _read_clear(saved.clear, size, saved.clear_sha256),
             saved.area,
             developed_id,
             _read_material(material, descriptor),
@@ -824,9 +857,12 @@ def _operands(
     if "film_grain" in bindings:
         saved = bindings["film_grain"]
         grain = FinishEffectOperands(
-            saved.settings, _read_clear(saved.clear, size), saved.area, developed_id
+            saved.settings,
+            _read_clear(saved.clear, size, saved.clear_sha256),
+            saved.area,
+            developed_id,
         )
-    return surface, grain, _read_protection(lock, size)
+    return surface, grain, protection
 
 
 def read_result_finish(project: Path, directory: Path, manifest: dict[str, Any]) -> ResultFinish:
@@ -836,9 +872,11 @@ def read_result_finish(project: Path, directory: Path, manifest: dict[str, Any])
         if not bindings:
             return None, None, None
         assert lock is not None
-        return _operands(
-            bindings, manifest["developed_id"], _native_size(project), lock, descriptor, material
+        size = _native_size(project)
+        protection = _read_protection(
+            lock, size, expected_sha256=revision_hashes(manifest)[PROTECTION_ROLE]
         )
+        return _operands(bindings, manifest["developed_id"], size, protection, descriptor, material)
     except ProjectError:
         raise
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
@@ -1099,8 +1137,8 @@ def read_staged_result_finish(
         descriptor,
         rebuild_clear=any(binding.area["regions"] for binding in bindings.values()),
     )
-    surface, grain, protection = _operands(bindings, developed_id, size, lock, descriptor, material)
-    assert protection is not None
+    protection = _read_protection(lock, size, expected_sha256=hashes[PROTECTION_ROLE])
+    surface, grain, _ = _operands(bindings, developed_id, size, protection, descriptor, material)
     for operands in (surface, grain):
         if operands is not None and not np.array_equal(
             operands.clear16, make_mist_clear(operands.area, developed_id, protection)

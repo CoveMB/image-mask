@@ -964,10 +964,12 @@ Keep the native companion with a framed delivery. See the
 
 ## Stars
 
-Stars adds optional continuous points and fine stardust to the saved **Result**.
-New applications use the saved matte to occlude rear stars and favor a few
-foreground glints near tips and other protruding shapes. Their soft halos
-can cross the subject edge. The existing field shows through clear background.
+Stars adds continuous points and fine stardust to the saved **Result**.
+A new automatic pattern mixes sizes and brightness, with occasional rays.
+It aims for two to four larger, separated foreground glows on a suitably
+sized, unprotected subject at the default Depth. Smaller or more restricted
+subjects can receive fewer glows. The halos can cross the silhouette.
+The matte blocks rear light at opaque pixels and transmits part of it at soft edges.
 Its Surface relief section shapes existing subject colour with one Lift oval
 and one Shade oval. Particle depth adds a few soft near/far accents. These are
 authored appearance controls; they do not infer a petal surface, reconstruct
@@ -977,13 +979,14 @@ comparisons when deciding whether the photographed detail needs adjustment.
 
 1. Load the matching complete working view. For Apply on an unaccepted revision,
    check **Explicitly compare Stars on an unaccepted candidate**.
-2. Open **Stars**, select **Stars ON**, and set **Number of stars**, **Amount (%)**
-   and **Seed**. **Next star pattern** increments the seed, wrapping after
-   4,294,967,295. Changing the pattern leaves your relief ovals in place.
+2. Open **Stars**, select **Stars ON**, and set **Number of stars** and **Amount (%)**.
+   The first automatic draft chooses a local random seed. You can type a seed
+   or use **Next star pattern** to advance the displayed seed, with wraparound
+   after 4,294,967,295. The draft keeps its seed during preview, Apply and retry.
+   A new pattern keeps placed stars and relief ovals.
 3. For depth accents, raise **Particle depth (%)** and select **Near**, **Far** or
-   **Both**. Near uses the same glint placement as base stars. Far follows the
-   matte's occlusion. The seed and local matte shape can yield zero foreground
-   glints. Partial alpha lets some rear light through.
+   **Both**. Near can strengthen the new foreground glows and add a few open-sky
+   accents. Far stays behind the subject.
 4. For relief, choose **Lift** or **Shade** in **Oval to edit**, select
    **Add selected oval**, and enable **Surface relief**. Use canvas
    placement/handles, or enter native centre, radii, rotation and softness
@@ -992,22 +995,24 @@ comparisons when deciding whether the photographed detail needs adjustment.
    degree. Set Lift and Shade EV independently. **Clear selected oval** leaves
    that role unconfigured. A missing oval never means the entire image. This
    geometry is independent of Background light.
-5. Select **Apply Stars**. Form edits remain unapplied until this action succeeds.
-   Applying the same settings on a historical Stars result creates a new
-   subject-aware revision. Reopening the older revision uses its saved renderer.
+5. Select **Apply Stars**. The current automatic generator stays in use for
+   ordinary Apply, including edits that add or move points on a v1 or v2 field.
+   A typed seed or **Next star pattern** explicitly selects the current generator.
+   Historical revisions reopen with their saved generator and points.
    Inspect matching native crops, then the intended delivery size. **Compare
    Stars OFF** bypasses both stages; **Compare Relief OFF** retains all particles;
-   **Compare Depth OFF** retains base stars and relief. Only one comparison is
+   **Compare Depth OFF** retains base stars, placed stars and relief. Only one comparison is
    active at a time. The three comparisons are available on a viewed renderable
    revision with saved Stars ON and no active edge preview, including a qualifying
    historical view. They use the selected saved settings and leave the draft intact.
 6. On the matching complete working view with saved Stars ON, use **Turn Stars
-   OFF** to disable both stages while keeping the saved settings and ovals. The
+   OFF** to disable both stages while keeping the saved settings, points and ovals. The
    candidate checkbox is required only for Apply on an unaccepted base. A different
    pending form remains available. **Reload saved Stars** replaces it with the
    current saved settings. **Rebind pending Stars** keeps pending values when the
    source, native dimensions, alpha and hard protection still match and the saved
-   Stars record agrees with the draft's previous binding. If a concurrent edit to
+   Stars record agrees with the draft's previous binding. Point edits in saved
+   placement also require the same registered placement. If a concurrent edit to
    the project drafts prevented automatic rebind, explicit rebind can also use
    the record from that draft's own verified publication. The same source,
    dimensions, alpha and protection checks still apply.
@@ -1016,8 +1021,8 @@ comparisons when deciding whether the photographed detail needs adjustment.
 | --- | --- | --- |
 | Stars ON | OFF | Master for both relief and particles |
 | Number of stars | 192 | Integer 0–8192, a stable prefix before clipping/protection/occlusion |
-| Amount (%) | 35 | 0–100; strength of base and depth particles |
-| Seed | 1 | Integer 0–4,294,967,295 |
+| Amount (%) | 35 | 0–100, controls automatic and placed particles |
+| Seed | Chosen on first automatic draft | Integer 0–4,294,967,295 |
 | Particle depth (%) | 0 | 0–100; up to four near and twelve far accents in addition to Count |
 | Depth placement | Both | Near, Far or Both; switching classes does not move their points |
 | Surface relief | OFF | One optional Lift oval and one optional Shade oval |
@@ -1026,12 +1031,29 @@ comparisons when deciding whether the photographed detail needs adjustment.
 | Oval radii | Unconfigured | Each 0.5 px to twice the longer native axis |
 | Oval rotation / softness | Per authored oval | [0,360) degrees and 0.05–1 |
 
-Count 0 and Amount 0 disable **particles only**. Relief can remain visible with
-either at zero. Depth 0 removes only the additional accents. Base stars still
-use the matte. The first 192 base
-entries are ordinary points, with only three possible ray profiles; increasing
-Count beyond 192 adds fine dust without moving or renormalizing existing stars.
-The selected count is not a promise of that many individually visible points.
+Count zero disables the automatic field. Amount zero mutes automatic and placed
+particles. Relief can remain visible with either at zero. Depth zero keeps the
+base field and its foreground glows. Higher counts preserve the existing
+prefix and increasingly add fine dust. Occlusion and hard protection can
+reduce the number of visible lights.
+
+### Place or move a star
+
+Choose the working **Result**, or select **Open saved placement for Stars** to
+work on the centered view. Select **Add star here**, then click or tap the image.
+Black placement padding accepts a Background point. An unprotected subject
+pixel suggests **In front**. Set **Star role** before clicking to use an explicit
+role, including **Background** behind the subject.
+The selected point reports hidden, blocked or unsupported placement.
+
+For keyboard placement, enter **Star X (native pixels)** and **Star Y (native
+pixels)**, choose **Star role** or **Suggest from mask**, then select **Set star
+position**. Choose a point in **Placed stars** to move or remove it. **Cancel
+placement** or Escape ends the armed action. Markers show pending positions.
+Apply edits in one **Point view** at a time. A new point-only look starts with
+Count zero unless you have already set a Count. Up to 64 points can be saved.
+Padding can have negative native coordinates. An in-front point whose support
+later disappears stays in the list and renders again when support returns.
 
 Lift is tempered near bright linear RGB values, while Shade uses a common
 linear RGB gain. These mild controls preserve colour ratios and are not the
@@ -1042,15 +1064,18 @@ Source, Alpha, Black, Gray, White, transparent views, saved foreground and
 captured RGB locks keep their established inputs. Spatial-fade highlight
 strength is computed from the foreground before relief.
 
-Apply receipts preserve edits made while processing. Preparing, completing a
-matte, repairing or restoring does not quietly apply a pending Stars draft.
+Apply receipts preserve edits made while processing, including after reloading
+the same browser tab with a matching receipt. If the Result changes before a
+point's location check finishes, place the point again when prompted. Preparing,
+completing a matte, repairing or restoring does not quietly apply a pending Stars draft.
 When a changed alpha or protection makes a draft incompatible, reload and
 re-enter the intended settings. No Stars action supplies photographic acceptance.
 Stars stays with this source project and cannot be exported as a portable
 Appearance recipe.
 
 **Add margins** copies the completed native Result exactly into the final
-delivery. The padding receives existing backdrop/atmosphere, without new Stars.
+delivery and adds authored light once in the exterior. Automatic stars use
+native support.
 Its reduced preview samples unchanged and relieved native composites according
 to the complete mapped lock footprint, then integrates particles before RGB8
 conversion. **Match series** integrates particles over their actual mapped
@@ -1066,9 +1091,9 @@ mask editable in native coordinates. [Library placement and finals](library.md)
 
 Choose `editable` for a reconstructable final delivery. A Stars-bearing delivery
 retains the exact alpha asset, hard protection, settings, pre-relief foreground
-and remaining composition operands. New subject-aware Stars uses delivery
-version 13, including OFF. Historical deliveries use the version associated
-with their saved algorithm and Rim Light presence. Keep any framed primary
+and remaining composition operands. Versioned Stars edits use delivery version
+14, including OFF. Historical deliveries retain versions 11–13 according to their
+saved algorithm and Rim Light presence. Keep any framed primary
 with its native editable companion.
 
 Large Count, broad regions, extreme layouts or extensive review evidence can
@@ -1391,9 +1416,11 @@ is 0–100%, Scale is 25–400%, Rotation is clockwise from 0° to below 360°, 
 each position is within ± twice the longer native dimension. At 100%, one tile
 sample spans one native pixel before rotation. Soft light preserves exact black
 and white. **Screen** can intentionally lift black toward charcoal. To supply a
-material, choose one opaque grayscale PNG8 or PNG16. The limit is 8 MiB
-encoded, 2–4096 pixels on each axis and 4,194,304 pixels total. A successful
-Apply stores a canonical copy in the project.
+material, choose one opaque grayscale PNG8 or PNG16 with identity orientation
+or no orientation metadata. The limits are 8 MiB encoded, 2–4096 pixels on each
+axis and 4,194,304 pixels total. A successful Apply stores a canonical copy in
+the project. Cancelling a replacement after its upload starts returns to the
+revision’s saved material or Fine paper.
 
 **Film grain** starts at **Amount** 15%, **Size** 1.5 native pixels,
 **Roughness** 40%, and **Seed** 1. Amount and Roughness range from 0–100%,

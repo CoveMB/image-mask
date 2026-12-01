@@ -19,6 +19,7 @@ from test_viewer import http, running
 from test_viewer_page import run_page
 
 from blackmask import operations
+from blackmask import project as project_store
 from blackmask.export import render_saved_result_with_alpha
 from blackmask.pixel_math import result_rgb8
 from blackmask.stars import default_stars_settings
@@ -52,6 +53,128 @@ def test_snapshot_apply_receipt_and_reopen(tmp_path):
         assert current["accepted_revision"] == base["revision"]
     with running(project) as reopened:
         assert _row(reopened.snapshot(), receipt["revision"]) == saved
+
+
+def test_stars_point_suggestion_uses_bound_native_matte_and_placement(tmp_path):
+    from test_member_presentations import write_placement
+
+    project, _, base = fixture_project(tmp_path)
+    with running(project) as server:
+        initial = server.snapshot()
+        row = _row(initial, base["revision"])
+        request = {
+            "developed_id": initial["developed_id"],
+            "revision": row["revision"],
+            "revision_manifest_sha256": row["revision_manifest_sha256"],
+            "center_xy": [3.5, 1.5],
+            "view": "native",
+        }
+        status, data, _ = http(server, "/api/stars-point", "POST", request)
+        assert status == 200 and json.loads(data)["suggested_role"] == "foreground"
+        request["center_xy"] = [0.5, 1.5]
+        status, data, _ = http(server, "/api/stars-point", "POST", request)
+        assert status == 200 and json.loads(data)["suggested_role"] == "background"
+        request["center_xy"] = [-0.5, 1.5]
+        assert http(server, "/api/stars-point", "POST", request)[0] == 409
+        write_placement(
+            project, row["revision"], initial["developed_id"], row["revision_manifest_sha256"]
+        )
+        request["view"] = server.snapshot()["stars_placement"]["sha256"]
+        status, data, _ = http(server, "/api/stars-point", "POST", request)
+        assert status == 200 and json.loads(data)["padding"]
+        write_placement(
+            project,
+            row["revision"],
+            initial["developed_id"],
+            row["revision_manifest_sha256"],
+            translation_xy=(1, 1),
+        )
+        assert http(server, "/api/stars-point", "POST", request)[0] == 409
+        assert server.snapshot()["working_revision"] == row["revision"]
+
+
+def test_padding_edit_tracks_which_working_matte_fits_the_placement(tmp_path):
+    from test_matte_operations import approve, run_matte
+    from test_member_presentations import write_placement
+    from test_operations import edits, request
+    from test_stars_lifecycle import stars_edit
+
+    from blackmask.presentations import read_member_placement, render_placed_result
+    from blackmask.project import ProjectError, _json_bytes, digest
+
+    project, _, base = fixture_project(tmp_path)
+    revision, developed = base["revision"], base["developed_id"]
+    origin = project / "revisions" / revision / "manifest.json"
+    write_placement(
+        project, revision, developed, digest(origin.read_bytes()), translation_xy=(-1, 1)
+    )
+    raw = json.loads((project / "member-placement.json").read_bytes())
+    token = digest(_json_bytes(raw))
+    placement = read_member_placement(project)
+    render_placed_result(project, revision, placement)
+    config = dict(settings(), star_count=0)
+    original = {"id": "padding", "center_xy": [2.5, -0.5], "role": "background"}
+    authored = operations.apply_operation(
+        project, stars_edit(project, config, [original], view=token)
+    )
+    old_points = authored["stars"]["settings"]["authored"]
+    guide = {"id": "empty", "role": "background", "shape": "rectangle", "xyxy": [0, 0, 1, 1]}
+    prepared = operations.apply_operation(
+        project, request(project, guide_edits_file=edits(project, [guide]))
+    )
+    approve(project, prepared)
+    working = run_matte(project)
+    assert working["stars"]["settings"]["authored"] == old_points
+    with pytest.raises(ProjectError, match="Placement clips nonzero native alpha"):
+        render_placed_result(project, working["revision"], placement)
+
+    with running(project) as server:
+        row = _row(server.snapshot(), working["revision"])
+        lookup = {
+            "developed_id": developed,
+            "revision": row["revision"],
+            "revision_manifest_sha256": row["revision_manifest_sha256"],
+            "center_xy": [3.5, -0.5],
+            "view": token,
+        }
+        status, body, _ = http(server, "/api/stars-point", "POST", lookup)
+        assert status == 409 and b"Placement clips nonzero native alpha" in body
+
+    moved = dict(original, center_xy=[3.5, -0.5])
+    with pytest.raises(ProjectError, match="Placement clips nonzero native alpha"):
+        operations.apply_operation(project, stars_edit(project, config, [moved], view=token))
+    kept = operations.apply_operation(
+        project, stars_edit(project, dict(config, amount=0.4), [original])
+    )
+    assert kept["stars"]["settings"]["authored"] == old_points
+
+
+@pytest.mark.parametrize("series_mode", [False, True])
+def test_presentation_preview_validates_master_pixels_once_per_request(tmp_path, series_mode):
+    from test_framing import margins
+    from test_series_framing import series_settings
+
+    project, _, base = fixture_project(tmp_path)
+    with running(project) as server:
+        state = server.snapshot()
+        row = _row(state, base["revision"])
+        data = {
+            "developed_id": state["developed_id"],
+            "revision": row["revision"],
+            "revision_manifest_sha256": row["revision_manifest_sha256"],
+        }
+        if series_mode:
+            route = "/api/series-preview"
+            data["settings"] = series_settings(output_width_px=17, output_height_px=19).to_dict()
+        else:
+            route = "/api/framing-preview"
+            data["margins"] = margins()
+        with patch.object(
+            project_store, "_developed_identity", wraps=project_store._developed_identity
+        ) as pixels:
+            status, body, _ = http(server, route, "POST", data)
+        assert status == 200, body
+        assert pixels.call_count == 1
 
 
 def test_stars_relief_depth_compare_modes(tmp_path):
@@ -161,6 +284,260 @@ async function complete(settings, changes={}) {
   await refresh();return row;
 }
 """
+
+
+STARS_POINT_PAGE = (
+    STARS_PAGE
+    + r"""
+let nextPoint = 0;
+Object.defineProperty(globalThis, 'crypto', {value:{
+  randomUUID(){return 'point-' + ++nextPoint;},
+  getRandomValues(values){values[0]=24681012; return values;}
+}});
+const pointFetch = fetch;
+globalThis.fetch = async(path, options) => path==='/api/stars-point'
+ ? {ok:true,json:async()=>({suggested_role:'foreground',alpha:65535,protected:false,padding:false})}
+ : pointFetch(path, options);
+async function resultReady(){
+  await ready();
+  $('panel').value='result'; await $('panel').onchange();
+}
+async function keyboardPoint(x,y){
+  await $('starsAddPoint').onclick();
+  $('starsPointX').value=String(x); $('starsPointY').value=String(y);
+  await $('starsSetPoint').onclick();
+}
+function holdStarsLookups(){
+  const fallback=fetch, pending=[];
+  globalThis.fetch=async(path, options)=>path==='/api/stars-point'
+    ? new Promise((resolve,reject)=>pending.push({
+        succeed:info=>resolve({ok:true,json:async()=>info}),
+        fail:message=>reject(Error(message)),
+      }))
+    : fallback(path, options);
+  return pending;
+}
+"""
+)
+
+
+STARS_PLACED_PAGE = (
+    STARS_POINT_PAGE
+    + r"""
+servedState.stars_placement={sha256:'c'.repeat(64),output_dimensions_wh:[110,90],translation_xy:[5,5]};
+const nativeFetch=fetch;
+globalThis.fetch=async(path, options)=>{
+  if(path.startsWith('/placed/')) return {ok:true,blob:async()=>new Blob(['synthetic placement'])};
+  if(path==='/api/stars-point' && JSON.parse(options.body).center_xy[0]<0)
+    return {ok:true,json:async()=>({suggested_role:'background',alpha:0,protected:false,padding:true})};
+  return nativeFetch(path, options);
+};
+async function placedReady(){
+  await resultReady();
+  await $('starsPlaced').onclick();
+  $('libraryPlacedImage').onload();
+}
+"""
+)
+
+
+def test_reloaded_stars_draft_reconciles_later_points_with_the_verified_receipt():
+    run_page(
+        STARS_POINT_PAGE
+        + r"""
+const stored = new Map();
+globalThis.sessionStorage = {getItem:key=>stored.get(key)??null,
+  setItem:(key,value)=>stored.set(key,value), removeItem:key=>stored.delete(key)};
+await resultReady();
+await keyboardPoint(33.25,21.5);
+await $('starsApply').onclick();
+const first = posts.at(-1).stars;
+assert.equal(first.authored.length,1);
+await keyboardPoint(40.25,19.5);
+const both = structuredClone(starsDraft.points);
+assert.equal(both.length,2);
+starsDraft = starsSubmission = null;
+actionWasRunning = false;
+servedState.inputs_digest += '-published';
+await complete({...first.settings, authored:first.authored.map(point=>({...point,profile_version:1}))});
+assert.deepEqual(starsDraft.points,both);
+assert.equal(starsDraft.base.base_revision,servedState.working_revision);
+await view(servedState.revisions.at(-1));
+assert.doesNotMatch($('starsDraftStatus').textContent,/Stale/);
+$('starsCandidate').checked=true; $('starsCandidate').onchange();
+assert.equal($('starsApply').disabled,false);
+await $('starsApply').onclick();
+assert.deepEqual(posts.at(-1).stars.authored,both);
+"""
+    )
+
+
+def test_point_still_being_checked_when_apply_finishes_reports_retry():
+    run_page(
+        STARS_POINT_PAGE
+        + r"""
+await resultReady();
+await keyboardPoint(33.25,21.5);
+await $('starsApply').onclick();
+const first=posts.at(-1).stars, pending=holdStarsLookups();
+const adding=keyboardPoint(40.25,19.5);
+while(!pending.length) await Promise.resolve();
+await complete({...first.settings,authored:first.authored.map(point=>({...point,profile_version:1}))});
+pending[0].succeed({suggested_role:'foreground',alpha:65535,protected:false,padding:false});
+await adding;
+assert.deepEqual(starsDraft.points,first.authored);
+assert.match($('starsPointStatus').textContent,/place.*again/i);
+"""
+    )
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_only_active_point_lookup_reports_errors(cancelled):
+    run_page(
+        STARS_POINT_PAGE
+        + r"""
+await resultReady();
+const pending=holdStarsLookups(), adding=keyboardPoint(33.25,21.5);
+while(!pending.length) await Promise.resolve();
+if (CANCELLED) await $('starsCancelPoint').onclick();
+pending[0].fail('synthetic lookup failure');
+await adding;
+assert.equal($('message').textContent,CANCELLED?'':'synthetic lookup failure');
+assert.deepEqual(starsDraft.points,[]);
+""".replace("CANCELLED", str(cancelled).lower())
+    )
+
+
+@pytest.mark.parametrize("count", [192, 256])
+def test_first_point_preserves_explicit_count_entered_while_stars_are_off(count):
+    run_page(
+        STARS_POINT_PAGE
+        + f"""
+await resultReady();
+edit('starsCount',{count});
+assert.equal($('starsEnabled').checked,false);
+await keyboardPoint(33.25,21.5);
+await $('starsApply').onclick();
+assert.equal(posts.at(-1).stars.settings.star_count,{count});
+assert.equal(posts.at(-1).stars.settings.seed,24681012);
+assert.equal(posts.at(-1).stars.pattern,'new');
+"""
+    )
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_point_inspection_ignores_saved_placement_reply_after_switch_to_native(failed):
+    run_page(
+        STARS_PLACED_PAGE
+        + r"""
+await placedReady();
+await keyboardPoint(-.5,3);
+const pending=holdStarsLookups();
+await $('starsPoints').onchange();
+assert.equal(pending.length,1);
+$('starsPointView').value='native';
+await $('starsPointView').onchange();
+if (FAILED) pending[0].fail('stale placement error');
+else pending[0].succeed({padding:true,protected:false,alpha:0});
+await new Promise(resolve=>setImmediate(resolve));
+assert.match($('starsPointStatus').textContent,/Open saved placement to inspect/);
+""".replace("FAILED", str(failed).lower())
+    )
+
+
+def test_removing_last_pending_padding_point_releases_its_placement_binding():
+    run_page(
+        STARS_PLACED_PAGE
+        + r"""
+await placedReady();
+await keyboardPoint(-.5,3);
+await keyboardPoint(-1.5,4);
+await $('starsRemovePoint').onclick();
+assert.equal(starsDraft.pointView,'c'.repeat(64));
+$('starsPoints').value=starsDraft.points[0].id;
+await $('starsPoints').onchange();
+await $('starsRemovePoint').onclick();
+edit('starsAmount',41);
+servedState.stars_placement.sha256='d'.repeat(64);
+await refresh();
+assert.doesNotMatch($('starsDraftStatus').textContent,/Stale/);
+await $('starsApply').onclick();
+assert.equal(posts.at(-1).stars.view,'native');
+assert.equal(posts.at(-1).stars.settings.amount,.41);
+assert.deepEqual(posts.at(-1).stars.authored,[]);
+"""
+    )
+
+
+def test_pointer_honors_explicit_background_on_opaque_subject():
+    run_page(
+        STARS_POINT_PAGE
+        + r"""
+await resultReady();
+await $('starsAddPoint').onclick();
+$('starsPointRole').value='background';
+const [clientX,clientY]=nativeToScreen([30.5,20.5],canvas.getBoundingClientRect(),
+  [canvas.width,canvas.height],transform,crop);
+canvas.onpointerdown({clientX,clientY,button:0});
+for(let i=0;i<20 && starsPointLookup;i++) await Promise.resolve();
+assert.equal(starsDraft.points.length,1);
+assert.equal(starsDraft.points[0].role,'background');
+assert.match($('starsPointStatus').textContent,/opaque/);
+"""
+    )
+
+
+def test_escape_cancels_placement_from_its_coordinate_controls():
+    run_page(
+        STARS_POINT_PAGE
+        + r"""
+await resultReady();
+await $('starsAddPoint').onclick();
+let prevented=false;
+$('starsPointControls').onkeydown({key:'Escape',preventDefault(){prevented=true;}});
+assert.equal(prevented,true);
+assert.equal($('starsAddPoint').ariaPressed,'false');
+assert.deepEqual(starsDraft.points,[]);
+"""
+    )
+
+
+def test_new_automatic_seed_survives_failure_and_combines_with_authored_draft():
+    run_page(
+        STARS_PAGE
+        + r"""
+const draws = [];
+Object.defineProperty(globalThis, 'crypto', {value:{
+ getRandomValues(values){ draws.push(values.length); values[0]=24681012; return values; },
+ randomUUID(){return '1'.repeat(32);}
+}});
+const starsFetch = fetch;
+globalThis.fetch = async(path, options) => path==='/api/stars-point'
+ ? {ok:true,json:async()=>({suggested_role:'foreground',alpha:16384,protected:false,padding:false})}
+ : starsFetch(path, options);
+await ready();
+$('panel').value='result'; await $('panel').onchange();
+await $('starsAddPoint').onclick();
+assert.equal($('starsPointX').value,'');
+$('starsPointX').value='33.25'; $('starsPointY').value='21.5';
+await $('starsSetPoint').onclick();
+assert.equal($('starsCount').value,'0');
+assert.deepEqual(draws, []);
+edit('starsCount',128);
+assert.equal($('starsSeed').value,'24681012');
+await $('starsApply').onclick();
+const first = posts.at(-1).stars;
+assert.equal(first.action,'edit');assert.equal(first.pattern,'new');
+assert.equal(first.settings.seed,24681012);
+assert.deepEqual(first.authored.map(({center_xy, role})=>({center_xy, role})), [
+ {center_xy:[33.25,21.5],role:'foreground'}
+]);
+servedState.action={running:false,name:'effects',error:'synthetic test failure',result:null};
+await refresh(); await $('starsApply').onclick();
+assert.deepEqual(posts.at(-1).stars, first);
+assert.deepEqual(draws,[1]);
+"""
+    )
 
 
 def test_snapshot_apply_receipt_and_later_edits():

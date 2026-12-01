@@ -442,9 +442,10 @@ no model download, and is not part of portable Appearance recipes.
 
 Treat Lift and Shade as authored regions on photographed colour, not inferred
 three-dimensional surfaces. They neither repair an unwanted matte nor recover
-unrecorded detail. **Apply Stars** uses the saved matte automatically. Evaluate
-the quietness of the subject interior, the soft glints near protruding tips and
-clear background on matching crops. Particle depth controls optional accents.
+unrecorded detail. A new automatic pattern uses the saved matte and hard
+protection to place a few foreground glows. Evaluate their core and halo at
+the intended viewing size, alongside subject texture, partial edges and clear
+background. Particle depth controls optional accents.
 Do not replace Local exposure or Local texture settings to emulate Stars.
 Their [independent evaluation](validation.md#local-texture) remains useful when
 the user intends a tonal or detail adjustment. [Rim Light](workflow.md#rim-light)
@@ -453,8 +454,8 @@ is an independent control between Local texture and Shadow fade.
 Keep **Stars ON** for the paired native crop comparison. For F-only, use a
 positive **Number of stars** and **Amount (%)**, with **Surface relief** OFF
 and **Particle depth (%)** at zero. For relief-only, enable **Surface relief**
-with a configured oval and positive EV, and set **Number of stars** or
-**Amount (%)** to zero. Compare both against the combined base particles and
+with a configured oval and positive EV, and set **Amount (%)** to zero.
+Count zero keeps placed particles. Compare both against the combined base particles and
 relief on the same crop. At a fixed seed, Count and positive depth amount,
 compare Near, Far and Both, then inspect the intended delivery scale. Watch
 focal insect detail, bright flecks, flattened folds, oval transitions, soft
@@ -468,6 +469,13 @@ checks and candidate permission. Saved A and pending B remain distinct through
 prepare/matte/repair/restore. Compatible rebind also requires the same alpha;
 otherwise reload and re-enter the intended draft. Disable preserves saved
 settings and ovals, and does not erase unrelated pending work.
+
+For explicit placement, use the versioned Stars edit and the current bound
+view. Keep the saved seed and `pattern: "keep"` when adding, moving or deleting
+points on an older field. Use `pattern: "new"` for a deliberate reroll or typed
+replacement seed. Use Count zero for a point-only look. Obtain the registered
+placement identity for points in saved padding and keep the draft separate from
+Apply until the desired position and role are clear.
 
 Deliver editable output for a reconstructable final handoff. Preserve the exact
 bound alpha PNG, categorical protection, settings and pre-relief foreground,

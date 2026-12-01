@@ -596,6 +596,166 @@ def test_browser_controls_restart_and_offline_recovery(tmp_path):
         (tmp_path / "browser-receipt.json").write_text(json.dumps(receipt, indent=2))
 
 
+def test_browser_stars_places_in_padding_and_petals_then_rerolls_and_exports(tmp_path):
+    require_browser_lane()
+    from unittest.mock import patch
+
+    from playwright.sync_api import expect, sync_playwright
+    from test_matte_operations import StubSession
+    from test_operations import request
+    from test_stars_project import settings
+    from test_subject_stars import flower_alpha
+
+    from blackmask import library, members, operations
+    from blackmask.project import _json_bytes, digest
+
+    config_file, _, source, _ = imported_project(tmp_path)
+    config = library.load_storage_config(config_file)
+    flower = flower_alpha((96, 64)) / 65535
+    with (
+        patch.object(operations, "VitMatteSession", StubSession),
+        patch.object(StubSession, "predict", return_value=(flower, {"fixture": "flower"})),
+    ):
+        base = operations.apply_operation(
+            source, request(source, kind="matte"), model_cache=tmp_path, storage_config=config
+        )
+    operations.accept_revision(source, base["revision"], storage_config=config)
+    original = operations.apply_operation(
+        source,
+        request(
+            source,
+            kind="effects",
+            scope_xyxy=[0, 0, 96, 64],
+            candidate_comparison=False,
+            stars={"action": "apply", "settings": dict(settings(), star_count=128)},
+        ),
+        storage_config=config,
+    )
+    operations.accept_revision(source, original["revision"], storage_config=config)
+    project = members.fork_member(
+        config,
+        source,
+        "projects",
+        "Stars flower",
+        revision=original["revision"],
+        manifest_sha256=original["revision_manifest_sha256"],
+    )
+    revision = read_project(project)["working_revision"]
+    assert revision
+    manifest = project / "revisions" / revision / "manifest.json"
+    (project / "member-placement.json").write_bytes(
+        _json_bytes(
+            {
+                "schema_version": 1,
+                "kind": "member-placement",
+                "scale": 1,
+                "rgb8_encoding": "ordinary",
+                "developed_id": original["developed_id"],
+                "source_revision": revision,
+                "revision_manifest_sha256": digest(manifest.read_bytes()),
+                "output_dimensions_wh": [128, 96],
+                "translation_xy": [16, 16],
+            }
+        )
+    )
+    receipt: dict[str, object] = {}
+    with (
+        sync_playwright() as playwright,
+        running_process(project, config_file, tmp_path) as server,
+        browser_session(playwright, server, tmp_path, "stars-placement", receipt) as page,
+    ):
+        page.locator("#panel").select_option("result")
+        ready(page)
+        page.get_by_role("button", name="Open saved placement for Stars").click()
+        image = page.locator("#libraryPlacedImage")
+        expect(image).to_be_visible()
+        page.wait_for_function("document.querySelector('#libraryPlacedImage').naturalWidth > 0")
+        image.evaluate("(image) => Object.assign(image.style, {width:'480px', height:'168px'})")
+
+        def place(x, y, *, letterbox=False):
+            add = page.get_by_role("button", name="Add star here")
+            add.press("Enter")
+            expect(page.get_by_label("Star X (native pixels)")).to_be_focused()
+            image.scroll_into_view_if_needed()
+            box = image.bounding_box()
+            assert box
+            scale = min(box["width"] / 128, box["height"] / 96)
+            left = box["x"] + (box["width"] - 128 * scale) / 2
+            top = box["y"] + (box["height"] - 96 * scale) / 2
+            if letterbox:
+                page.mouse.click(box["x"] + 5, top + 40)
+                expect(page.locator("#starsPoints option")).to_have_count(1)
+            page.mouse.click(left + (x + 16) * scale, top + (y + 16) * scale)
+
+        place(-6.5, 30.5, letterbox=True)
+        expect(page.locator("#starsPointStatus")).to_contain_text("saved placement padding")
+        expect(page.locator("#starsPlacedMarkers span")).to_have_count(1)
+        place(50.5, 30.5)
+        expect(page.locator("#starsPointStatus")).to_contain_text("In front")
+        add = page.get_by_role("button", name="Add star here")
+        add.press("Enter")
+        page.get_by_label("Star X (native pixels)").fill("44.25")
+        page.get_by_label("Star Y (native pixels)").fill("37.5")
+        setter = page.get_by_role("button", name="Set star position")
+        setter.press("Enter")
+        expect(page.locator("#starsPointStatus")).to_contain_text("In front")
+        page.get_by_label("Star X (native pixels)").fill("43.25")
+        setter.press("Enter")
+        expect(page.locator("#starsPointStatus")).to_contain_text("In front")
+        expect(page.locator("#starsApply")).to_be_disabled()
+        page.locator("#starsCandidate").check()
+        held = []
+        page.route("**/api/action", lambda route: held.append(route))
+        with page.expect_request(lambda req: req.url.endswith("/api/action")):
+            page.locator("#starsApply").press("Enter")
+        expect(page.locator("#starsAmount")).to_be_enabled()
+        page.locator("#starsAmount").fill("47")
+        assert len(held) == 1
+        with page.expect_response(
+            lambda response: (
+                response.url.endswith("/api/state")
+                and response.json()["action"].get("name") == "effects"
+                and not response.json()["action"]["running"]
+                and response.json()["action"].get("result", {}).get("parent") == revision
+            ),
+            timeout=60000,
+        ):
+            held[0].continue_()
+        page.unroute("**/api/action")
+        expect(page.locator("#starsDraftStatus")).to_contain_text("Unapplied")
+        expect(page.locator("#starsSavedStatus")).to_contain_text("Saved Stars ON")
+        expect(page.locator("#starsCandidate")).to_be_enabled(timeout=20000)
+        expect(page.locator("#starsAmount")).to_have_value("47")
+        expect(page.locator("#starsApply")).to_be_disabled()
+        pinned = json.loads(
+            (
+                project / "revisions" / read_project(project)["working_revision"] / "manifest.json"
+            ).read_bytes()
+        )["stars"]
+        points = pinned["settings"]["authored"]
+        assert pinned["algorithm"] == original["stars"]["algorithm"]
+        assert [point["role"] for point in points] == ["background", "foreground", "foreground"]
+        assert abs(points[0]["center_xy"][0] + 6.5) < 0.8
+        assert points[2]["center_xy"] == [43.25, 37.5]
+        page.locator("#starsPoints").select_option(points[1]["id"])
+        page.get_by_role("button", name="Remove selected star").press("Enter")
+        page.locator("#starsNextPattern").press("Enter")
+        page.locator("#starsCandidate").check()
+        rerolled = submit(page, "#starsApply", "effects", keyboard=True)
+        assert rerolled["stars"]["algorithm"] == "linear-srgb-varied-stars-v3"
+        assert rerolled["stars"]["settings"]["authored"] == [points[0], points[2]]
+        page.reload()
+        page.locator("#panel").select_option("result")
+        ready(page)
+        expect(page.locator("#starsPoints option")).to_have_count(3)
+        page.locator("#exportEditable").check()
+        exported = submit(page, "#exportDraft", "export")
+        assert (
+            json.loads(Path(exported["manifest_file"]).read_bytes())["stars"] == rerolled["stars"]
+        )
+    (tmp_path / "stars-placement-browser-receipt.json").write_text(json.dumps(receipt, indent=2))
+
+
 def test_browser_stars_keyboard_pointer_two_ovals_compare_and_reopen(tmp_path):
     require_browser_lane()
     from playwright.sync_api import expect, sync_playwright

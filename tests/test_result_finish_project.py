@@ -322,6 +322,58 @@ def test_legacy_revision_reopen_is_exact_and_rejects_orphan_finish_namespace(tmp
         read_revision(project, base["revision"], base["developed_id"])
 
 
+def test_saved_child_cannot_omit_its_parents_only_finish(tmp_path):
+    from test_background import background_request
+
+    from blackmask.project import revision_schema_for_effects
+
+    project, _, _ = fixture_project(tmp_path)
+    operations.apply_operation(project, finish_request(project, "film_grain"))
+    child = operations.apply_operation(project, background_request(project))
+    directory, manifest = saved_manifest(project, child)
+    del manifest["film_grain"]
+    manifest["assets"].pop("film-grain/clear16.png")
+    finish_namespace = directory / "film-grain"
+    for file in finish_namespace.iterdir():
+        manifest["files"].pop(f"film-grain/{file.name}")
+        file.unlink()
+    finish_namespace.rmdir()
+    recipe = directory / "recipe.toml"
+    settings = tomllib.loads(recipe.read_text())
+    del settings["film_grain"]
+    recipe.write_text(tomli_w.dumps(settings))
+    manifest["files"]["recipe.toml"] = digest(recipe.read_bytes())
+    manifest["schema_version"] = revision_schema_for_effects(manifest)
+    (directory / "manifest.json").write_bytes(_json_bytes(manifest))
+
+    with pytest.raises(ProjectError, match="Film grain was not carried forward"):
+        read_revision(project, child["revision"], child["developed_id"])
+
+
+@pytest.mark.parametrize("role", [LOCK, "film-grain/clear16.png"])
+def test_finish_render_load_rejects_mask_replaced_after_validation(tmp_path, monkeypatch, role):
+    from blackmask import result_finish_store
+
+    project, _, _ = fixture_project(tmp_path)
+    applied = operations.apply_operation(project, finish_request(project, "film_grain"))
+    directory, manifest = saved_manifest(project, applied)
+    affected = revision_asset(project, directory, manifest, role)
+    read_bindings = result_finish_store._read_saved_bindings
+
+    def replace_mask(*args):
+        bindings = read_bindings(*args)
+        dtype = np.uint8 if role == LOCK else np.uint16
+        pixels = np.full(SIZE[::-1], np.iinfo(dtype).max, dtype=dtype)
+        replacement = tmp_path / "replacement.png"
+        Image.fromarray(pixels).save(replacement)
+        replacement.replace(affected)
+        return bindings
+
+    monkeypatch.setattr(result_finish_store, "_read_saved_bindings", replace_mask)
+    with pytest.raises(ProjectError, match="bound checksum"):
+        result_finish_store.read_result_finish(project, directory, manifest)
+
+
 @pytest.mark.parametrize(
     "fault",
     [

@@ -134,6 +134,24 @@ def test_count_transition_and_three_rays(count, rays):
         assert pts[192].intrinsic == 0.08 + 0.17 * (1211192198 + 0.5) / 2**32
 
 
+def test_varied_catalog_is_seeded_and_adds_finer_dust_without_changing_the_prefix():
+    size = (1536, 1024)
+    catalog = stars.make_star_catalog(17, size, algorithm=stars.VARIED_STARS_ALGORITHM)
+    other = stars.make_star_catalog(18, size, algorithm=stars.VARIED_STARS_ALGORITHM)
+    small, medium, full = (
+        list(stars._active_points(settings(seed=17, star_count=count), catalog))
+        for count in (128, 192, 8192)
+    )
+    assert small == medium[:128] == full[:128] and medium == full[:192]
+    assert not np.array_equal(catalog.base.sigma, other.base.sigma)
+    assert (np.histogram(catalog.base.sigma[:192], bins=[0.2, 0.35, 0.55, 0.75, 1.05])[0] > 8).all()
+    assert np.median(catalog.base.sigma[-1000:]) < np.median(catalog.base.sigma[:192])
+    first_rays = np.flatnonzero(catalog.base.ray[:192])
+    assert 0 < len(first_rays) < 12
+    assert not np.array_equal(first_rays, np.flatnonzero(other.base.ray[:192]))
+    assert not np.array_equal(first_rays, [0, 64, 128])
+
+
 def integral(a, b, centre, sigma, limit):
     """Scalar reference integral, independent of the tiled ndarray implementation."""
     a, b = max(a, centre - 3 * sigma, 0), min(b, centre + 3 * sigma, limit)

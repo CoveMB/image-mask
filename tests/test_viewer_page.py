@@ -1700,13 +1700,17 @@ def test_late_placement_preview_cannot_replace_the_current_revision_view():
     run_page(
         LIBRARY_MEMBER_SETUP
         + r"""
- servedState.revisions.push({...servedState.revisions[0],revision:'rev-002'});
+ const placementHash='c'.repeat(64);
+ servedState.stars_placement={...servedState.library_members.placement,sha256:placementHash};
+ servedState.revisions.push({...servedState.revisions[0],revision:'rev-002',revision_manifest_sha256:'b'.repeat(64)});
  await ready();
  const existingFetch=fetch;
- let respond;
- globalThis.fetch=async(path,options)=>path.startsWith('/placed/')
-  ? {ok:true,blob:()=>new Promise(resolve=>{respond=resolve;})}
-  : existingFetch(path,options);
+ let respond; const requests=[];
+ globalThis.fetch=async(path,options)=>{
+  if (!path.startsWith('/placed/')) return existingFetch(path,options);
+  requests.push(path);
+  return {ok:true,blob:()=>new Promise(resolve=>{respond=resolve;})};
+ };
  const preview=$('libraryPlaced').onclick();
  while(!respond)await Promise.resolve();
  $('viewRevision').value='rev-002';
@@ -1721,7 +1725,10 @@ def test_late_placement_preview_cannot_replace_the_current_revision_view():
  respond(new Blob(['current image']));
  await selected;
  assert.equal($('libraryPlacedImage').hidden,false);
+ assert.deepEqual(requests,[`/placed/rev-001/${placementHash}/${'a'.repeat(64)}`,
+   `/placed/rev-002/${placementHash}/${'b'.repeat(64)}`]);
  servedState.library_members.placement=null;
+ servedState.stars_placement=null;
  servedState.library_members.placement_error='Member placement source revision changed';
  await refresh();
  assert($('libraryPlacedImage').hidden,'Invalid placement left the previous image visible');

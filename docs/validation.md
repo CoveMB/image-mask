@@ -86,8 +86,8 @@ are evidence for these settings only.
 
 ## Continuous Stars
 
-This scope covers continuous base stars/stardust, independent Lift/Shade
-surface relief and optional near/far accents. See the separate
+This scope covers varied automatic stars, placed points, independent Lift/Shade
+surface relief and optional Near/Far accents. See the separate
 [Rim Light](#rim-light) and [Local texture](#local-texture) checks.
 The [Stars file contract](file-contract.md#saved-stars)
 defines the analytical equations, stable catalog, coordinate conventions,
@@ -108,7 +108,9 @@ recovery.
   energy, clear-background RGB16 equality and admission across output paths.
   [Historical editable fixtures](../tests/fixtures/stars-v1.json) preserve
   standalone v11 and mixed Rim Light v12 projects, notes and pixel witnesses
-  captured before the new renderer. The [named-member test](../tests/test_member_presentations.py)
+  captured before the new renderer. The [v2 fixture](../tests/fixtures/stars-v2.json)
+  pins decoded native and translated RGB16 before authored edits. The
+  [named-member test](../tests/test_member_presentations.py)
   also checks the historical frozen receipt and new saved-placement delivery.
 - [Saved-project tests](../tests/test_stars_project.py) cover canonical settings
   and TOML null adapters, OFF bindings, prepared null alpha, cycle-safe parent
@@ -125,6 +127,15 @@ recovery.
   strict CLI/HTTP ingress, rejection before native decoding, recoverable
   publication failures and aggregate comparison work. Matting in these fixtures
   is stubbed; this is application-state evidence, not inference quality.
+- The varied field tests exercise stable Count prefixes, seeded size variation
+  and rays, separated glows at Depth zero, narrow subject support and
+  hard-protected centres. Authored point tests exercise strict edit round trips,
+  exact donor pixels outside a point's support, deletion, stale padding,
+  a working matte that no longer fits its saved placement, projected filter
+  locks and native-companion admission before publication. Viewer tests cover
+  explicit pointer roles, keyboard cancellation and draft recovery after
+  reloading during Apply. Framing previews share one validated developed TIFF
+  per request.
 - [Native rendering tests](../tests/test_stars_rendering.py) cover Result-only
   composition, frozen pre-relief fade, unchanged saved foreground/alpha/locks,
   diagnostic bypass, gallery/review/export and owned relief-only panels.
@@ -203,31 +214,32 @@ peak measurements. Resource tests use conservative geometry-aware estimates and
 instrument actual bounded tiles/iterators. Rejection of an estimated giant
 mask pair is a preflight result, not an allocation benchmark of that pair.
 
-The supported `tests/run_browser.py` lane requires macOS `sandbox-exec` and the
-documented installed browser packages. Linux checks do not satisfy that native
-gate. A supplemental Linux Playwright attempt stopped before loading the page:
-the available Chromium launcher pointed to a missing browser executable, and
-the configured Playwright browser cache had no executable. This is an unrun
-browser journey, not a product-level pass or failure. The new Stars journey in
-`tests/test_lifecycle_browser.py` retains the supported lane's existing guards.
-No original flower/insect projects were used for Stars photographic
-acceptance, and no human appearance approval is implied by automated passes.
+The supported `tests/run_browser.py` lane uses macOS `sandbox-exec` and the
+documented installed browser packages. The synthetic Stars journeys exercise
+pointer and numeric placement, a non-square preview content box, window
+letterboxing, candidate gating, pending edits during Apply, reroll and editable
+export. Pointer mapping uses viewport coordinates and the actual image content
+rectangle. The coordinate fields provide independent keyboard input.
+[CSSOM View](https://www.w3.org/TR/cssom-view/) ·
+[W3C pointer alternatives](https://www.w3.org/WAI/WCAG22/Understanding/dragging-movements)
 
 ### Native photographic calibration still required
 
-For subject-aware Stars, compare a copy of the exact saved revision against a
-new application with the same alpha, seed, Count, Amount, Depth and placement.
-Inspect protruding tips, partial edges, the subject interior and a clear
-background patch. Compare native detail and the intended display size. A few
-separated halos should leave the subject texture legible.
+For a first automatic pattern, compare matching effects-off and Stars renders
+at Counts 128 and 192, Amount 0.35 and Depth zero. Inspect both the ordinary
+native RGB8 overview and the saved placement at its normal preview size.
+Look for separated luminous cores, wider halos and readable petal texture.
+Check a clear sky patch and a crossing halo near the silhouette. Full-resolution
+flux and synthetic fixtures provide engineering evidence. The photographer
+decides whether the appearance suits the real photo.
 
 On an authorized native project, preserve source and acceptance. Keep **Stars
 ON** for the paired comparisons on identical native crops. For F-only, use a
 positive **Number of stars** and **Amount (%)**, with **Surface relief** OFF
 and **Particle depth (%)** at zero.
 For relief-only, enable **Surface relief** with a configured oval and positive
-EV, and set **Number of stars** or **Amount (%)** to zero. Compare both with
-the combined base particles and relief. Separately compare Near, Far and Both
+EV, and set **Amount (%)** to zero to mute automatic and placed stars. Compare
+both with the combined base particles and relief. Separately compare Near, Far and Both
 at a fixed seed, Count and positive depth amount, then sparse, intermediate and
 fine counts at the intended output scale. Inspect focal insect detail, glints,
 grain, flattened folds, oval transitions, weak chance occlusion and disappearing

@@ -20,10 +20,12 @@ from test_cloud_project import cloud_request
 from test_effects import fixture_project
 from test_export import mode_arguments
 from test_exposure import exposure_request
+from test_framing import protected_project
 from test_mist_project import mist_request
+from test_operations import request
 from test_spatial_fade import spatial_request, spatial_settings
 from test_stars import integral
-from test_stars_lifecycle import stars_request
+from test_stars_lifecycle import stars_edit, stars_request
 from test_stars_project import settings
 from test_stars_relief import _expected_rgb16, _linear, _srgb
 
@@ -90,6 +92,98 @@ def test_legacy_stars_delivery_replays_original_pixels_and_notes(tmp_path, monke
     runner.write_text(snippet)
     detached = tmp_path / "editable"
     shutil.copytree(directory, detached)
+    project.rename(tmp_path / "offline")
+    (tmp_path / "source.tif").unlink()
+    monkeypatch.chdir(detached)
+    np.testing.assert_array_equal(runpy.run_path(str(runner))["result"], expected)
+
+
+def test_historical_v2_stars_effects_and_translated_delivery(tmp_path, monkeypatch):
+    fixture = Path(__file__).with_name("fixtures") / "stars-v2.json"
+    captured = json.loads(fixture.read_bytes())
+    project, _, parent = protected_project(tmp_path)
+    updated = operations.apply_operation(
+        project,
+        request(
+            project,
+            kind="effects",
+            scope_xyxy=[0, 0, 6, 4],
+            candidate_comparison=True,
+            stars={"action": "apply", "settings": captured["settings"]},
+        ),
+    )
+    assert updated["stars"]["algorithm"] == captured["algorithm"]
+    native, alpha = export.render_saved_result_with_alpha(
+        project, updated["revision"], updated["developed_id"]
+    )
+    donor = export.render_saved_result(project, parent["revision"], parent["developed_id"])
+    locked = np.zeros_like(alpha, dtype=bool)
+    locked[1, [2, 5]] = True
+    np.testing.assert_array_equal(alpha[locked], [32768, 65535])
+    np.testing.assert_array_equal(native[locked], donor[locked])
+    assert np.any(native[~locked] != donor[~locked])
+    assert digest(native.astype("<u2", copy=False).tobytes()) == captured["native_rgb16_sha256"]
+
+    revision = updated["revision"]
+    translated = Path(
+        deliver(project, revision, variants=("editable",), **mode_arguments("add-margins"))[
+            "directory"
+        ]
+    )
+    framed = export.read_rgb16(translated / "result_rgb16.tif")
+    np.testing.assert_array_equal(framed[2:6, 1:7], native)
+    assert digest(framed.astype("<u2", copy=False).tobytes()) == captured["translated_rgb16_sha256"]
+
+    detached = tmp_path / "editable"
+    delivery = Path(deliver(project, revision, variants=("editable",))["directory"])
+    shutil.copytree(delivery, detached)
+    project.rename(tmp_path / "offline")
+    (tmp_path / "source.tif").unlink()
+    notes = (detached / "README.txt").read_text()
+    replay = notes.split("BEGIN PYTHON REPLAY\n", 1)[1].split("\nEND PYTHON REPLAY", 1)[0]
+    runner = tmp_path / "replay.py"
+    runner.write_text(replay)
+    monkeypatch.chdir(detached)
+    np.testing.assert_array_equal(runpy.run_path(str(runner))["result"], native)
+
+
+def test_authored_padding_survives_native_companion_replay_and_framed_export(tmp_path, monkeypatch):
+    from test_framing import margins
+    from test_member_presentations import write_placement
+
+    project, _, parent = fixture_project(tmp_path)
+    developed, revision = parent["developed_id"], parent["revision"]
+    revision_hash = digest((project / "revisions" / revision / "manifest.json").read_bytes())
+    write_placement(project, revision, developed, revision_hash)
+    view = digest(_json_bytes(json.loads((project / "member-placement.json").read_bytes())))
+    point = {"id": "near-edge", "center_xy": [-0.003, 1.5], "role": "background"}
+    applied = operations.apply_operation(
+        project, stars_edit(project, dict(settings(), star_count=0, amount=1), [point], view=view)
+    )
+    options = {"variants": ("editable",), "framing": margins(2, 1, 1, 2)}
+    oversized = margins(0, 11994, 0, 7996)
+    with pytest.raises(ProjectError, match="512 MiB"):
+        deliver(project, applied["revision"], variants=("editable",), framing=oversized)
+    exports = project / "exports"
+    assert not exports.exists() or not list(exports.iterdir())
+    result = deliver(project, applied["revision"], **options)
+    assert result["mode"] == "add-margins"
+    directory = Path(result["directory"])
+    record = load_record(directory)
+    assert record["export_version"] == "requested-result-v14"
+    assert record["stars"] == applied["stars"]
+    framed = export.read_rgb16(directory / "result_rgb16.tif")
+    assert (framed[2, 1] > 0).all() and (framed[2, 2] > 0).all()
+    companion = Path(result["editable_companion"]["directory"])
+    expected = export.read_rgb16(companion / "result_rgb16.tif")
+    assert (expected[1, 0] > 0).all()
+    assert deliver(project, applied["revision"], **options)["reused"]
+    notes = (companion / "README.txt").read_text()
+    replay = notes.split("BEGIN PYTHON REPLAY\n", 1)[1].split("\nEND PYTHON REPLAY", 1)[0]
+    detached = tmp_path / "outside-project"
+    shutil.copytree(companion, detached)
+    runner = tmp_path / "replay-authored.py"
+    runner.write_text(replay)
     project.rename(tmp_path / "offline")
     (tmp_path / "source.tif").unlink()
     monkeypatch.chdir(detached)

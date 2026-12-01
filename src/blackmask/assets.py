@@ -10,7 +10,7 @@ import struct
 import tempfile
 import zlib
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, TypedDict
@@ -183,14 +183,36 @@ class _PixelPNGStream(io.RawIOBase):
 
 
 @contextmanager
-def open_mask_pixels(path: Path) -> Iterator[Image.Image]:
-    """Open scalar samples without exposing ancillary payloads to Pillow."""
-    with (
-        path.open("rb") as source,
-        io.BufferedReader(_PixelPNGStream(source)) as view,
-        closing(Image.open(view, formats=["PNG"])) as raster,
-    ):
-        yield raster
+def open_mask_pixels(path: Path, *, expected_sha256: str | None = None) -> Iterator[Image.Image]:
+    """Decode scalar samples, optionally hashing the same open file first."""
+    from .project import ProjectError, _open_regular_file
+
+    with ExitStack() as stack:
+        before = None
+        parent = None
+        if expected_sha256 is None:
+            source = stack.enter_context(path.open("rb"))
+        else:
+            source, parent = stack.enter_context(_open_regular_file(path.parent, path.name))
+            before = os.fstat(source.fileno())
+            if hashlib.file_digest(source, "sha256").hexdigest() != expected_sha256:
+                raise ProjectError("Saved mask PNG differs from its bound checksum")
+            source.seek(0)
+        with (
+            io.BufferedReader(_PixelPNGStream(source)) as view,
+            closing(Image.open(view, formats=["PNG"])) as raster,
+        ):
+            yield raster
+        if before is not None:
+            current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            for after in (os.fstat(source.fileno()), current):
+                if (before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns) != (
+                    after.st_dev,
+                    after.st_ino,
+                    after.st_size,
+                    after.st_ctime_ns,
+                ):
+                    raise ProjectError("Saved mask PNG changed during decoding")
 
 
 def logical_revision_path(name: str) -> Path:

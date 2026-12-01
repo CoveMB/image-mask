@@ -1,0 +1,86 @@
+# Stars sizing and placement implementation plan
+
+> **For agentic workers** Use `superpowers:executing-plans` to implement this plan task by task in the assigned worktree. Steps use checkboxes. A fresh independent reviewer examines the implemented branch before the pull request.
+
+**Goal** Generate naturally varied distant stars, place a few larger subject glows by default, and let the photographer add a star at a precise point.
+
+**Architecture** Keep one versioned automatic catalogue, one bounded authored list and the existing linear-light, area-integrated compositor. Native and presentation views share the same registered source coordinate plane. Track the automatic generator separately from the authored appearance version and the intent of an edit.
+
+**Tech stack** Python, NumPy, the existing SciPy integration and image I/O, the local review server with browser JavaScript, and pytest.
+
+**Spec** [Stars sizing and placement](../specs/2026-11-30-stars-sizing-and-placement-design.md)
+
+## Global constraints
+
+- Keep the original and subject-aware Stars renderers and their immutable records replayable. Continue to accept the exact historical request shape on projects it supports.
+- Keep automatic Count in 0–8192, Amount and Depth in 0–1 internally, seed in 0–4,294,967,295, and hard locks categorical. Retain existing OFF and relief behavior. Up to 64 authored points fit inside the 65,536-byte request limit.
+- Bound cumulative work at 100 million visits and additional memory at 512 MiB, including admission for previews and missing companion renders. Preserve the existing catalogue, tile and scratch ceilings. Reject before costly reads, allocation or publication as applicable.
+- Use synthetic local fixtures, preserve accepted work, and keep private source, paths and review evidence outside Git. Integrate with the actual target branch. An unrelated branch is not a dependency.
+
+## Review focus
+
+1. A manual-only Apply on an older field must preserve every old pixel outside its support and restore the whole native render after removal. Cover in Tasks 1, 3 and 4.
+2. A narrow, partially protected subject at default Depth must receive only suitable glows. Cover in Task 2 with real alpha, lock coverage and isolated profile measurements.
+3. A dark gap can be centered-output padding. A star crossing the native boundary must land accurately and appear once at native, zoomed, reduced and exported sizes. Cover in Tasks 4 and 5.
+4. Zero automatic Count, stale geometry, a saved foreground point that loses support and a duplicate Apply during a draft edit must preserve authored intent. Cover in Tasks 3 and 5.
+5. New or restored combinations of historical generators, authored points and other effects must have distinct replay identities and bounded combined native/framed cost. Cover in Tasks 1, 3 and 4.
+
+## Task 1. Establish the compatibility baseline
+
+**Files** `tests/test_stars_lifecycle.py`, `tests/test_stars_delivery.py`, `tests/test_subject_stars.py`, `tests/fixtures/stars-v1.json` (existing reference), and a compact synthetic v2 fixture in `tests/fixtures/`. Contracts live in `src/blackmask/stars_store.py`, `src/blackmask/project.py`, `src/blackmask/effects.py` and `docs/file-contract.md`.
+
+**Interface** Existing `target_stars_algorithm(change, donor)`, `validate_stars_revision(project, directory, manifest)` and saved `stars["algorithm"]` are the dispatch and ancestry boundaries. Preserve the defaults of direct historical callers, including `make_star_catalog(seed, native_size_wh)`.
+
+- [ ] On a clean default-branch worktree, record base SHA, status, runtime provenance and relevant baseline results. If reusing a sibling worktree's virtual environment, set `PYTHONPATH` to this worktree's `src` and verify `blackmask.__file__` resolves here. Use the repository's existing locked tools.
+- [ ] Capture authoritative, nonconstant v2 outputs from the parent implementation before editing the renderer. Include an opaque foreground, partial edge, lock, ray or depth accent, and a translated view. Assert nonempty changed and protected samples. Retain the v1 fixture. Pin the actual expected outputs or decoded RGB16 digests independently from new code.
+- [ ] Add and pass historical replay tests through the public effects and delivery paths. Run `rtk proxy .venv/bin/python -m pytest -q tests/test_stars_lifecycle.py tests/test_stars_delivery.py -k 'legacy or historical'` in the selected runtime. Commit the passing baseline. The new authored-only regression goes into Task 3 alongside the code that turns it green.
+
+## Task 2. Implement the new automatic field and its depth hierarchy
+
+**Files** `src/blackmask/stars.py`, `src/blackmask/stars_subject.py`, `tests/test_stars.py`, `tests/test_subject_stars.py`, `tests/test_stars_rendering.py`. Keep `stars_relief.py`'s independent stage.
+
+**Interfaces** Extend `make_star_catalog(seed: int, native_size_wh: Size, *, algorithm: str = STARS_ALGORITHM) -> StarCatalog`. Add a bounded subject-anchor function consuming native `alpha16`, categorical protection and seed, yielding an ordered tuple of native centres. Keep the existing viewport and `StarsOperands` contract for historical records. Tests can observe emitted isolated profiles and rendered integrals without duplicating the catalogue implementation.
+
+- [ ] Add failing cases for stable prefixes across Count 128, 192 and 8192, distinct seeded size distributions, and multiple intermediate widths without an every-nth ray rule. Keep legacy catalogue expectations scoped to their recorded algorithms. At several predetermined seeds on a synthetic flower with ample support, assert `2 <= len(front_centres) <= 4` at default Depth and ordinary Count. Empty/fully locked masks produce zero. Include a thin subject between coarse sample positions.
+- [ ] Generate separate coordinate-hash draws for position, size, intensity and rare rays. Use a smooth, skewed distribution with an upper cap and a gradual high-count dust bias. Keep point attributes independent of Count. Select a small separated roster directly from verified subject support in bounded tiles. Reserve its base slots in a stable prefix. Keep brightness and exposure out of the selector. Charge the bounded search, scratch and terminal failure cases.
+- [ ] Give the new background class a finite ceiling covering all orientations, manual background, Near and Far. Foreground profiles have luminous cores plus soft, broader halos. Use a stable manual role profile whose bounds hold across old and new backgrounds. Measure the minimum foreground and maximum background at a consistent physical scale, including the longest rays, at the 10% cutoff. Initially require `foreground_diameter >= 1.5 * background_diameter`. Verify isolated flux at representative reduced footprints so an invisible halo cannot satisfy the visual test alone.
+- [ ] Exercise actual emission through opaque and partial alpha, hard locks, Depth zero, Near/Far, Count zero, Amount zero and crop registration. Run `rtk proxy .venv/bin/python -m pytest -q tests/test_stars.py tests/test_subject_stars.py tests/test_stars_rendering.py` after seeing new behavioral tests fail on the baseline. Commit the tested catalogue and selection work.
+
+## Task 3. Save deliberate edits and render placed stars natively
+
+**Files** `src/blackmask/stars_store.py`, `src/blackmask/stars.py`, `src/blackmask/export.py`, `src/blackmask/effects.py`, `src/blackmask/operations.py`, `src/blackmask/project.py`, `src/blackmask/recipe.py`, `src/blackmask/presentations.py`, `tests/test_stars_lifecycle.py`, `tests/test_stars_project.py`, `tests/test_stars_rendering.py`. Trace draft receipts and CLI consumers before editing.
+
+**Interfaces** Keep historical `{"action":"apply","settings":...}` and `{"action":"disable"}` valid with their old meaning on historical inputs. Introduce an explicitly distinguishable edit request carrying complete settings, pattern intent (`keep` or `new`) and a bounded list of authored stars. `target_stars_algorithm` preserves the donor on keep and selects the new generator on new or newly authored fields. Persist a stable per-point identity, native centre, role, profile version and validated creation/move geometry for out-of-native points. Retain generator and authored version independently through stage, read, replay and execution identity.
+
+- [ ] Test strict JSON/TOML and saved-record round trips, signed finite coordinates in verified padding, duplicate IDs, forbidden foreground in empty padding, maximum count, oversize bytes, stale source/matte/protection/placement and malformed inactive fields. Test a stale legacy writer against a new record so it cannot discard pins. Reject tampered placement evidence even when the request and edited record repeat it.
+- [ ] Route new and old requests through their proper validators and donor/operation witnesses. Use the registered placement from the server to validate new or moved padding coordinates. Bind their original verified geometry so old revisions and photo-specific editable deliveries can replay if the current view changes. A complete pending draft includes its selected seed and original base binding. Guard lost updates and preserve newer draft edits after a successful or failed retry.
+- [ ] Add the failing authored-only native RGB16 regression through the public effects path, then implement basic native authored-particle compositing in `blend_stars_into_result` and `compose_native_result`. Reuse the integrated core/halo profiles from Task 2 and the existing matte, hard-lock and preflight paths. Verify nonzero intended emission, exact RGB outside support and exact whole-frame restoration after deleting the point from an older field. Extend shared enablement and resource checks for manual-only Count zero. Master OFF and Amount zero mute particles. Relief and Compare Depth OFF retain their existing independent meanings. Verify a typed seed, stay/regen intent, preserve pins across generation, and suppression/restoration of a pin whose subject support changes. Use the actual donor, or its conservative metadata-only bound, for expensive preflight.
+- [ ] Run `rtk proxy .venv/bin/python -m pytest -q tests/test_stars_project.py tests/test_stars_lifecycle.py tests/test_stars_rendering.py`. Include unchanged legacy full Apply upgrade behavior, authored-only old-field preservation, no-op/retry, prepare, matte, repair, unrelated effects and restore. Commit the passing native, persistence and operation changes.
+
+## Task 4. Render authored lights through every output
+
+**Files** `src/blackmask/stars.py`, `src/blackmask/export.py`, `src/blackmask/framing.py`, `src/blackmask/series_framing.py`, `src/blackmask/presentations.py`, `src/blackmask/review.py`, `tests/test_stars_transforms.py`, `tests/test_stars_delivery.py`, `tests/test_member_presentations.py`. Include current reconstruction, preset and delivery-version selectors reached from those owners.
+
+**Interfaces** `blend_stars_into_result` remains the linear-light particle owner. `frame_result`, `render_series` and `render_placed_result` consume projected authored footprints using the same native plane. Pass versioned authored geometry through the existing crop, viewport and export inputs. Retain exact native overlap in Add margins.
+
+- [ ] Write failing seam cases for two individual points, one centred just inside the native edge, one just outside within saved black padding. Assert exact native overlap after integer translation, nonzero intended exterior light, continuous tails on both sides, and one contribution per output sample. Repeat at a fractional reduction, magnification and off-crop centre with contributing locks.
+- [ ] Extend Task 3’s native authored-light evaluator to projected and exterior footprints using the same particle stage and effect order. Automatic particles retain native support. Permit authored light in the extended plane, using physical footprint subdivision for partial native/exterior samples, existing matte transmission inside and zero alpha outside. Add margins copies its decorated native interior and composes each exterior contribution once. Preserve diagnostics, frozen placement previews, canonical source operands and all bypassed bytes.
+- [ ] Upgrade editable/native/framed delivery identities and reconstruction notes, cache/reuse validation and combined resource accounting, including OFF records and unchanged old deliveries. Test that removing the last pin restores the donor pixels, rerolling cannot alter an authored profile, and all native pixels outside the union of old/new supports are identical. Verify allocation/work refusal before half of a paired delivery is published.
+- [ ] Run `rtk proxy .venv/bin/python -m pytest -q tests/test_stars_transforms.py tests/test_stars_delivery.py tests/test_member_presentations.py` and the implicated framing cases. Commit the projection and delivery work.
+
+## Task 5. Expose the placement control and verify the complete workflow
+
+**Files** `src/blackmask/ui/review.html`, `src/blackmask/ui/coordinates.js`, `src/blackmask/viewer.py`, `src/blackmask/review.py`, the existing CLI operation path in `src/blackmask/cli.py`, `tests/test_stars_viewer.py`, `tests/test_lifecycle_browser.py`. Update `README.md`, `docs/workflow.md`, `docs/library.md`, `docs/assistant-workflow.md`, `docs/file-contract.md` and `docs/validation.md` where contracts change.
+
+**Interfaces** Apply accepts the new, versioned edit from either client. Map pointer or keyboard input to the same oriented source plane using `screenToNative` for native views and inverse saved translation after display scaling for a placed view. Validate the currently selected complete revision and actual placement server-side. Returned status identifies retained or suppressed authored points.
+
+- [ ] Test a real editor journey using a synthetic centered flower. Target black padding by pointer, add two petal glows by pointer and keyboard, move/remove, reroll, reload and export. Include a non-square browser image box, display scaling and clicks in window letterboxing. Add stars to an older field without repositioning its existing points. Verify focus, typed coordinates, accessible control labels, candidate gating and a concurrent draft edit during Apply.
+- [ ] Implement **Add star here**, role suggestion from the actual matte, one-click placement, a selectable list and numeric/keyboard create, move, remove and cancel. The marker previews pending geometry. On a clean first automatic creation draw one local seed and save it in the draft. Preserve it on ordinary Apply and retries. Next advances the seed and rerolls only automatic stars. Authoring-only creation uses Count zero. Use CSS viewport coordinates for the pointer and the actual rendered image content box. [CSSOM View](https://www.w3.org/TR/cssom-view/) · [W3C accessible dragging alternatives](https://www.w3.org/WAI/WCAG22/Understanding/dragging-movements)
+- [ ] Verify first-pass appearance on a representative camera-resolution synthetic flower with bright textured petals and black sky. At Count 128 and 192, Amount 0.35 and Depth zero, render the ordinary native overview and the actual saved-placement RGB8 preview through their normal downsampling paths. Against a matching effects-off image, verify several separated visible cores on the petals, discernible wider halos and a larger projected foreground diameter than the widest isolated background light. Inspect both images at the actual display size and record what was seen. Full-resolution flux alone cannot establish this.
+- [ ] Exercise CLI Apply, viewer Apply, saved/native previews and the real browser entry point. Run `rtk proxy .venv/bin/python -m pytest -q tests/test_stars_viewer.py` and the documented `tests/run_browser.py` lane with the installed browser packages. Update maintained documentation for defaults, ranges, exact control names, old project behavior, editable round trips and recovery. Report actual browser execution and any precise platform limitation.
+- [ ] On the coherent candidate, run the repository's documented full checks once: `rtk proxy .venv/bin/python -m pytest -q -p no:cacheprovider`, `rtk proxy .venv/bin/ruff check src tests --no-cache`, `rtk proxy .venv/bin/ruff format --check src tests --no-cache`, and `rtk proxy .venv/bin/mypy src`. Check scoped diff, links/examples, source bindings, distribution exclusion and private-data hygiene. Commit the completed editor and docs changes.
+
+## Independent change review and pull request
+
+- [ ] Dispatch a fresh read-only reviewer against the exact base and candidate commits, with spec, plan, five review-focus items, actual commands/results and changed paths. Review the entire branch including public entry points, tests and delivery interfaces. The implementation author verifies and fixes material findings and runs affected checks. Record which final SHA the findings and fixes cover.
+- [ ] Reconcile remote target, candidate and scope before publication. Push only the feature branch, open one pull request into the repository default branch, and verify its URL, base, head, head SHA and state. The PR describes the feature, independent review and test evidence. Keep native authoring and technical checks distinct from pending human photographic acceptance.

@@ -1,0 +1,47 @@
+{
+  "parent_commit": "c23106bc109c7e66f284fa313b69b6b34faf75e4",
+  "algorithm": "linear-srgb-subject-aware-stars-v2",
+  "settings": {
+    "enabled": true,
+    "star_count": 192,
+    "amount": 0.35,
+    "seed": 91,
+    "depth": {
+      "amount": 0.9,
+      "placement": "both"
+    },
+    "relief": {
+      "enabled": true,
+      "lift_ev": 0.2,
+      "shade_ev": 0.2,
+      "lift_oval": {
+        "type": "oval",
+        "center_xy": [
+          2,
+          2
+        ],
+        "radii_xy": [
+          4,
+          3
+        ],
+        "rotation_degrees": 22.0,
+        "softness": 0.25
+      },
+      "shade_oval": {
+        "type": "oval",
+        "center_xy": [
+          4,
+          1
+        ],
+        "radii_xy": [
+          1.0,
+          1.5
+        ],
+        "rotation_degrees": 22.0,
+        "softness": 0.25
+      }
+    }
+  },
+  "native_rgb16_sha256": "9e80a49f5136ec9722bf36f22b1e122d0fda3027f4ec9094a7e842dcdad0c653",
+  "translated_rgb16_sha256": "2c5138f8f7b92e8b44eeb5f08ebf8d56d212b3c3c5a88f9f6b65091a50efffeb"
+}

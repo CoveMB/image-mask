@@ -98,6 +98,58 @@ assert.equal($('filmGrainApply').disabled, false);
     )
 
 
+def test_identical_finish_preview_keeps_pending_response_and_allows_retry():
+    run_page(
+        _start()
+        + r"""
+const transport = fetch, previews = [];
+globalThis.fetch = async (path, options) => {
+  if (path !== '/api/result-finish-preview') return transport(path, options);
+  const request = JSON.parse(options.body);
+  return new Promise(resolve => previews.push({request, resolve}));
+};
+function respond(index, label) {
+  const {request, resolve} = previews[index], [x0,y0,x1,y1] = request.crop_xyxy;
+  resolve(answer({...request, display_dimensions_wh:[x1-x0,y1-y0], scale_xy:[1,1],
+    png_base64:temporaryPNG, label}));
+}
+await ready();
+const first = $('filmGrainPreview').onclick();
+const duplicate = $('filmGrainPreview').onclick();
+assert.equal(previews.length, 1);
+respond(0, 'First response');
+await Promise.all([first, duplicate]);
+assert.equal($('filmGrainPreviewPanel').hidden, false);
+assert.match($('filmGrainPreviewLabel').textContent, /^First response/);
+
+const oldCrop = $('filmGrainPreview').onclick();
+$('crop').value = '10,20,50,60';
+await $('cropApply').onclick();
+respond(1, 'Old crop');
+await oldCrop;
+assert.equal($('filmGrainPreviewPanel').hidden, true);
+
+const result = $('filmGrainPreview').onclick();
+const area = $('filmGrainAffectedArea').onclick();
+assert.deepEqual(previews.slice(2).map(({request}) => request.view), ['result', 'area']);
+respond(3, 'New view');
+await area;
+respond(2, 'Old view');
+await result;
+assert.match($('filmGrainPreviewLabel').textContent, /^New view · native crop 10,20,50,60$/);
+
+const failed = $('filmGrainAffectedArea').onclick();
+previews[4].resolve({ok:false,json:async()=>({error:'Preview busy'})});
+await failed;
+assert.match($('message').textContent, /Preview busy/);
+const retry = $('filmGrainAffectedArea').onclick();
+respond(5, 'Retry');
+await retry;
+assert.match($('filmGrainPreviewLabel').textContent, /^Retry/);
+"""
+    )
+
+
 def test_surface_import_binds_the_pending_token_and_discards_only_the_matching_selection():
     run_page(
         _start()
@@ -145,6 +197,79 @@ await $('surfaceMaterialCancel').onclick();
 assert.equal(discards.at(-1).token,'B'.repeat(43));
 await $('surfaceTexturePreview').onclick();
 assert.deepEqual(finishes[1].draft.material,{kind:'builtin',id:'fine-paper-v1'});
+"""
+    )
+
+
+def test_surface_replacement_recovers_from_cancellation_and_unknown_intake():
+    run_page(
+        _start()
+        + r"""
+const transport = fetch, uploads = [], discards = [];
+globalThis.fetch = async (path, options) => {
+  if (path === '/api/surface-material-validate') {
+    const request = JSON.parse(options.body);
+    return new Promise((resolve, reject) => uploads.push({request, resolve, reject}));
+  }
+  if (path === '/api/surface-material-discard') {
+    discards.push(JSON.parse(options.body));
+    return answer({discarded:true});
+  }
+  return transport(path, options);
+};
+const file = {name:'paper.png',size:8,arrayBuffer:async()=>Uint8Array.from(atob(temporaryPNG), ch=>ch.charCodeAt(0)).buffer};
+function choose(source) {
+  $('surfaceMaterialFile').files = [source];
+  return $('surfaceMaterialFile').onchange();
+}
+async function startUpload() {
+  const index = uploads.length, done = choose(file);
+  for (let i=0; i<15 && uploads.length===index; i++) await Promise.resolve();
+  assert.equal(uploads.length, index + 1);
+  return {...uploads[index], done};
+}
+function stage({request, resolve}, letter) {
+  resolve(answer({owner:request.owner,generation:request.generation,token:letter.repeat(43),
+    canonical_png_sha256:'a'.repeat(64),width:12,height:15,png_base64:temporaryPNG}));
+}
+await ready();
+const first = await startUpload();
+stage(first, 'A');
+await first.done;
+
+let finishRead;
+const localRead = choose({...file, arrayBuffer:()=>new Promise(resolve=>{finishRead=resolve;})});
+await $('surfaceMaterialCancel').onclick();
+finishRead(await file.arrayBuffer());
+await localRead;
+assert.equal(uploads.length, 1);
+assert.equal($('surfaceMaterialChoice').value, 'token');
+
+const invalid = await startUpload();
+invalid.resolve({ok:false,json:async()=>({error:'Invalid PNG'})});
+await invalid.done;
+assert.match($('message').textContent, /Invalid PNG/);
+assert.equal($('surfaceMaterialChoice').value, 'token');
+assert.deepEqual(discards, []);
+
+const canceled = await startUpload();
+await $('surfaceMaterialCancel').onclick();
+assert.equal($('surfaceMaterialChoice').value, 'builtin');
+assert.equal($('surfaceMaterialImage').hidden, true);
+stage(canceled, 'B');
+await canceled.done;
+assert.deepEqual(discards.map(({token}) => token), ['A'.repeat(43), 'B'.repeat(43)]);
+assert.equal($('surfaceMaterialChoice').value, 'builtin');
+
+const staged = await startUpload();
+stage(staged, 'C');
+await staged.done;
+const interrupted = await startUpload();
+interrupted.reject(Error('Connection lost'));
+await interrupted.done;
+assert.match($('message').textContent, /Connection lost/);
+assert.equal($('surfaceMaterialChoice').value, 'builtin');
+assert.equal(discards.at(-1).token, 'C'.repeat(43));
 """
     )
 

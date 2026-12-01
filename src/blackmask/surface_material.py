@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from importlib import resources
 from threading import Lock
 from typing import TYPE_CHECKING, Any
+from xml.etree import ElementTree
 
 import numpy as np
 from PIL import Image
@@ -33,6 +34,9 @@ _PNG_BLOCK = 64 * 1024
 _MATERIAL_BLOCK_PIXELS = 262_144
 _MATERIAL_DIMENSION_LIMIT = 4096
 _MATERIAL_PIXEL_LIMIT = 4_194_304
+_TIFF_ORIENTATION = "{http://ns.adobe.com/tiff/1.0/}Orientation"
+_INVALID_ORIENTATION = "Invalid Surface material PNG orientation metadata"
+_NONIDENTITY_ORIENTATION = "Surface material PNG must have identity orientation"
 _FINE_PAPER_HASH = "f83d2636c184811c49691c29093066a894b3454ac655f38fcc840db61fc40270"
 _FINE_PAPER_DESCRIPTOR = {
     "schema_version": 1,
@@ -165,44 +169,73 @@ def _check_exif(data: bytes) -> None:
             exif.load(data)
             orientation = exif.get(274, 1)
     except (OSError, ValueError, SyntaxError, TypeError, UserWarning, struct.error) as error:
-        raise ProjectError("Invalid Surface material PNG orientation metadata") from error
+        raise ProjectError(_INVALID_ORIENTATION) from error
     if type(orientation) is not int or orientation != 1:
-        raise ProjectError("Surface material PNG must have identity orientation")
+        raise ProjectError(_NONIDENTITY_ORIENTATION)
 
 
-def _read_orientation_text(kind: bytes, payload: memoryview) -> None:
+class _XMPOrientation:
+    """Check the TIFF property as XML is parsed without retaining a metadata tree."""
+
+    def __init__(self) -> None:
+        self._has_value: bool | None = None  # None outside an Orientation element.
+
+    def start(self, tag: str, attributes: dict[str, str]) -> None:
+        if self._has_value is not None or attributes.get(_TIFF_ORIENTATION, "1").strip() != "1":
+            raise ProjectError(_NONIDENTITY_ORIENTATION)
+        if tag == _TIFF_ORIENTATION:
+            self._has_value = False
+
+    def data(self, text: str) -> None:
+        if self._has_value is not None and (value := text.strip()):
+            if self._has_value or value != "1":
+                raise ProjectError(_NONIDENTITY_ORIENTATION)
+            self._has_value = True
+
+    def end(self, tag: str) -> None:
+        if tag == _TIFF_ORIENTATION:
+            if not self._has_value:
+                raise ProjectError(_NONIDENTITY_ORIENTATION)
+            self._has_value = None
+
+    def doctype(self, name: str, public_id: str | None, system_id: str | None) -> None:
+        raise ProjectError(_INVALID_ORIENTATION)
+
+
+def _read_orientation_text(kind: bytes, payload: memoryview, remaining_bytes: int) -> int:
     # All other ancillary contents are irrelevant to raw material samples.
     keyword = payload[:80].tobytes().partition(b"\0")[0]
     if keyword not in (b"XML:com.adobe.xmp", b"Raw profile type exif", b"exif"):
-        return
+        return 0
     try:
         text = payload[len(keyword) + 1 :].tobytes()
-        if kind == b"zTXt" or kind == b"iTXt":
+        inflater = None
+        if kind in (b"zTXt", b"iTXt"):
             compressed = kind == b"zTXt" or text[0] != 0
             method = text[0] if kind == b"zTXt" else text[1]
             text = text[1:] if kind == b"zTXt" else text[2:].split(b"\0", 2)[2]
             if compressed:
-                inflater = zlib.decompressobj()
-                text = inflater.decompress(text, MATERIAL_ENCODED_LIMIT + 1)
-                if (
-                    method
-                    or not inflater.eof
-                    or inflater.unused_data
-                    or len(text) > MATERIAL_ENCODED_LIMIT
-                ):
+                if method:
                     raise ValueError("Unusable orientation text")
+                inflater = zlib.decompressobj()
+                text = inflater.decompress(text, remaining_bytes + 1)
+        if len(text) > remaining_bytes:
+            raise ProjectError("Surface material PNG orientation text exceeds its processing limit")
+        if inflater is not None and (not inflater.eof or inflater.unused_data):
+            raise ValueError("Unusable orientation text")
         if keyword == b"XML:com.adobe.xmp":
-            orientations = re.findall(rb"tiff:Orientation\s*(?:=\s*['\"]|>)\s*([0-9]+)", text)
-            if any(orientation != b"1" for orientation in orientations):
-                raise ProjectError("Surface material PNG must have identity orientation")
+            parser = ElementTree.XMLParser(target=_XMPOrientation())
+            parser.feed(text)
+            parser.close()
         elif keyword == b"Raw profile type exif":
             _check_exif(bytes.fromhex(b"".join(text.split(b"\n")[3:]).decode("ascii")))
         else:
             _check_exif(text)
+        return len(text)
     except ProjectError:
         raise
-    except (ValueError, IndexError, zlib.error) as error:
-        raise ProjectError("Invalid Surface material PNG orientation metadata") from error
+    except (ValueError, LookupError, ElementTree.ParseError, zlib.error) as error:
+        raise ProjectError(_INVALID_ORIENTATION) from error
 
 
 def _png_shape(raw: bytes, *, canonical: bool) -> tuple[int, int, int]:
@@ -235,6 +268,7 @@ def _png_shape(raw: bytes, *, canonical: bool) -> tuple[int, int, int]:
     expected = _filtered_byte_count(width, height, precision, interlace)
     inflater = zlib.decompressobj()
     offset, decoded = 8, 0
+    remaining_orientation_bytes = MATERIAL_ENCODED_LIMIT
     seen_idat = ended_idat = seen_exif = False
     view = memoryview(raw)
     try:
@@ -287,7 +321,9 @@ def _png_shape(raw: bytes, *, canonical: bool) -> tuple[int, int, int]:
                     seen_exif = True
                     _check_exif(payload.tobytes())
                 elif kind in (b"iTXt", b"tEXt", b"zTXt"):
-                    _read_orientation_text(kind, payload)
+                    remaining_orientation_bytes -= _read_orientation_text(
+                        kind, payload, remaining_orientation_bytes
+                    )
             offset = stop + 4
     except zlib.error as error:
         raise ProjectError("Invalid Surface material PNG pixel stream") from error
@@ -535,11 +571,17 @@ def sample_surface_material(
     periods = (2 * (width - 1), 2 * (height - 1))
     with _PYRAMID_LOCK:
         levels = _material_pyramid(material, descriptor)
-        # Take the logarithms separately to keep even very large footprints finite.
-        lod = min(len(levels) - 1, max(0, math.log2(max(geometry.footprint_xy)) - math.log2(scale)))
-        level = math.floor(lod)
-        field = _level_field(levels[level], u, v, periods, level)
-        if lod != level:
-            next_field = _level_field(levels[level + 1], u, v, periods, level + 1)
-            field = (1 - (lod - level)) * field + (lod - level) * next_field
+        try:
+            # Take the logarithms separately to keep even very large footprints finite.
+            lod = min(
+                len(levels) - 1, max(0, math.log2(max(geometry.footprint_xy)) - math.log2(scale))
+            )
+            level = math.floor(lod)
+            field = _level_field(levels[level], u, v, periods, level)
+            if lod != level:
+                next_field = _level_field(levels[level + 1], u, v, periods, level + 1)
+                field = (1 - (lod - level)) * field + (lod - level) * next_field
+        finally:
+            # Drop the sampled pyramid before another request can evict it and build a new one.
+            del levels
     return np.clip(field, -1, 1, out=field)

@@ -49,6 +49,18 @@ function nativeToScreen(point, rect, size, transform, crop) {
     rect.top + (transform.y + (point[1] - crop[1]) * transform.scale) * rect.height / size[1],
   ];
 }
+function containedImageRect(rect, imageSize) {
+  const scale = Math.min(rect.width / imageSize[0], rect.height / imageSize[1]);
+  const width = imageSize[0] * scale, height = imageSize[1] * scale;
+  return {left: rect.left + (rect.width - width) / 2,
+    top: rect.top + (rect.height - height) / 2, width, height};
+}
+function screenToPlacedNative(client, rect, imageSize, placement) {
+  const size = placement.output_dimensions_wh;
+  const xy = screenToNative(client, containedImageRect(rect, imageSize), size,
+    {x:0, y:0, scale:1}, [0, 0, ...size]);
+  return xy && xy.map((coordinate, axis) => coordinate - placement.translation_xy[axis]);
+}
 function spatialToNative(point, shape) {
   const angle = shape.rotation_degrees * Math.PI / 180, c = Math.cos(angle), s = Math.sin(angle);
   return [shape.center_xy[0] + c * point[0] - s * point[1], shape.center_xy[1] + s * point[0] + c * point[1]];

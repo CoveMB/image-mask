@@ -4,7 +4,9 @@ import os
 import struct
 import subprocess
 import sys
+import weakref
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -12,14 +14,17 @@ import pytest
 from PIL import Image, PngImagePlugin
 
 from blackmask import surface_material
+from blackmask.result_finish import native_finish_geometry
 from blackmask.surface_material import (
     MATERIAL_ENCODED_LIMIT,
     builtin_surface_material,
     decode_surface_material,
     material_pyramid_bytes,
     read_surface_material,
+    sample_surface_material,
     validate_surface_material_descriptor,
 )
+from blackmask.surface_texture import default_surface_texture_settings
 
 
 def _png(image, **save_options):
@@ -126,11 +131,77 @@ def test_intake_accepts_identity_orientation_and_rejects_transparency_and_animat
                 decode_surface_material(encoded, display_name="Unsupported")
 
 
-def test_intake_rejects_xmp_orientation_even_when_it_is_compressed():
+@pytest.mark.parametrize(
+    "packet",
+    [
+        '<description xmlns:photo="http://ns.adobe.com/tiff/1.0/" photo:Orientation="6"/>',
+        '<Orientation xmlns="http://ns.adobe.com/tiff/1.0/">8</Orientation>',
+    ],
+)
+def test_intake_rejects_nonidentity_tiff_orientation_in_compressed_xmp(packet):
     metadata = PngImagePlugin.PngInfo()
-    metadata.add_itxt("XML:com.adobe.xmp", '<rdf:Description tiff:Orientation="6"/>', zip=True)
-    with Image.new("L", (2, 3)) as image, pytest.raises(ValueError, match="orientation"):
+    metadata.add_itxt("XML:com.adobe.xmp", packet, zip=True)
+    with Image.new("L", (2, 3)) as image, pytest.raises(ValueError, match="identity orientation"):
         decode_surface_material(_png(image, pnginfo=metadata), display_name="Oriented")
+
+
+@pytest.mark.parametrize(
+    "packet",
+    [
+        '<description xmlns:photo="http://ns.adobe.com/tiff/1.0/" photo:Orientation="1"/>',
+        '<Orientation xmlns="http://ns.adobe.com/tiff/1.0/"> 1 </Orientation>',
+        '<description xmlns:tiff="urn:example:metadata" tiff:Orientation="6"/>',
+    ],
+)
+def test_intake_preserves_samples_with_identity_or_absent_tiff_xmp_orientation(packet):
+    metadata = PngImagePlugin.PngInfo()
+    metadata.add_itxt("XML:com.adobe.xmp", packet)
+    with Image.new("L", (2, 3)) as image:
+        plain = decode_surface_material(_png(image), display_name="Plain")
+        labelled = decode_surface_material(_png(image, pnginfo=metadata), display_name="Labelled")
+    assert labelled.canonical_png == plain.canonical_png
+
+
+def test_intake_rejects_xmp_with_a_document_type():
+    metadata = PngImagePlugin.PngInfo()
+    metadata.add_itxt("XML:com.adobe.xmp", "<!DOCTYPE description><description/>")
+    with Image.new("L", (2, 3)) as image, pytest.raises(ValueError, match="orientation metadata"):
+        decode_surface_material(_png(image, pnginfo=metadata), display_name="Invalid metadata")
+
+
+def test_intake_bounds_combined_orientation_text_across_compressed_chunks(monkeypatch):
+    metadata = PngImagePlugin.PngInfo()
+    packet = "<description>" + "Synthetic metadata. " * 12 + "</description>"
+    with Image.new("L", (2, 3)) as image:
+        metadata.add_text("XML:com.adobe.xmp", packet, zip=True)
+        metadata.add_itxt("XML:com.adobe.xmp", packet, zip=True)
+        encoded = _png(image, pnginfo=metadata)
+    text_bytes = 2 * len(packet.encode("utf-8"))
+    monkeypatch.setattr(surface_material, "MATERIAL_ENCODED_LIMIT", text_bytes)
+    decode_surface_material(encoded, display_name="At the metadata limit")
+    monkeypatch.setattr(surface_material, "MATERIAL_ENCODED_LIMIT", text_bytes - 1)
+    with pytest.raises(ValueError, match="orientation text exceeds"):
+        decode_surface_material(encoded, display_name="Above the metadata limit")
+
+
+def test_sampling_releases_the_prior_pyramid_for_immediate_eviction(monkeypatch):
+    @contextmanager
+    def evict_when_released():
+        yield
+        # A different request can evict the cached material as soon as the lock is released.
+        assert surface_material._pyramid is not None
+        level = weakref.ref(surface_material._pyramid[1][0])
+        surface_material._pyramid = None
+        assert level() is None
+
+    monkeypatch.setattr(surface_material, "_pyramid", None)
+    monkeypatch.setattr(surface_material, "_PYRAMID_LOCK", evict_when_released())
+    with Image.fromarray(np.array([[0, 100], [200, 255]], dtype=np.uint8)) as image:
+        material = decode_surface_material(_png(image), display_name="Synthetic material")
+    geometry = native_finish_geometry((2, 2))
+    sample_surface_material(
+        material, geometry.shape_hw, geometry, default_surface_texture_settings()
+    )
 
 
 def test_intake_rejects_truncated_malformed_and_trailing_data():
