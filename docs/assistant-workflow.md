@@ -477,6 +477,53 @@ replacement seed. Use Count zero for a point-only look. Obtain the registered
 placement identity for points in saved padding and keep the draft separate from
 Apply until the desired position and role are clear.
 
+For individual size or warmth, use **Select star** or the [bound Stars
+lookup](file-contract.md#per-star-appearance) to resolve the rendered centre.
+Use the returned target exactly, including the native anchor witness for an
+automatic foreground glow. Reuse the generator and seed with `pattern: "keep"`.
+Copy the saved settings, with `authored` and `appearance` supplied separately as
+shown below. For every placed star you want to keep, include only its `id`,
+`center_xy` and `role`. In `appearance.overrides`, carry forward every unchanged
+override and update only the intended star's size or warmth. The Edit uses the
+exact current donor manifest SHA-256 and the normal full-native candidate rules.
+
+This example shows just the `stars` object of a `blackmask run` request. It
+uses the synthetic donor settings from the CLI coverage. Replace the donor
+hash, settings and target with the values from the intended working Result.
+Use an empty `authored` list only when the Result has no placed stars to keep.
+The single override shown assumes there are no other saved adjustments.
+
+```json
+{
+  "action": "edit",
+  "schema_version": 2,
+  "pattern": "keep",
+  "view": "native",
+  "donor_manifest_sha256": "<sha256 of the exact working manifest.json bytes>",
+  "settings": {
+    "enabled": true,
+    "star_count": 30,
+    "amount": 0.35,
+    "seed": 91,
+    "depth": {"amount": 0, "placement": "both"},
+    "relief": {
+      "enabled": false,
+      "lift_ev": 0.2,
+      "shade_ev": 0.2,
+      "lift_oval": null,
+      "shade_oval": null
+    }
+  },
+  "authored": [],
+  "appearance": {
+    "profile_version": 1,
+    "overrides": [
+      {"target": {"domain": "foreground", "index": 0, "anchor_xy": [5, 2]}, "size_percent": 50, "warmth_percent": 65}
+    ]
+  }
+}
+```
+
 Deliver editable output for a reconstructable final handoff. Preserve the exact
 bound alpha PNG, categorical protection, settings and pre-relief foreground,
 and retain both folders for a framed editable pair. Reduced margin/series

@@ -136,9 +136,11 @@ settings, and both framing modes support editable delivery. [Mist workflow](docs
 
 **Stars** adds a seeded mix of distant points and fine stardust. A new pattern
 uses the saved matte to place a few larger foreground glows at the default
-Depth. **Add star here** places editable points in the native Result or saved
-placement, including its black padding. **Next star pattern** changes the
-automatic field and keeps placed points. Independent Lift and Shade ovals
+Depth. **Select star** adjusts an existing star's size and white-to-warm-yellow
+light independently. **Add star here** places editable points in the native
+Result or saved placement, including its black padding. **Next star pattern**
+clears individual adjustments to automatic stars and keeps placed stars and
+their adjustments. Independent Lift and Shade ovals
 provide mild surface relief. Hard locks protect both stages. Native editable
 deliveries retain the exact alpha, protection, settings and pre-relief
 foreground needed for replay.

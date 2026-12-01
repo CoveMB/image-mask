@@ -125,20 +125,29 @@ from .spatial_fade import (
     spatial_fade_files,
     validate_spatial_fade,
 )
-from .stars import AUTHORED_STARS_PROFILE, STARS_MAX_VISITS, foreground_star_supported
+from .stars import (
+    AUTHORED_STARS_PROFILE,
+    STARS_APPEARANCE_PROFILE,
+    STARS_MAX_VISITS,
+    foreground_star_supported,
+)
 from .stars_store import (
     ALPHA_ROLE,
     PROTECTION_ROLE,
     current_stars_placement,
     effective_stars_edit,
+    extended_stars_edit,
+    generated_edit_visits,
     parse_stars_json,
-    preflight_stars_foreground_history,
+    preflight_stars_edit_history,
     read_stars_request_bytes,
     stage_stars,
     stars_execution_version,
     stars_settings_to_recipe,
     target_stars_algorithm,
+    validate_stars_edit_donor,
     validate_stars_operation,
+    verify_generated_stars_edit,
 )
 from .texture import (
     TEXTURE_ALGORITHM,
@@ -221,21 +230,31 @@ def preflight_stars_operation(project: Path, operation: dict[str, Any]) -> dict[
         state = _read_json(project, "state.json")
         if state["working_revision"] != operation["base_revision"]:
             raise ProjectError("Stale Stars base revision; reload the selected Result")
-        donor = _read_json(project, f"revisions/{operation['base_revision']}/manifest.json").get(
-            "stars"
-        )
+        directory = saved_asset(project, f"revisions/{operation['base_revision']}")
+        donor_name = f"revisions/{operation['base_revision']}/manifest.json"
+        donor_path = saved_asset(project, donor_name)
+        try:
+            donor_raw = donor_path.read_bytes()
+            validate_stars_edit_donor(change, digest(donor_raw))
+            donor_manifest = json.loads(donor_raw)
+            if not isinstance(donor_manifest, dict):
+                raise TypeError("expected object")
+        except ProjectError:
+            raise
+        except (OSError, ValueError, TypeError) as error:
+            raise ProjectError(f"Invalid or incomplete {donor_name}: {error}") from error
+        donor = donor_manifest.get("stars")
         algorithm = target_stars_algorithm(change, donor)
         assert algorithm is not None
         settings = change["settings"]
-        placed_changes = False
+        presentation_visits = 0
+        edit = placement = None
         if change["action"] == "edit":
-            settings, _, placed_changes = effective_stars_edit(
-                change,
-                donor,
-                size,
-                source["developed_id"],
-                current_stars_placement(project, change["view"]),
-            )
+            placement = current_stars_placement(project, change["view"])
+            edit = effective_stars_edit(change, donor, size, source["developed_id"], placement)
+            settings = edit.settings
+            if edit.placed_changes:
+                presentation_visits = size[0] * size[1]
         visits = preflight_native_views(
             settings,
             size,
@@ -243,8 +262,21 @@ def preflight_stars_operation(project: Path, operation: dict[str, Any]) -> dict[
             algorithm=algorithm,
             extra_result_panel="overview",
         )
-        if placed_changes and visits + size[0] * size[1] > STARS_MAX_VISITS:
+        if visits + presentation_visits > STARS_MAX_VISITS:
             raise ProjectError("Stars placement and native preview exceed 100 million work visits")
+        if edit is not None and extended_stars_edit(change):
+            from .export import preflight_stars_review_product
+
+            selection_visits = generated_edit_visits(edit, donor_manifest, size)
+            preflight_stars_review_product(
+                [[0, 0, *size]],
+                None if effects_stale(donor_manifest) else donor,
+                presentation_visits=visits + presentation_visits + selection_visits,
+            )
+            if edit.foreground_centres or edit.placed_changes or edit.generated_targets:
+                preflight_stars_edit_history(
+                    project, directory, donor_manifest, edit, placement, extended=True
+                )
     return change
 
 
@@ -2169,6 +2201,7 @@ def run_effects(
     ):
         raise ProjectError("Stale effects snapshot before processing")
     parent_bytes = saved_asset(project, f"revisions/{parent}/manifest.json").read_bytes()
+    validate_stars_edit_donor(stars_request, digest(parent_bytes))
     if (
         expected_revision_manifest_sha256 is not None
         and digest(parent_bytes) != expected_revision_manifest_sha256
@@ -2230,7 +2263,7 @@ def run_effects(
     if stars_edit:
         assert stars_request is not None
         stars_placement = current_stars_placement(project, stars_request["view"])
-        _, changed_centres, placed_changes = effective_stars_edit(
+        edit = effective_stars_edit(
             stars_request,
             manifest.get("stars"),
             (width, height),
@@ -2238,14 +2271,23 @@ def run_effects(
             stars_placement,
             alpha16=alpha,
         )
-        if placed_changes:
+        if edit.placed_changes:
             stars_layout_visits = width * height
-        if any(not foreground_star_supported(xy, alpha, hard_protection) for xy in changed_centres):
+        if any(
+            not foreground_star_supported(xy, alpha, hard_protection)
+            for xy in edit.foreground_centres
+        ):
             raise ProjectError("Stars foreground points require unprotected subject support")
-        if changed_centres:
-            preflight_stars_foreground_history(
-                project, saved_asset(project, f"revisions/{parent}"), manifest, changed_centres
+        if edit.foreground_centres and not extended_stars_edit(stars_request):
+            preflight_stars_edit_history(
+                project,
+                saved_asset(project, f"revisions/{parent}"),
+                manifest,
+                edit,
+                stars_placement,
+                extended=False,
             )
+        verify_generated_stars_edit(edit, manifest, alpha, hard_protection, stars_placement)
     guides = json.loads(saved_asset(project, f"revisions/{parent}/guides.json").read_bytes())
     # Explicit saved-value locks use the selected saved RGB, including partial-alpha colors.
     lock_values = foreground.copy()
@@ -2868,13 +2910,21 @@ def run_effects(
         identity["execution"]["version"] = "validated-effects-v14-rim-light"
         identity["execution"]["algorithms"]["rim_light"] = RIM_ALGORITHM
     if identity["execution"] is not None and stars_algorithm is not None:
-        authored = stars_edit or (parent_stars or {}).get("schema_version") == 2
+        schema = (
+            3
+            if extended_stars_edit(stars_request)
+            else 2
+            if stars_edit
+            else (parent_stars or {}).get("schema_version", 1)
+        )
         identity["execution"]["version"] = stars_execution_version(
-            stars_algorithm, rim_present=rim_changed or parent_rim is not None, authored=authored
+            stars_algorithm, rim_present=rim_changed or parent_rim is not None, record_schema=schema
         )
         identity["execution"]["algorithms"]["stars"] = stars_algorithm
-        if authored:
+        if schema >= 2:
             identity["execution"]["algorithms"]["authored_stars"] = AUTHORED_STARS_PROFILE
+        if schema == 3:
+            identity["execution"]["algorithms"]["stars_appearance"] = STARS_APPEARANCE_PROFILE
     if identity["execution"] is not None and (finish_apply or parent_finish):
         # Stars and Rim witness checks still own the upstream execution version.
         identity["execution"]["result_finish"] = {

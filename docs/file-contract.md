@@ -1857,15 +1857,17 @@ Stars has two optional stages in one photo-specific record. Surface relief
 precedes Result composition. Particles follow Cloud and Mist/Vapor. The
 automatic generator is one of `linear-srgb-continuous-stars-depth-relief-v1`,
 `linear-srgb-subject-aware-stars-v2` and `linear-srgb-varied-stars-v3`.
-The saved generator and the authored profile version select replay. Stars requires revision
-schema 4, or schema 5 when Rim Light is present. Existing schema-2/3 projects
-remain readable without migration.
+The saved generator, authored profile and optional appearance profile select
+replay. Stars requires revision schema 4, or schema 5 with Rim Light, or schema
+6 with Result finishing. Existing schema-2/3 projects remain readable without
+migration.
 
 ### Settings, requests and recipe representation
 
 Canonical settings for schema-1 Stars records have the keys below, including
 explicit null oval keys. Schema-2 saved settings have the same keys plus a
-required `authored` array, which can be empty.
+required `authored` array, which can be empty. Schema-3 Stars settings also
+require the versioned `appearance` object.
 
 ```json
 {
@@ -1907,7 +1909,8 @@ are also checked by the writer.
 
 Both forms require `[0,0,W,H]` scope. Apply and Edit require a complete
 working base and either acceptance of that base or
-`candidate_comparison: true`. The `stars` field accepts three shapes.
+`candidate_comparison: true`. The `stars` field accepts historical Apply,
+two Edit versions and Disable.
 
 - `{"action":"apply","settings":...}` uses the complete settings above
   on a record that still accepts the historical Apply contract.
@@ -1916,6 +1919,9 @@ working base and either acceptance of that base or
   above, and `authored`. A Background point in verified padding can be written as
   `{"id":"sky-point","center_xy":[-4.25,420.5],"role":"background"}`.
   The list replaces the previous list and contains at most 64 points.
+- Edit schema 2 adds `appearance` and `donor_manifest_sha256` to the complete
+  Edit object. Supply the exact raw SHA-256 of the current parent `manifest.json`.
+  Authored points and appearance remain at the Edit level alongside `settings`.
 - `{"action":"disable"}` keeps saved settings, ovals and points while switching
   the master OFF. Absent or already-OFF Stars can reuse the current revision.
 
@@ -1952,6 +1958,42 @@ This exception does not apply to requests or canonical JSON. An absent whole
 Stars section means no recipe effect. Stars is excluded from portable
 Appearance recipe import and export.
 
+### Per-star appearance
+
+The appearance object has `profile_version` (integer 1) and `overrides` (array).
+Each entry has three fields, for example
+`{"target":{"domain":"foreground","index":0,"anchor_xy":[345,219]},"size_percent":50,"warmth_percent":100}`.
+Size is a whole number from 25 to 200 and Warmth is a whole number from 0 to 100.
+Generated `base`, `near` and `far` targets use their original zero-based
+catalogue `index`. A v3 `foreground` target binds its base `index` and the exact
+integer native `anchor_xy` beneath the half-pixel centre. The containing saved
+generator and seed scope automatic identity. Authored targets are
+`{"domain":"authored","id":"sky-point"}` and refer to the immutable point ID.
+Duplicates, unexpected fields, booleans and orphan authored IDs are invalid.
+
+The list carries the complete sparse adjustments for a kept pattern. Omit the
+entry or submit Size 100 and Warmth 0 to restore defaults. The writer removes
+the default pair from saved state and sorts by domain, index or ID, then anchor.
+An unchanged dormant entry can be carried or cleared. A new or changed
+automatic override must resolve to an eligible target on the bound donor. With
+`pattern: "new"`, generated entries are invalid. Previously adjusted authored
+IDs survive when they remain in the authored list. A supplied authored default
+pair clears that adjustment during a new-pattern Apply.
+
+The local viewer makes authenticated `POST /api/stars-point/select` requests
+with `developed_id`, `revision` (the complete working revision),
+`revision_manifest_sha256`, `inputs_digest`, `view`, native `center_xy`,
+`visible_xyxy`, `screen_scale_xy` and `offset`. The visible rectangle uses the
+selected view's coordinates, with right and bottom exclusive. For native views
+it fits the capture. For saved placement it fits the placed output and includes
+translation. Scale is CSS pixels per native pixel for X and Y. Start at offset
+zero and follow the response's `next_offset` until it is null. Each `candidates`
+entry carries its `target`, `center_xy`, `role`, `size_percent` and
+`warmth_percent`. Up to 12 centres within 12 CSS pixels are returned in distance
+and stable target order. Protected centres and rear centres on opaque subject
+are excluded. Lookup does not write a revision. The endpoint shares the local
+capability and origin checks and accepts a maximum 4,096-byte body.
+
 ### Immutable record and inheritance
 
 The only local Stars member is canonical `stars/settings.json`. The manifest's
@@ -1959,9 +2001,11 @@ closed schema-1 `stars` record contains exactly `schema_version` (1), `algorithm
 `developed_id`, `width`, `height`, `settings`, `settings_sha256`,
 `alpha_sha256` and `protection_sha256`. Schema 2 adds the boolean
 `pattern_initialized` and includes `settings.authored` (also when empty).
+Schema 3 adds `appearance_profile: "stars-point-size-warmth-v1"` and the
+canonical `settings.appearance`, including an empty list after the last reset.
 The per-point record adds `profile_version: 1`. An off-capture point also stores
 `placement` with `sha256`, `output_dimensions_wh` and `translation_xy`.
-Recipe TOML carries the same authored list and off-capture geometry.
+Recipe TOML carries the same authored list, off-capture geometry and appearance.
 Settings bytes/hash, normalized settings,
 source registration and actual categorical hard-protection asset must agree.
 Completed effects/matte/repair revisions also bind the current
@@ -1986,6 +2030,11 @@ witnesses; they cannot authenticate a wholly rewritten project history.
 Only a completed donor can supply a Stars-bearing effects edge. Historical
 Apply on a supported project selects v2, with v1 identified by the absent
 historical algorithm witness. Schema-2 records accept Edit and Disable.
+Schema-3 records accept Edit schema 2 and Disable. A down-level full replacement
+is rejected. An application that supports record schema 3 and the point-size and
+warmth profile is required to open an extended working project. Older builds
+inspect the working and latest Result on opening a project. Keep a separate
+pre-feature project or verified copy for those builds.
 Edit with `keep` retains the donor's seed and generator. Edit with `new`, or
 an Edit that first creates a Stars record, selects v3. A point-only start
 can leave the automatic pattern uninitialized for a later automatic creation.
@@ -1999,15 +2048,24 @@ and protection. The cold foreground-history budget counts each distinct bound
 raster once for foreground sampling, plus the sampled cells. A foreground edit
 that exceeds the history budget fails before staging. Later loss of support
 suppresses a retained point at render time.
+Edit schema 2 checks the exact raw donor manifest at ingress, during the
+write and on history replay. Cold replay resolves generated targets from
+the bound alpha, protection, seed and generator, including v3 slot substitution.
+Multiple targets share a catalogue scan for each matching operand pair, seed
+and generator. Placement-only and appearance-only edits use the same registered
+layout witness. Reduced Count, disabled depth and changed anchors leave the
+adjustments dormant until the same target is present again.
 Disable, unrelated effects, prepare, matte and repair retain the donor's
-generator and authored settings. Matte/repair binds the current alpha and lock.
+generator, authored settings and appearance. Matte/repair binds the current alpha and lock.
 Restore uses the existing recovery and acceptance rules. Viewer draft rebind
 requires matching source, dimensions, alpha, protection and any active placement.
 
 When runtime metadata is available, record the algorithm at
-`effects_reuse.execution.algorithms.stars`. Schema-2 records also bind
+`effects_reuse.execution.algorithms.stars`. Schema-2 and schema-3 records also bind
 `algorithms.authored_stars=stars-authored-core-halo-v1` and use execution
-version `validated-effects-v16-authored-stars`. Earlier execution versions are
+version `validated-effects-v16-authored-stars` for schema 2. Schema 3 also binds
+`algorithms.stars_appearance=stars-point-size-warmth-v1` and uses
+`validated-effects-v17-star-appearance`. Earlier execution versions are
 `validated-effects-v15-subject-stars` for v2 with or without Rim Light,
 `validated-effects-v14-rim-light` for v1 with Rim Light, and
 `validated-effects-v13-stars` for v1 without Rim Light. Rim Light keeps its
@@ -2127,6 +2185,16 @@ Combine these averages in base, Near, Far and then authored list order with
 `e=1-product(1-e_i)`.
 Decode incoming RGB16 to linear sRGB, screen neutrally with `out=in+(1-in)*e`,
 and encode and quantize to RGB16 once with ties-to-even rounding.
+
+The per-star appearance profile scales every optical width by `size_percent / 100`
+at the original centre. Intensity, component weights and depth remain those of
+the saved point. With `t = warmth_percent / 100`, multiply each point's emission
+by `(1, 1 - 0.18*t, 1 - 0.78*t)` in linear sRGB before combining transmissions
+per channel. This screens toward a warm yellow at full emission. Unedited
+stars keep white emission. The resource estimate accounts for edited extents
+and the RGB scratch used by affected tiles. Before opening a matte, admission
+bounds each automatic foreground slot by the widest possible saved or default
+profile at that slot.
 
 These equations describe the analytical field. For very short positive
 clipped axis intervals of length at most `s/256`, the runtime evaluates the
@@ -2689,7 +2757,12 @@ uses `requested-result-v11`. A [Rim Light record](#saved-rim-light) on its own
 or with v1 Stars uses `requested-result-v12`. A v2 Stars record with or without
 Rim Light uses `requested-result-v13`. Schema-2 Stars uses
 `requested-result-v14`, binding authored profiles and placement with any
-supported automatic generator. These rules include saved OFF records.
+supported automatic generator. Schema-3 Stars uses `requested-result-v15` and
+binds `encoding.stars_appearance` alongside the existing generator and authored
+profile. With Result finishing, the outer version stays `result-finish-v1` and
+records the Stars delivery version as its upstream version. Detached finishing
+replay verifies the canonical Stars settings and profile against the sealed
+native settings operand, including saved OFF. These rules include saved OFF records.
 They also identify the selected revision,
 raw source/revision-manifest hashes, effective recipe hash, explicit draft status,
 mode/settings/geometry/algorithm, requested variants, native asset/effect identities,

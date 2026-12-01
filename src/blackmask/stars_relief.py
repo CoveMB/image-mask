@@ -20,6 +20,7 @@ from .stars import (
     oval_native_bounds,
     relief_active,
     star_lock_footprints,
+    stars_without_particles,
 )
 
 type ReliefWeights = tuple[np.ndarray, np.ndarray]
@@ -107,7 +108,7 @@ def apply_native_relief(foreground16: np.ndarray, operands: StarsOperands) -> np
 
     viewport = operands.native_viewport()
     estimate_stars_resources(
-        dict(operands.settings, star_count=0),
+        stars_without_particles(operands.settings),
         operands.native_size_wh,
         viewport,
         algorithm=operands.algorithm,

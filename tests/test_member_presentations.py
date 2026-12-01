@@ -42,13 +42,21 @@ from blackmask.review import review_project
 from blackmask.viewer import ReviewServer
 
 
-def write_placement(project, revision, developed_id, revision_digest, *, translation_xy=(2, 1)):
+def write_placement(
+    project,
+    revision,
+    developed_id,
+    revision_digest,
+    *,
+    translation_xy=(2, 1),
+    output_dimensions_wh=(9, 7),
+):
     (project / "member-placement.json").write_text(
         json.dumps(
             {
                 "schema_version": 1,
                 "kind": "member-placement",
-                "output_dimensions_wh": [9, 7],
+                "output_dimensions_wh": output_dimensions_wh,
                 "translation_xy": translation_xy,
                 "scale": 1.0,
                 "rgb8_encoding": "ordinary",

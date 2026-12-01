@@ -66,6 +66,7 @@ from .spatial_fade import (
 from .stars import (
     AUTHORED_STARS_PROFILE,
     STARS_ALGORITHM,
+    STARS_APPEARANCE_PROFILE,
     STARS_MAX_VISITS,
     STARS_TILE_SIZE,
     SUBJECT_STARS_ALGORITHM,
@@ -79,6 +80,7 @@ from .stars import (
     particles_active,
     relief_active,
     stars_active,
+    stars_without_particles,
     validate_stars_algorithm,
 )
 from .stars_relief import apply_native_relief
@@ -399,7 +401,7 @@ def _comparison_settings(
         settings = dict(settings, depth=dict(settings["depth"], amount=0))
     if include_particles:
         return settings
-    return dict(settings, star_count=0, **({"authored": []} if "authored" in settings else {}))
+    return stars_without_particles(settings)
 
 
 def _native_stars_render_estimate(
@@ -1069,6 +1071,7 @@ STARS_EXPORT_VERSION = "requested-result-v11"
 RIM_EXPORT_VERSION = "requested-result-v12"
 SUBJECT_STARS_EXPORT_VERSION = "requested-result-v13"
 AUTHORED_STARS_EXPORT_VERSION = "requested-result-v14"
+STARS_APPEARANCE_EXPORT_VERSION = "requested-result-v15"
 RESULT_FINISH_EXPORT_VERSION = "result-finish-v1"
 _FINISH_PROTECTION = "result_finish_protection.png"
 _FINISH_KINDS = ("surface_texture", "film_grain")
@@ -1576,7 +1579,8 @@ def _delivery_notes(
     if "stars" in record:
         algorithm = validate_stars_algorithm(record["stars"]["algorithm"])
         subject_aware = algorithm == SUBJECT_STARS_ALGORITHM
-        authored = record["stars"]["schema_version"] == 2
+        authored = record["stars"]["schema_version"] >= 2
+        appearance = record["stars"]["schema_version"] == 3
         render_notes = _STARS_RENDER_NOTES
         visibility = (
             _STARS_SUBJECT_VISIBILITY_NOTES if subject_aware else _STARS_LEGACY_VISIBILITY_NOTES
@@ -1607,6 +1611,18 @@ def _delivery_notes(
                 "stay fixed when the seed changes. In front requires unprotected native alpha "
                 "at the centre. Integrate Background through the native matte and across padding "
                 "with zero exterior alpha. Saved point placement preserves off-capture registration.\n"
+            )
+        if appearance:
+            composition = composition.replace(
+                "compute e=1-product(1-e_i)",
+                "compute e=1-product(1-e_i) for each channel",
+            )
+            text += (
+                f" Per-star appearance uses {STARS_APPEARANCE_PROFILE}. Size scales all optical "
+                "widths at the saved centre. Warmth weights the integrated emission in linear "
+                "RGB with (1, 1 - 0.18t, 1 - 0.78t) for warmth fraction t. "
+                "Multiply per-channel transmissions in catalogue order. Use a reader that "
+                "supports Stars record schema 3 and this profile.\n"
             )
         text += composition
         if (
@@ -2358,6 +2374,8 @@ def _delivery_version(manifest: dict[str, Any]) -> str:
 
 def _upstream_delivery_version(manifest: dict[str, Any]) -> str:
     stars = manifest.get("stars")
+    if stars is not None and stars["schema_version"] == 3:
+        return STARS_APPEARANCE_EXPORT_VERSION
     if stars is not None and stars["schema_version"] == 2:
         return AUTHORED_STARS_EXPORT_VERSION
     if (
@@ -2691,12 +2709,15 @@ def _delivery_request_record(
         subject_aware = stars["algorithm"] == SUBJECT_STARS_ALGORITHM
         particle_stage = "stars-subject-aware-base-near-far" if subject_aware else _STARS_CHAIN[-1]
         record["stars_compositing_chain"] = [*_STARS_CHAIN[:-1], particle_stage]
-        authored = stars["schema_version"] == 2
+        authored = stars["schema_version"] >= 2
         if stars["algorithm"] == VARIED_STARS_ALGORITHM:
             record["stars_compositing_chain"][-1] = "stars-varied-base-near-far"
         if authored:
             record["stars_compositing_chain"].append(AUTHORED_STARS_PROFILE)
             record["encoding"]["authored_stars"] = AUTHORED_STARS_PROFILE
+        if stars["schema_version"] == 3:
+            record["stars_compositing_chain"].append(STARS_APPEARANCE_PROFILE)
+            record["encoding"]["stars_appearance"] = STARS_APPEARANCE_PROFILE
         record["encoding"]["packages"]["scipy"] = importlib.metadata.version("scipy")
         if mode == "native":
             record["result_compositing"] += (

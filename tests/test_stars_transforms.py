@@ -232,6 +232,47 @@ def test_margins_and_reduced_preview():
     np.testing.assert_array_equal(actual[1, :, 0], [12, 120, 120, 120, 120, 12])
 
 
+def test_reduced_margins_integrate_one_warm_padding_star_alongside_relief():
+    from blackmask.pixel_math import result_rgb8
+
+    size = (128, 128)
+    alpha = np.full(size[::-1], 65535, np.uint16)
+    starter = _operands(size, alpha=alpha, lift=_oval((64, 64), (200, 200)), count=0, amount=1)
+    placement = {"sha256": "f" * 64, "output_dimensions_wh": [136, 128], "translation_xy": [8, 0]}
+    point = dict(authored_background("padding", -0.25, 62.5), placement=placement)
+    adjustment = {
+        "target": {"domain": "authored", "id": "padding"},
+        "size_percent": 200,
+        "warmth_percent": 100,
+    }
+    config = dict(
+        starter.settings,
+        authored=[point],
+        appearance={"profile_version": 1, "overrides": [adjustment]},
+    )
+    operand = replace(starter, settings=config)
+    base = np.full((*alpha.shape, 3), 40 * 257, np.uint16)
+    relieved = np.full_like(base, 80 * 257)
+    output, geometry = framing.framing_preview(
+        base,
+        None,
+        framing.Margins(8, 0, 0, 0),
+        max_edge=68,
+        stars=operand,
+        relieved_native_rgb16=relieved,
+    )
+    assert geometry["display_dimensions_wh"] == [68, 64]
+    # The projected padding sample covers [-2, 0] x [62, 64] in native space.
+    sigma = 0.2375
+    light = 0.84 * axis_quad(-2, 0, -0.25, sigma) * axis_quad(62, 64, 62.5, sigma) / 4
+    expected = np.array(
+        [[[round(_srgb(light * weight) * 65535) for weight in (1, 0.82, 0.22)]]], np.uint16
+    )
+    np.testing.assert_array_equal(output[31, 3], result_rgb8(expected)[0, 0])
+    np.testing.assert_array_equal(output[31, 30], [80] * 3)
+    assert operand.settings["appearance"]["overrides"] == [adjustment]
+
+
 def test_grouped_relief_rejects_when_scalar_series_fits():
     # A 1800-square reduction of a large core is a valid conventional scalar
     # plan. Supply retained lock metadata, so the rejection isolates grouped RGB.

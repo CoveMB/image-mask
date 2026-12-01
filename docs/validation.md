@@ -86,8 +86,8 @@ are evidence for these settings only.
 
 ## Continuous Stars
 
-This scope covers varied automatic stars, placed points, independent Lift/Shade
-surface relief and optional Near/Far accents. See the separate
+This scope covers varied automatic stars, placed points, individual size and
+warmth, independent Lift/Shade surface relief and optional Near/Far accents. See the separate
 [Rim Light](#rim-light) and [Local texture](#local-texture) checks.
 The [Stars file contract](file-contract.md#saved-stars)
 defines the analytical equations, stable catalog, coordinate conventions,
@@ -148,6 +148,33 @@ recovery.
   and cache inspect/clear.
   A valid result hash by itself is not an independent expected Result: replay
   starts from the delivered pre-relief foreground and authoritative operands.
+- Per-star coverage measures a halved foreground glow at a fixed centre and
+  checks exact native RGB16 for its siblings, crop and reset. Independent
+  linear-RGB references cover two overlapping tints on neutral and coloured
+  inputs, partial alpha and hard locks. Other cases exercise sparse request
+  and recipe round trips, stale or swapped anchors, budgeted dense selection,
+  Count dormancy, new patterns, detached finishing replay and saved OFF.
+
+The per-star Chrome journey locates a synthetic foreground glow in the served
+thumbnail of a translated, letterboxed placement. Pointer and keyboard find
+the same target. The journey exercises Size and Warmth with the keyboard,
+ignores a late lookup reply after the coordinates change, and checks saved values
+after reload. Native RGB16 outside the edited footprint matches the donor.
+Reset matches the complete donor Result. All eight installed Chrome journeys
+passed with Chrome 158.0.8127.37 and Playwright 1.64.1.
+
+The prior viewer at `ed104337` opened an untouched pre-feature project copy.
+It rejected the copy with Stars record schema 3, including after restoring
+the working pointer to a pre-feature revision while latest Result referenced
+the extended revision. These checks used synthetic projects.
+
+The native default selection covered all 3,760 cases in a serial prefix and
+four disjoint batches. The combined result was 3,745 passed, 14 skipped and one
+failure. The five standalone storage cases passed when run with their own
+macOS sandbox after the shell's nested sandbox was rejected. The projected
+relief test reproduced its existing `1.11022302e-15` difference against a
+`1e-15` tolerance on `ed104337`. Its native and cropped RGB16 checks passed.
+Repository-wide Ruff lint, formatting and mypy passed.
 
 ### Recorded automated run
 

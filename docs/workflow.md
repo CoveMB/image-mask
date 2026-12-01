@@ -983,7 +983,8 @@ comparisons when deciding whether the photographed detail needs adjustment.
    The first automatic draft chooses a local random seed. You can type a seed
    or use **Next star pattern** to advance the displayed seed, with wraparound
    after 4,294,967,295. The draft keeps its seed during preview, Apply and retry.
-   A new pattern keeps placed stars and relief ovals.
+   A new pattern clears adjustments to automatic stars and keeps surviving
+   placed stars, their adjustments and relief ovals.
 3. For depth accents, raise **Particle depth (%)** and select **Near**, **Far** or
    **Both**. Near can strengthen the new foreground glows and add a few open-sky
    accents. Far stays behind the subject.
@@ -1025,6 +1026,8 @@ comparisons when deciding whether the photographed detail needs adjustment.
 | Seed | Chosen on first automatic draft | Integer 0–4,294,967,295 |
 | Particle depth (%) | 0 | 0–100; up to four near and twelve far accents in addition to Count |
 | Depth placement | Both | Near, Far or Both; switching classes does not move their points |
+| Size (%) | 100 | Selected star only. Whole numbers from 25 to 200 scale the core, halo and rays around the original centre |
+| Warmth (%) | 0 | Selected star only. Whole numbers from 0 (white) through cream to 100 (warm yellow) |
 | Surface relief | OFF | One optional Lift oval and one optional Shade oval |
 | Lift EV / Shade EV | 0.2 / 0.2 | Each 0–0.5 EV; at least one positive configured region to enable relief |
 | Oval centre | Unconfigured | Native X in [0,width], Y in [0,height] |
@@ -1054,6 +1057,31 @@ Apply edits in one **Point view** at a time. A new point-only look starts with
 Count zero unless you have already set a Count. Up to 64 points can be saved.
 Padding can have negative native coordinates. An in-front point whose support
 later disappears stays in the list and renders again when support returns.
+
+### Resize or warm one star
+
+On the complete working **Result**, choose **Select star** and click or tap a
+visible star. The same control works in **Saved placement**. For keyboard
+selection, enter **Star X (native pixels)** and **Star Y (native pixels)**, then
+use **Find star near X/Y**. The nearest match is selected and marked. Use
+**Nearby stars** and **More nearby stars** to choose among close matches. The
+selected star's type, location and current values appear beside the controls.
+You can also choose a hand-placed point in **Placed stars**, including a point
+added in the current draft.
+
+Adjust **Size (%)** and **Warmth (%)**, then use **Apply Stars** to see the
+changes in the Result. Each adjustment changes that star's emitted light. The
+other stars, captured colour, foreground and matte retain their settings and
+pixels outside the edited light. **Reset selected star** restores Size to 100
+and Warmth to 0. You can adjust several stars before applying, one selection at
+a time. A missed lookup leaves pending changes available.
+
+Apply a pending seed, Count or depth change before selecting from the new
+field. Comparison views and Results with stale or bypassed Stars do not offer
+selection from the image. A smaller Count, hidden depth class or lost foreground
+anchor can make a saved adjustment dormant. It returns if the same star returns.
+**Next star pattern** and a typed replacement seed clear automatic adjustments.
+Restoring the earlier revision restores its field and adjustments.
 
 Lift is tempered near bright linear RGB values, while Shade uses a common
 linear RGB gain. These mild controls preserve colour ratios and are not the
@@ -1091,10 +1119,12 @@ mask editable in native coordinates. [Library placement and finals](library.md)
 
 Choose `editable` for a reconstructable final delivery. A Stars-bearing delivery
 retains the exact alpha asset, hard protection, settings, pre-relief foreground
-and remaining composition operands. Versioned Stars edits use delivery version
-14, including OFF. Historical deliveries retain versions 11–13 according to their
-saved algorithm and Rim Light presence. Keep any framed primary
-with its native editable companion.
+and remaining composition operands. Schema-3 Stars uses `requested-result-v15`,
+including saved OFF and resets that leave no individual adjustments. Schema-2
+Stars uses `requested-result-v14`, including saved OFF. Historical deliveries
+retain versions 11–13 according to their saved algorithm and Rim Light presence.
+Result finishing uses `result-finish-v1` and records the Stars delivery version as
+its upstream version. Keep any framed primary with its native editable companion.
 
 Large Count, broad regions, extreme layouts or extensive review evidence can
 exceed the bounded work/memory allowance. The operation fails with its existing

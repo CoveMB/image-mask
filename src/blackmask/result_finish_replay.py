@@ -43,7 +43,15 @@ from .series_framing import (
     validate_series_settings,
 )
 from .spatial_fade import SpatialFadeOperands
-from .stars import StarsOperands, make_star_catalog, stars_active
+from .stars import (
+    MAX_STARS_JSON_BYTES,
+    STARS_APPEARANCE_PROFILE,
+    StarsOperands,
+    make_star_catalog,
+    stars_active,
+    validate_stars_settings,
+)
+from .stars_store import parse_stars_json, stars_record_schema
 from .surface_material import (
     MATERIAL_CANONICAL_LIMIT,
     read_surface_material,
@@ -62,6 +70,8 @@ def _receipt(directory: Path) -> tuple[dict[str, Any], str]:
         or record.get("export_version") != RESULT_FINISH_EXPORT_VERSION
     ):
         raise ProjectError("Invalid Result finishing delivery manifest")
+    if not isinstance(record.get("encoding"), dict):
+        raise ProjectError("Result finishing delivery encoding must be an object")
     identity = {
         key: value
         for key, value in record.items()
@@ -172,6 +182,34 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
         if digest(raw) != hashes[name]:
             raise ProjectError(f"Result finishing operand differs from the frozen request: {name}")
         return json.loads(raw)
+
+    stars_record = native.get("stars")
+    values_stars = None
+    name = "stars_settings.json"
+    if stars_record is not None or name in hashes:
+        if stars_record is None or name not in hashes:
+            raise ProjectError("Missing Stars settings operand in Result finishing")
+        raw = _read_regular(native_directory, name, MAX_STARS_JSON_BYTES)
+        values_stars = validate_stars_settings(parse_stars_json(raw), native_size)
+        schema = stars_record_schema(values_stars)
+        appearance = STARS_APPEARANCE_PROFILE if schema == 3 else None
+        if (
+            raw != _json_bytes(values_stars)
+            or raw != _json_bytes(stars_record["settings"])
+            or digest(raw) != stars_record["settings_sha256"]
+            or stars_record["settings_sha256"] != hashes[name]
+            or stars_record["alpha_sha256"] != hashes.get("alpha16.png")
+            or stars_record["protection_sha256"] != hashes.get("stars_hard_protection.png")
+            or stars_record["schema_version"] != schema
+            or stars_record.get("appearance_profile") != appearance
+            or any(
+                _json_bytes({"stars": receipt.get("stars")}) != _json_bytes({"stars": stars_record})
+                or receipt["encoding"].get("stars_appearance") != appearance
+                or receipt["effects"]["stars"]["record_sha256"] != digest(_json_bytes(stars_record))
+                for receipt in (native, record)
+            )
+        ):
+            raise ProjectError("Stars settings differ from the frozen Result finishing operand")
 
     alpha = plane("alpha16.png")
     sampling = None
@@ -317,9 +355,7 @@ def _replay_result_finish(directory: Path, native_directory: Path | None) -> np.
             native_size,
         )
     stars = None
-    if "stars" in native and stars_active(native["stars"]["settings"]):
-        stars_record = native["stars"]
-        values_stars = stars_record["settings"]
+    if stars_record is not None and values_stars is not None and stars_active(values_stars):
         stars = StarsOperands(
             values_stars,
             make_star_catalog(

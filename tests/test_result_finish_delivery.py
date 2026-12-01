@@ -319,6 +319,41 @@ def test_placed_finish_replay_uses_identity_budget_and_checks_clear_area(tmp_pat
         export.replay_result_finish_delivery(native)
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_extended_stars_and_finish_bind_detached_appearance_operand(tmp_path, enabled):
+    from test_stars_lifecycle import appearance_edit, per_star, stars_request
+    from test_stars_project import settings
+
+    project, _, _ = fixture_project(tmp_path)
+    point = {"id": "warm", "center_xy": [3.5, 1.5], "role": "foreground"}
+    adjusted = per_star({"domain": "authored", "id": "warm"}, 125, 72)
+    operations.apply_operation(
+        project, appearance_edit(project, dict(settings(), star_count=0), [point], [adjusted])
+    )
+    if not enabled:
+        operations.apply_operation(project, stars_request(project, disable=True))
+    finished = operations.apply_operation(project, finish_request(project, "film_grain"))[
+        "revision"
+    ]
+    delivery = export.export_project(project, revision=finished, draft=True, variants=("editable",))
+    path = Path(delivery["directory"])
+    expected = export.read_rgb16(path / "result_rgb16.tif")
+    np.testing.assert_array_equal(export.replay_result_finish_delivery(path), expected)
+    manifest = path / "manifest.json"
+    record = json.loads(manifest.read_bytes())
+    assert record["export_version"] == "result-finish-v1"
+    assert record["encoding"]["stars_appearance"] == record["stars"]["appearance_profile"]
+    assert record["stars"]["settings"]["enabled"] is enabled
+    write_bound_manifest(manifest, dict(record, encoding=[]))
+    with pytest.raises(ProjectError, match="encoding"):
+        export.replay_result_finish_delivery(path)
+    record["stars"]["settings"]["appearance"]["overrides"][0]["warmth_percent"] = 30
+    record["effects"]["stars"]["record_sha256"] = digest(_json_bytes(record["stars"]))
+    write_bound_manifest(manifest, record)
+    with pytest.raises(ProjectError, match="Stars.*(settings|operand)"):
+        export.replay_result_finish_delivery(path)
+
+
 def test_authored_stars_and_finish_use_one_editable_replay(tmp_path):
     from test_framing import margins
     from test_member_presentations import write_placement
