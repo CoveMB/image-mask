@@ -165,9 +165,10 @@ def test_default_depth_glows_have_separated_supported_centres(seed):
     centres = foreground_star_centres(alpha, lock, seed)
     assert 2 <= len(centres) <= 4
     assert centres == foreground_star_centres(alpha, lock, seed)
+    separation = max(2.0, min(size) / 25)
     for index, (x, y) in enumerate(centres):
         assert alpha[int(y), int(x)] >= 32768 and not lock[int(y), int(x)]
-        assert all(math.dist((x, y), other) >= 12 for other in centres[:index])
+        assert all(math.dist((x, y), other) >= separation for other in centres[:index])
     assert not foreground_star_centres(alpha, np.ones_like(lock), seed)
     assert not foreground_star_centres(np.zeros_like(alpha), lock, seed)
     # A single thin row between legacy placement grid samples still has support.

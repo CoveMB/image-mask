@@ -193,8 +193,8 @@ ON** for the paired comparisons on identical native crops. For F-only, use a
 positive **Number of stars** and **Amount (%)**, with **Surface relief** OFF
 and **Particle depth (%)** at zero.
 For relief-only, enable **Surface relief** with a configured oval and positive
-EV, and set **Number of stars** or **Amount (%)** to zero. Compare both with
-the combined base particles and relief. Separately compare Near, Far and Both
+EV, and set **Amount (%)** to zero to mute automatic and placed stars. Compare
+both with the combined base particles and relief. Separately compare Near, Far and Both
 at a fixed seed, Count and positive depth amount, then sparse, intermediate and
 fine counts at the intended output scale. Inspect focal insect detail, glints,
 grain, flattened folds, oval transitions, weak chance occlusion and disappearing

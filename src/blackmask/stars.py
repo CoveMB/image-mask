@@ -186,12 +186,6 @@ def validate_star_points(value: Any, size: Size, *, saved: bool) -> list[dict[st
                     or re.fullmatch(r"[0-9a-f]{64}", checksum) is None
                     or any(type(pair) is not list or len(pair) != 2 for pair in (limit, shift))
                     or any(type(n) is not int for n in (*limit, *shift))
-                    or not all(
-                        -native < offset < out and 0 <= position + offset < out
-                        for position, offset, native, out in zip(
-                            xy, shift, size, limit, strict=True
-                        )
-                    )
                 ):
                     raise ProjectError("Invalid authored Stars padding placement")
                 from .framing import validate_presentation_size
@@ -200,6 +194,11 @@ def validate_star_points(value: Any, size: Size, *, saved: bool) -> list[dict[st
                     validate_presentation_size((limit[0], limit[1]))
                 except ValueError as error:
                     raise ProjectError("Invalid authored Stars padding size") from error
+                if not all(
+                    -native < offset < out and 0 <= position + offset < out
+                    for position, offset, native, out in zip(xy, shift, size, limit, strict=True)
+                ):
+                    raise ProjectError("Invalid authored Stars padding placement")
                 normalized["placement"] = {
                     "sha256": checksum,
                     "output_dimensions_wh": list(limit),

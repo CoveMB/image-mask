@@ -4082,9 +4082,11 @@
     }
     function loadSavedStars(row) {
       const first = !starsDraft;
+      const pointWasPending = !!starsPointLookup;
+      starsPointLookup = null;
       const saved = row?.stars?.settings ?? state.stars_defaults;
       starsDraft = {base: starsBinding(row), version: (starsDraft?.version ?? 0) + 1, dirty: false,
-        pattern:"keep", seedReady: !!row?.stars && row.stars.pattern_initialized !== false, seedVersion:0,
+        pattern:"keep", seedReady: !!row?.stars && row.stars.pattern_initialized !== false, seedVersion:0, countEdited:false,
         pointView:null, selectedPoint:"", armed:false, points:editableStarsPoints(saved),
         ovals: {lift: structuredClone(saved.relief.lift_oval), shade: structuredClone(saved.relief.shade_oval)}};
       $("starsEnabled").checked = saved.enabled;
@@ -4102,6 +4104,7 @@
       $("starsPointView").value = "native";
       renderStarsPointList();
       loadStarsPointFields();
+      if (pointWasPending) $("starsPointStatus").textContent = starsPointRetryMessage;
       saveStarsDraft();
       renderStarsOval();
     }
@@ -4157,6 +4160,7 @@
         // root inputs. Only an exact post-action root can carry the draft forward implicitly.
         if (matchingRoot) {
           starsDraft.base = target;
+          releaseUnusedStarsPointView();
           if (submission.apply && starsDraft.seedVersion === submission.seedVersion) {
             starsDraft.pattern = "keep";
             starsDraft.seedReady = row.stars.pattern_initialized !== false;
@@ -4198,7 +4202,8 @@
       return !!(starsDraft && $("authorMode").value === "stars-relief" && !selectedStarsComparison()
         && matchingWorkingView(row) && !starsStale(starsBinding(row)));
     }
-    let starsPointLookup = null;
+    let starsPointLookup = null, starsPointInspection = null;
+    const starsPointRetryMessage = "The Result changed during the location check. Place the star again on the current Result.";
     function markStarsPattern() {
       starsDraft.pattern = "new";
       starsDraft.seedReady = true;
@@ -4218,6 +4223,16 @@
     }
     function selectedStarsPoint() {
       return starsDraft.points.find(point => point.id === starsDraft.selectedPoint);
+    }
+    function releaseUnusedStarsPointView() {
+      if (!starsDraft.pointView) return;
+      const saved = new Map(editableStarsPoints(JSON.parse(starsDraft.base.record)?.settings)
+        .map(point => [point.id, point]));
+      if (starsDraft.points.every(point => {
+        const previous = saved.get(point.id);
+        return previous?.role === point.role
+          && previous.center_xy[0] === point.center_xy[0] && previous.center_xy[1] === point.center_xy[1];
+      })) starsDraft.pointView = null;
     }
     function updateStarsPointControls() {
       const editable = starsPointReady() && (!authoringBusy() || !!starsSubmission);
@@ -4245,6 +4260,7 @@
       list.value = starsDraft.selectedPoint;
     }
     function loadStarsPointFields() {
+      starsPointInspection = null;
       const point = selectedStarsPoint();
       $("starsPointX").value = point ? String(point.center_xy[0]) : "";
       $("starsPointY").value = point ? String(point.center_xy[1]) : "";
@@ -4253,9 +4269,7 @@
     }
     function pointViewToken() {
       if ($("starsPointView").value !== "placed") return "native";
-      if (!state.stars_placement || !placedViewReady || placedViewKey !== selectedPlacedView())
-        throw Error("Open the saved placement for the current Result first");
-      return state.stars_placement.sha256;
+      return placedViewReady && placedViewKey === selectedPlacedView() ? state.stars_placement?.sha256 ?? null : null;
     }
     function pointVisibility(info, role) {
       if (info.protected) return role === "foreground"
@@ -4276,16 +4290,22 @@
         throw Error("Load the editable working Result before placing Stars");
       if (starsPointLookup) return;
       const draft = starsDraft, selected = selectedStarsPoint(), view = pointViewToken();
+      if (!view) throw Error("Open the saved placement for the current Result first");
       if (!selected && draft.points.length >= 64) throw Error("Up to 64 stars can be placed");
       if (draft.pointView && draft.pointView !== view)
         throw Error("Apply pending point positions before editing another view");
-      const request = {draft, base:starsBinding(workingEffectRevision())};
+      const request = {};
+      const bound = fadeReductionAreaIdentity(starsBinding(workingEffectRevision()));
+      const matching = () => starsDraft === draft && starsPointReady() && pointViewToken() === view
+        && bound === fadeReductionAreaIdentity(starsBinding(workingEffectRevision()));
       starsPointLookup = request; updateStarsControls();
       try {
         const info = await requestStarsPoint(centre, view);
-        if (starsPointLookup !== request || starsDraft !== draft
-          || fadeReductionAreaIdentity(request.base) !== fadeReductionAreaIdentity(starsBinding(workingEffectRevision()))
-          || !starsPointReady() || pointViewToken() !== view) return;
+        if (starsPointLookup !== request) return;
+        if (!matching()) {
+          $("starsPointStatus").textContent = starsPointRetryMessage;
+          return;
+        }
         const role = $("starsPointRole").value || info.suggested_role;
         if (role === "foreground" && info.suggested_role !== "foreground")
           throw Error("In front needs an unprotected subject pixel");
@@ -4294,15 +4314,24 @@
         else draft.points.push(point);
         if (!workingEffectRevision()?.stars && !draft.seedReady) {
           $("starsEnabled").checked = true;
-          $("starsCount").value = "0";
+          if (!draft.countEdited && $("starsCount").value === String(state.stars_defaults.star_count))
+            $("starsCount").value = "0";
+          ensureStarsSeed();
         }
         draft.selectedPoint = point.id; draft.pointView = view; draft.armed = false;
+        releaseUnusedStarsPointView();
         renderStarsPointList(); loadStarsPointFields();
         $("starsPointStatus").textContent = pointVisibility(info, role);
         markStarsDirty();
+      } catch (error) {
+        if (starsPointLookup !== request) return;
+        if (matching()) throw error;
+        $("starsPointStatus").textContent = starsPointRetryMessage;
       } finally {
-        if (starsPointLookup === request) starsPointLookup = null;
-        updateStarsControls();
+        if (starsPointLookup === request) {
+          starsPointLookup = null;
+          updateStarsControls();
+        }
       }
     }
     function drawStarsPoints(scale) {
@@ -4347,34 +4376,43 @@
       effectNumber("starsPointY", "Star Y", -(2**53 - 1), 2**53 - 1)
     ]));
     function inspectSelectedStarsPoint() {
+      const inspection = {};
+      starsPointInspection = inspection;
+      if (!starsPointReady()) return;
       const point = selectedStarsPoint();
-      if (!point || !starsPointReady()) return;
+      if (!point) return;
       const draft = starsDraft;
-      const view = $("starsPointView").value === "placed" && placedViewReady ? pointViewToken() : "native";
+      const view = pointViewToken();
+      if (!view) {
+        $("starsPointStatus").textContent = "Open saved placement to inspect this point.";
+        return;
+      }
       if (view === "native" && point.center_xy.some((coordinate, axis) =>
         coordinate < 0 || coordinate >= state.dimensions_wh[axis])) {
         $("starsPointStatus").textContent = "Point in saved padding. Open saved placement to inspect it.";
         return;
       }
-      requestStarsPoint(point.center_xy, view).then(info => {
-        if (starsDraft === draft && point === selectedStarsPoint() && starsPointReady())
-          $("starsPointStatus").textContent = pointVisibility(info, point.role);
-      }, error => {
-        if (starsDraft === draft && point === selectedStarsPoint()) $("starsPointStatus").textContent = error.message;
-      });
+      const revision = workingEffectRevision().revision_manifest_sha256;
+      const show = status => {
+        if (starsPointInspection === inspection && starsDraft === draft && point === selectedStarsPoint()
+          && starsPointReady() && pointViewToken() === view && workingEffectRevision().revision_manifest_sha256 === revision)
+          $("starsPointStatus").textContent = status;
+      };
+      requestStarsPoint(point.center_xy, view).then(info => show(pointVisibility(info, point.role)), error => show(error.message));
     }
     $("starsPoints").onchange = guarded(() => {
       starsDraft.selectedPoint = $("starsPoints").value; starsDraft.armed = false;
       loadStarsPointFields(); updateStarsControls(); draw(); drawPlacedStarsPoints(); inspectSelectedStarsPoint();
     });
     $("starsPointView").onchange = guarded(() => {
-      if ($("starsPointView").value === "placed" && !placedViewKey) return openPlacedView();
       inspectSelectedStarsPoint();
+      if ($("starsPointView").value === "placed" && !placedViewKey) return openPlacedView();
     });
     $("starsRemovePoint").onclick = guarded(() => {
       if (!starsPointReady() || !selectedStarsPoint()) return;
       starsDraft.points = starsDraft.points.filter(point => point.id !== starsDraft.selectedPoint);
       starsDraft.selectedPoint = ""; starsDraft.armed = false;
+      releaseUnusedStarsPointView();
       renderStarsPointList(); loadStarsPointFields(); markStarsDirty();
     });
     function cancelStarsPoint() {
@@ -4418,7 +4456,8 @@
       if (id === "starsPlacement") $(id).onchange = markStarsDirty;
       else $(id).oninput = () => {
         if (id === "starsSeed") markStarsPattern();
-        else if (id === "starsEnabled" || id === "starsCount") ensureStarsSeed();
+        if (id === "starsCount") starsDraft.countEdited = true;
+        if (id === "starsEnabled" || id === "starsCount") ensureStarsSeed();
         markStarsDirty();
       };
     }
@@ -5704,6 +5743,7 @@
       return placement && row?.final_acceptable ? [revision, placement.sha256, row.revision_manifest_sha256].join("/") : null;
     }
     function clearPlacedView() {
+      starsPointInspection = null;
       if (placedViewUrl) URL.revokeObjectURL(placedViewUrl);
       placedViewUrl = placedViewKey = null;
       placedViewReady = false;
@@ -5725,11 +5765,12 @@
         if (request !== placedViewRequest || key !== selectedPlacedView()) return;
         placedViewReady = true;
         drawPlacedStarsPoints();
+        inspectSelectedStarsPoint();
       };
+      $("starsPointView").value = "placed";
       image.src = placedViewUrl;
       image.hidden = false;
       $("libraryPlacedStage").hidden = false;
-      $("starsPointView").value = "placed";
     }
     $("libraryPlaced").onclick = guarded(openPlacedView);
     $("starsPlaced").onclick = guarded(async () => {

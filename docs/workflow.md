@@ -1051,9 +1051,9 @@ pixels)**, choose **Star role** or **Suggest from mask**, then select **Set star
 position**. Choose a point in **Placed stars** to move or remove it. **Cancel
 placement** or Escape ends the armed action. Markers show pending positions.
 Apply edits in one **Point view** at a time. A new point-only look starts with
-Count zero. Up to 64 points can be saved. Padding can have negative native
-coordinates. An in-front point whose support later disappears stays in the list
-and renders again when support returns.
+Count zero unless you have already set a Count. Up to 64 points can be saved.
+Padding can have negative native coordinates. An in-front point whose support
+later disappears stays in the list and renders again when support returns.
 
 Lift is tempered near bright linear RGB values, while Shade uses a common
 linear RGB gain. These mild controls preserve colour ratios and are not the
@@ -1065,8 +1065,9 @@ captured RGB locks keep their established inputs. Spatial-fade highlight
 strength is computed from the foreground before relief.
 
 Apply receipts preserve edits made while processing, including after reloading
-the same browser tab with a matching receipt. Preparing, completing a
-matte, repairing or restoring does not quietly apply a pending Stars draft.
+the same browser tab with a matching receipt. If the Result changes before a
+point's location check finishes, place the point again when prompted. Preparing,
+completing a matte, repairing or restoring does not quietly apply a pending Stars draft.
 When a changed alpha or protection makes a draft incompatible, reload and
 re-enter the intended settings. No Stars action supplies photographic acceptance.
 Stars stays with this source project and cannot be exported as a portable

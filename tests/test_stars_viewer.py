@@ -290,7 +290,10 @@ STARS_POINT_PAGE = (
     STARS_PAGE
     + r"""
 let nextPoint = 0;
-Object.defineProperty(globalThis, 'crypto', {value:{randomUUID(){return 'point-' + ++nextPoint;}}});
+Object.defineProperty(globalThis, 'crypto', {value:{
+  randomUUID(){return 'point-' + ++nextPoint;},
+  getRandomValues(values){values[0]=24681012; return values;}
+}});
 const pointFetch = fetch;
 globalThis.fetch = async(path, options) => path==='/api/stars-point'
  ? {ok:true,json:async()=>({suggested_role:'foreground',alpha:65535,protected:false,padding:false})}
@@ -303,6 +306,36 @@ async function keyboardPoint(x,y){
   await $('starsAddPoint').onclick();
   $('starsPointX').value=String(x); $('starsPointY').value=String(y);
   await $('starsSetPoint').onclick();
+}
+function holdStarsLookups(){
+  const fallback=fetch, pending=[];
+  globalThis.fetch=async(path, options)=>path==='/api/stars-point'
+    ? new Promise((resolve,reject)=>pending.push({
+        succeed:info=>resolve({ok:true,json:async()=>info}),
+        fail:message=>reject(Error(message)),
+      }))
+    : fallback(path, options);
+  return pending;
+}
+"""
+)
+
+
+STARS_PLACED_PAGE = (
+    STARS_POINT_PAGE
+    + r"""
+servedState.stars_placement={sha256:'c'.repeat(64),output_dimensions_wh:[110,90],translation_xy:[5,5]};
+const nativeFetch=fetch;
+globalThis.fetch=async(path, options)=>{
+  if(path.startsWith('/placed/')) return {ok:true,blob:async()=>new Blob(['synthetic placement'])};
+  if(path==='/api/stars-point' && JSON.parse(options.body).center_xy[0]<0)
+    return {ok:true,json:async()=>({suggested_role:'background',alpha:0,protected:false,padding:true})};
+  return nativeFetch(path, options);
+};
+async function placedReady(){
+  await resultReady();
+  await $('starsPlaced').onclick();
+  $('libraryPlacedImage').onload();
 }
 """
 )
@@ -335,6 +368,103 @@ $('starsCandidate').checked=true; $('starsCandidate').onchange();
 assert.equal($('starsApply').disabled,false);
 await $('starsApply').onclick();
 assert.deepEqual(posts.at(-1).stars.authored,both);
+"""
+    )
+
+
+def test_point_still_being_checked_when_apply_finishes_reports_retry():
+    run_page(
+        STARS_POINT_PAGE
+        + r"""
+await resultReady();
+await keyboardPoint(33.25,21.5);
+await $('starsApply').onclick();
+const first=posts.at(-1).stars, pending=holdStarsLookups();
+const adding=keyboardPoint(40.25,19.5);
+while(!pending.length) await Promise.resolve();
+await complete({...first.settings,authored:first.authored.map(point=>({...point,profile_version:1}))});
+pending[0].succeed({suggested_role:'foreground',alpha:65535,protected:false,padding:false});
+await adding;
+assert.deepEqual(starsDraft.points,first.authored);
+assert.match($('starsPointStatus').textContent,/place.*again/i);
+"""
+    )
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_only_active_point_lookup_reports_errors(cancelled):
+    run_page(
+        STARS_POINT_PAGE
+        + r"""
+await resultReady();
+const pending=holdStarsLookups(), adding=keyboardPoint(33.25,21.5);
+while(!pending.length) await Promise.resolve();
+if (CANCELLED) await $('starsCancelPoint').onclick();
+pending[0].fail('synthetic lookup failure');
+await adding;
+assert.equal($('message').textContent,CANCELLED?'':'synthetic lookup failure');
+assert.deepEqual(starsDraft.points,[]);
+""".replace("CANCELLED", str(cancelled).lower())
+    )
+
+
+@pytest.mark.parametrize("count", [192, 256])
+def test_first_point_preserves_explicit_count_entered_while_stars_are_off(count):
+    run_page(
+        STARS_POINT_PAGE
+        + f"""
+await resultReady();
+edit('starsCount',{count});
+assert.equal($('starsEnabled').checked,false);
+await keyboardPoint(33.25,21.5);
+await $('starsApply').onclick();
+assert.equal(posts.at(-1).stars.settings.star_count,{count});
+assert.equal(posts.at(-1).stars.settings.seed,24681012);
+assert.equal(posts.at(-1).stars.pattern,'new');
+"""
+    )
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_point_inspection_ignores_saved_placement_reply_after_switch_to_native(failed):
+    run_page(
+        STARS_PLACED_PAGE
+        + r"""
+await placedReady();
+await keyboardPoint(-.5,3);
+const pending=holdStarsLookups();
+await $('starsPoints').onchange();
+assert.equal(pending.length,1);
+$('starsPointView').value='native';
+await $('starsPointView').onchange();
+if (FAILED) pending[0].fail('stale placement error');
+else pending[0].succeed({padding:true,protected:false,alpha:0});
+await new Promise(resolve=>setImmediate(resolve));
+assert.match($('starsPointStatus').textContent,/Open saved placement to inspect/);
+""".replace("FAILED", str(failed).lower())
+    )
+
+
+def test_removing_last_pending_padding_point_releases_its_placement_binding():
+    run_page(
+        STARS_PLACED_PAGE
+        + r"""
+await placedReady();
+await keyboardPoint(-.5,3);
+await keyboardPoint(-1.5,4);
+await $('starsRemovePoint').onclick();
+assert.equal(starsDraft.pointView,'c'.repeat(64));
+$('starsPoints').value=starsDraft.points[0].id;
+await $('starsPoints').onchange();
+await $('starsRemovePoint').onclick();
+edit('starsAmount',41);
+servedState.stars_placement.sha256='d'.repeat(64);
+await refresh();
+assert.doesNotMatch($('starsDraftStatus').textContent,/Stale/);
+await $('starsApply').onclick();
+assert.equal(posts.at(-1).stars.view,'native');
+assert.equal(posts.at(-1).stars.settings.amount,.41);
+assert.deepEqual(posts.at(-1).stars.authored,[]);
 """
     )
 

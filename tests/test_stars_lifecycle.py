@@ -407,6 +407,65 @@ def test_prepare_matte_repair_rebind_saved_stars(tmp_path, authored):
         assert (new == 24000).all()
 
 
+@pytest.mark.parametrize("visit_budget", [101, 108])
+def test_foreground_edits_share_history_validation_for_unchanged_protection(
+    tmp_path, monkeypatch, visit_budget
+):
+    from blackmask import assets, effects, stars_store
+
+    project, _, base = fixture_project(tmp_path)
+    config = dict(settings(), star_count=0)
+    coordinates = ([2.5, 1.5], [3.5, 1.5], [2.5, 2.5])
+
+    def move_star(centre):
+        return stars_edit(
+            project, config, [{"id": "petal", "center_xy": centre, "role": "foreground"}]
+        )
+
+    monkeypatch.setattr(stars_store, "_MAX_HISTORY_VISITS", visit_budget)
+    first = operations.apply_operation(project, move_star(coordinates[0]))
+    repaired = []
+    for index, prediction in enumerate((0.5, 0.75)):
+        prepared = repair_guides(project, [1, 1, 5, 3])
+        operation = repair_request(project, prepared, [0, 0, *SIZE], [1, 1, 5, 3])
+        with (
+            patch("blackmask.operations.VitMatteSession", StubSession),
+            patch.object(
+                StubSession,
+                "predict",
+                side_effect=lambda rgb, guide, device, prediction=prediction: (
+                    np.full(guide.shape, prediction),
+                    {},
+                ),
+            ),
+        ):
+            repaired.append(
+                operations.apply_operation(project, operation, model_cache=Path("unused"))
+            )
+        if index == 0:
+            operations.apply_operation(project, move_star(coordinates[1]))
+    assert len({item["stars"]["alpha_sha256"] for item in (first, *repaired)}) == 3
+    assert len({item["stars"]["protection_sha256"] for item in (first, *repaired)}) == 1
+
+    latest = move_star(coordinates[2])
+    # Three 24-pixel mattes, one 24-pixel lock and six point samples cost 102 visits.
+    if visit_budget == 101:
+        state = (project / "state.json").read_bytes()
+        with (
+            patch.object(effects.tempfile, "mkdtemp", wraps=effects.tempfile.mkdtemp) as make_stage,
+            pytest.raises(ProjectError, match="work/memory budget"),
+        ):
+            operations.apply_operation(project, latest)
+        make_stage.assert_not_called()
+        assert (project / "state.json").read_bytes() == state
+        return
+    moved = operations.apply_operation(project, latest)
+    assets._validate_role.cache_clear()
+    stars_store._cached_foreground_samples.cache_clear()
+    saved = read_revision(project, moved["revision"], base["developed_id"])
+    assert saved["stars"]["settings"]["authored"][0]["center_xy"] == coordinates[2]
+
+
 def test_unrelated_pending_state_survives(tmp_path):
     project, _, _ = fixture_project(tmp_path)
     pending_cleanup = {"enabled": True, "strength": 0.15}

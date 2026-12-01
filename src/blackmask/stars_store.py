@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal
 
 import numpy as np
 
@@ -39,6 +39,7 @@ from .project import (
 )
 from .stars import (
     AUTHORED_STARS_PROFILE,
+    MAX_AUTHORED_STARS,
     STARS_ALGORITHM,
     SUBJECT_STARS_ALGORITHM,
     VARIED_STARS_ALGORITHM,
@@ -77,7 +78,7 @@ def target_stars_algorithm(
 ) -> str | None:
     if change is not None and change["action"] == "apply":
         if donor is not None and donor.get("schema_version") == 2:
-            raise ProjectError("Use a Stars edit request to preserve authored settings")
+            raise ProjectError("Use Stars Edit (schema version 1) to preserve authored settings")
         return SUBJECT_STARS_ALGORITHM
     if change is not None and change["action"] == "edit":
         if donor is None or change["pattern"] == "new":
@@ -134,7 +135,7 @@ def validate_stars_request(value: Any, native_size_wh: tuple[int, int]) -> dict[
         if set(value) == {"action", "settings"} and value["action"] == "apply":
             settings = validate_stars_settings(value["settings"], native_size_wh)
             if "authored" in settings:
-                raise ProjectError("Authored points require a versioned Stars edit")
+                raise ProjectError("Authored points require Stars Edit (schema version 1)")
             return {
                 "action": "apply",
                 "settings": settings,
@@ -162,7 +163,9 @@ def validate_stars_request(value: Any, native_size_wh: tuple[int, int]) -> dict[
                 settings=settings,
                 authored=validate_star_points(value["authored"], native_size_wh, saved=False),
             )
-    raise ProjectError("Stars requires Apply with complete settings or Disable alone")
+    raise ProjectError(
+        "Stars requires a complete Apply, a complete Edit (schema version 1), or Disable alone"
+    )
 
 
 def current_stars_placement(project: Path, view: str) -> dict[str, Any] | None:
@@ -413,22 +416,21 @@ def _verify_changed_protection(
         raise ProjectError("Stars protection changed while checking current guides")
 
 
-@lru_cache(maxsize=128)
-def _verify_foreground_points(
-    alpha: Path,
-    alpha_signature: tuple[int, ...],
-    protection: Path,
-    protection_signature: tuple[int, ...],
+def _verify_foreground_samples(
+    path: Path,
+    signature: tuple[int, ...],
     positions: tuple[tuple[int, int], ...],
+    *,
+    is_alpha: bool,
 ) -> None:
-    with open_mask_pixels(alpha) as matte, open_mask_pixels(protection) as lock:
-        if any(not matte.getpixel(xy) or lock.getpixel(xy) for xy in positions):
+    with open_mask_pixels(path) as raster:
+        if any(bool(raster.getpixel(xy)) != is_alpha for xy in positions):
             raise ProjectError("Saved Stars edit placed a foreground point without subject support")
-    if (
-        _file_signature(alpha) != alpha_signature
-        or _file_signature(protection) != protection_signature
-    ):
+    if _file_signature(path) != signature:
         raise ProjectError("Stars operands changed during foreground placement verification")
+
+
+_cached_foreground_samples = lru_cache(maxsize=128)(_verify_foreground_samples)
 
 
 @dataclass
@@ -439,16 +441,21 @@ class _HistoryVerification:
     size: tuple[int, int]
     current_protection: dict[str, str] | None
     visits: int = 0
+    peak_raster_bytes: int = 0
+    sample_count: int = 0
     rasters: dict[RasterKey, Path] = field(default_factory=dict)
     equal_masks: set[tuple[RasterKey, RasterKey]] = field(default_factory=set)
     changed_masks: dict[tuple[RasterKey, str], tuple[Path, str]] = field(default_factory=dict)
-    foreground_points: dict[tuple[RasterKey, RasterKey], set[tuple[int, int]]] = field(
-        default_factory=dict
-    )
+    foreground_points: dict[RasterKey, set[tuple[int, int]]] = field(default_factory=dict)
 
     def charge(self, visits: int, live_bytes: int) -> None:
         self.visits += visits
-        if self.visits > _MAX_HISTORY_VISITS or live_bytes > 512 * 2**20:
+        self.peak_raster_bytes = max(self.peak_raster_bytes, live_bytes)
+        # Allow for the collected Python coordinate pairs, set slots and sorted references.
+        if (
+            self.visits > _MAX_HISTORY_VISITS
+            or self.peak_raster_bytes + 256 * self.sample_count > 512 * 2**20
+        ):
             raise ProjectError(
                 "Stars historical protection verification exceeds its work/memory budget"
             )
@@ -512,25 +519,29 @@ class _HistoryVerification:
                     self.charge((x1 - x0) * (y1 - y0) + tiles_count, 0)
         self.changed_masks[witness] = (directory / "guides.json", manifest["developed_id"])
 
-    def verify_new_points(
+    def add_foreground_points(
         self, directory: Path, manifest: dict[str, Any], centres: tuple[Pair, ...]
     ) -> None:
         if not centres:
             return
-        key = (
-            self.bind(directory, manifest, ALPHA_ROLE),
-            self.bind(directory, manifest, PROTECTION_ROLE),
+        pixels = {(math.floor(x), math.floor(y)) for x, y in centres}
+        rasters: tuple[tuple[str, Literal["I;16", "L"]], ...] = (
+            (ALPHA_ROLE, "I;16"),
+            (PROTECTION_ROLE, "L"),
         )
-        if key not in self.foreground_points:
-            self.charge(
-                2 * self.size[0] * self.size[1],
-                pillow_mask_decode_bytes(self.size, "I;16", numpy_copy=False)
-                + pillow_mask_decode_bytes(self.size, "L", numpy_copy=False)
-                + 2**20,
-            )
-        positions = self.foreground_points.setdefault(key, set())
-        for x, y in centres:
-            positions.add((math.floor(x), math.floor(y)))
+        for role, mode in rasters:
+            key = self.bind(directory, manifest, role)
+            if key not in self.foreground_points:
+                self.charge(
+                    self.size[0] * self.size[1],
+                    pillow_mask_decode_bytes(self.size, mode, numpy_copy=False) + 2**20,
+                )
+                self.foreground_points[key] = set()
+            positions = self.foreground_points[key]
+            new = pixels - positions
+            self.sample_count += len(new)
+            self.charge(len(new), 0)
+            positions.update(new)
 
     def verify(self) -> None:
         paths: dict[RasterKey, tuple[Path, tuple[int, ...]]] = {}
@@ -546,8 +557,14 @@ class _HistoryVerification:
             _verify_equal_protection(*paths[first], *paths[second], self.size)
         for (key, guide_hash), (guide_path, developed_id) in self.changed_masks.items():
             _verify_changed_protection(*paths[key], guide_path, guide_hash, developed_id, self.size)
-        for (alpha, protection), positions in self.foreground_points.items():
-            _verify_foreground_points(*paths[alpha], *paths[protection], tuple(sorted(positions)))
+        for key, positions in self.foreground_points.items():
+            # Typical edits reuse cached evidence. Large accumulated sets never enter the cache.
+            verify = (
+                _cached_foreground_samples
+                if len(positions) <= MAX_AUTHORED_STARS
+                else _verify_foreground_samples
+            )
+            verify(*paths[key], tuple(sorted(positions)), is_alpha=key[0] == ALPHA_ROLE)
         if any(_file_signature(path) != signature for path, signature in paths.values()):
             raise ProjectError("Stars native operand changed during historical verification")
 
@@ -935,7 +952,7 @@ def _validate_algorithm_edge(
         raise ProjectError("Saved Stars algorithm differs from the execution identity")
 
 
-def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) -> None:
+def _plan_history(project: Path, directory: Path, manifest: dict[str, Any]) -> _HistoryVerification:
     from .legacy_checkpoint import has_checkpoint_history, validate_checkpoint_root
     from .rim_light_store import validate_rim_bindings, validate_rim_parent
 
@@ -1051,7 +1068,7 @@ def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) 
             )
             if placement is not None:
                 verify_member_placement_origin(project, placement)
-            checks.verify_new_points(parent_dir, donor, new_foreground)
+            checks.add_foreground_points(parent_dir, donor, new_foreground)
         elif change is not None and change["action"] == "apply":
             expected = change["settings"]
         else:
@@ -1073,17 +1090,39 @@ def _validate_history(project: Path, directory: Path, manifest: dict[str, Any]) 
                         "Stars effects changed the complete base alpha or protection"
                     )
         directory, manifest = parent_dir, donor
-    checks.verify()
+    return checks
 
 
-def validate_stars_revision(project: Path, directory: Path, manifest: dict[str, Any]) -> None:
-    """Validate Stars and prepare/inheritance witnesses before read-validation cache reuse."""
+def _check_stars_history(
+    project: Path,
+    directory: Path,
+    manifest: dict[str, Any],
+    *,
+    pending_foreground: tuple[Pair, ...] | None = None,
+) -> None:
     try:
-        _validate_history(project, directory, manifest)
+        checks = _plan_history(project, directory, manifest)
+        if pending_foreground is None:
+            checks.verify()
+        else:
+            checks.add_foreground_points(directory, manifest, pending_foreground)
     except ProjectError:
         raise
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         raise ProjectError(f"Invalid saved Stars revision: {error}") from error
+
+
+def validate_stars_revision(project: Path, directory: Path, manifest: dict[str, Any]) -> None:
+    """Validate Stars and prepare/inheritance witnesses before read-validation cache reuse."""
+    _check_stars_history(project, directory, manifest)
+
+
+def preflight_stars_foreground_history(
+    project: Path, directory: Path, manifest: dict[str, Any], centres: tuple[Pair, ...]
+) -> None:
+    """Admit a pending edit's cold history budget before creating its stage."""
+    # An Effects edge preserves the donor's alpha and protection bindings.
+    _check_stars_history(project, directory, manifest, pending_foreground=centres)
 
 
 def stage_stars(

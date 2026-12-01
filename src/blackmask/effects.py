@@ -114,6 +114,7 @@ from .stars_store import (
     current_stars_placement,
     effective_stars_edit,
     parse_stars_json,
+    preflight_stars_foreground_history,
     read_stars_request_bytes,
     stage_stars,
     stars_execution_version,
@@ -2066,6 +2067,10 @@ def run_effects(
             stars_layout_visits = width * height
         if any(not foreground_star_supported(xy, alpha, hard_protection) for xy in changed_centres):
             raise ProjectError("Stars foreground points require unprotected subject support")
+        if changed_centres:
+            preflight_stars_foreground_history(
+                project, saved_asset(project, f"revisions/{parent}"), manifest, changed_centres
+            )
     guides = json.loads(saved_asset(project, f"revisions/{parent}/guides.json").read_bytes())
     # Explicit saved-value locks use the selected saved RGB, including partial-alpha colors.
     lock_values = foreground.copy()

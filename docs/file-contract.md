@@ -1863,7 +1863,9 @@ remain readable without migration.
 
 ### Settings, requests and recipe representation
 
-Canonical JSON has exactly these settings, including explicit null oval keys:
+Canonical settings for schema-1 Stars records have the keys below, including
+explicit null oval keys. Schema-2 saved settings have the same keys plus a
+required `authored` array, which can be empty.
 
 ```json
 {
@@ -1993,7 +1995,10 @@ in `effects_reuse.inputs.stars_placement`. Replay derives geometry for each
 authored change from that witness and preserves evidence from the donor for
 unchanged points. Historical replay checks the originating native manifest
 and verifies originally eligible foreground centres against their bound matte
-and protection. Later loss of support suppresses a retained point at render time.
+and protection. The cold foreground-history budget counts each distinct bound
+raster once for foreground sampling, plus the sampled cells. A foreground edit
+that exceeds the history budget fails before staging. Later loss of support
+suppresses a retained point at render time.
 Disable, unrelated effects, prepare, matte and repair retain the donor's
 generator and authored settings. Matte/repair binds the current alpha and lock.
 Restore uses the existing recovery and acceptance rules. Viewer draft rebind

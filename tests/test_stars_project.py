@@ -65,6 +65,8 @@ def test_stars_edit_validates_entire_inactive_list_and_recipe_roundtrip():
         "authored": points,
     }
     assert validate_stars_request(draft, SIZE)["authored"] == points
+    with pytest.raises(ProjectError, match="Edit.*schema.version 1"):
+        validate_stars_request(dict(draft, schema_version=2), SIZE)
     for bad in (
         points + [dict(points[0], id="unique")],
         [points[0], points[0]],
@@ -79,6 +81,27 @@ def test_stars_edit_validates_entire_inactive_list_and_recipe_roundtrip():
     )
     toml = tomli_w.dumps({"stars": stars_settings_to_recipe(effective)})
     assert stars_settings_from_recipe(tomllib.loads(toml)["stars"], SIZE) == effective
+
+
+def test_saved_padding_validates_size_before_using_its_offset():
+    from blackmask.stars import validate_stars_settings
+
+    point = {
+        "id": "padding",
+        "center_xy": [-0.5, 1.25],
+        "role": "background",
+        "profile_version": 1,
+        "placement": {
+            "sha256": "a" * 64,
+            "output_dimensions_wh": [9, 7],
+            "translation_xy": [2, 1],
+        },
+    }
+    config = dict(settings(), authored=[point])
+    assert validate_stars_settings(config, SIZE) == config
+    point["placement"].update(output_dimensions_wh=[10**401, 7], translation_xy=[10**400, 1])
+    with pytest.raises(ProjectError, match="padding size"):
+        validate_stars_settings(config, SIZE)
 
 
 def save_manifest(directory, manifest):
