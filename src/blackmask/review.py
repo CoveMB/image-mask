@@ -1,5 +1,7 @@
 """Same-native-crop review assets with explicit lower-precision labels and transforms."""
 
+from __future__ import annotations
+
 import io
 import json
 import os
@@ -9,7 +11,7 @@ import tempfile
 import tomllib
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -29,10 +31,12 @@ from .export import (
     _foreground_contribution,
     compose_native_result,
     load_native_stars,
+    load_result_finish,
     preflight_native_views,
     preflight_stars_review_product,
     publish_artifacts,
     render_black,
+    result_finish_enabled,
     saved_layers,
     shading_factor,
 )
@@ -62,6 +66,9 @@ from .series_framing import SeriesSamplingPlan, SeriesSettings
 from .spatial_fade import SpatialFadeOperands
 from .stars import STARS_ALGORITHM, StarsOperands, StarsSettings, stars_active
 
+if TYPE_CHECKING:
+    from .result_finish import ResultFinish
+
 
 def review_panels(
     source: np.ndarray,
@@ -81,22 +88,19 @@ def review_panels(
     dither_background: bool = False,
     origin_xy: tuple[int, int] = (0, 0),
     result_size_wh: tuple[int, int] | None = None,
+    finish: ResultFinish | None = None,
+    surface_texture_off: bool = False,
+    film_grain_off: bool = False,
+    finish_area: str | None = None,
+    result_only: bool = False,
+    bounded_diagnostics: bool = False,
 ) -> dict[str, np.ndarray]:
     """Shared labelled RGB8 approximations; authoritative layers remain RGB16/alpha16."""
-    factor = alpha16.astype(np.float64)[..., None] / 65535
-    appearance = (
-        foreground.astype(np.float64) * shading_factor(alpha16.shape, weight16, opacity)[..., None]
-    )
-    black = render_black(
-        foreground,
-        alpha16,
-        weight16,
-        opacity,
-        spatial_fade=spatial_fade,
-        fade_background16=fade_background16,
-    )
-    contribution = (
-        _foreground_contribution(
+    bounded_diagnostics = bounded_diagnostics or finish is not None
+    black = (
+        None
+        if result_only or bounded_diagnostics
+        else render_black(
             foreground,
             alpha16,
             weight16,
@@ -104,10 +108,6 @@ def review_panels(
             spatial_fade=spatial_fade,
             fade_background16=fade_background16,
         )
-        if spatial_fade is not None
-        and spatial_fade.record["enabled"]
-        and not spatial_fade.record["stale"]
-        else appearance * factor
     )
     result = compose_native_result(
         foreground,
@@ -123,6 +123,11 @@ def review_panels(
         stars=stars,
         stars_compare=stars_compare,
         black16=black,
+        finish=finish if finish_area is None else None,
+        finish_origin_xy=origin_xy,
+        surface_texture_off=surface_texture_off,
+        film_grain_off=film_grain_off,
+        bounded_composition=bounded_diagnostics,
     )
     dither = (
         cloud is not None
@@ -141,8 +146,117 @@ def review_panels(
         result_view = result_rgb8(
             result, backdrop_only=alpha16 == 0 if dither else None, origin_xy=origin_xy
         )
+    if finish_area is not None and finish is not None:
+        from .result_finish import finish_affected_area, native_finish_geometry
+
+        surface, grain, protection = finish
+        effect = surface if finish_area == "surface_texture" else grain
+        if effect is None or protection is None:
+            raise ProjectError("Affected area requires a complete Result finishing draft")
+        x, y = origin_xy
+        height, width = alpha16.shape
+        geometry = native_finish_geometry(protection.shape[::-1], (x, y, x + width, y + height))
+        area = finish_affected_area(result, alpha16, geometry, protection=protection, effect=effect)
+        if (area.shape[1], area.shape[0]) != (result_view.shape[1], result_view.shape[0]):
+            with (
+                Image.fromarray(np.rint(area * 255).astype(np.uint8)) as plane,
+                plane.resize(
+                    (result_view.shape[1], result_view.shape[0]), Image.Resampling.LANCZOS
+                ) as reduced_area,
+            ):
+                area = np.asarray(reduced_area, dtype=np.float64) / 255
+        weight = 0.65 * area[..., None]
+        result_view = np.rint(
+            result_view * (1 - weight) + np.array([62, 210, 255]) * weight
+        ).astype(np.uint8)
+    if result_only:
+        return {"result": result_view}
+    del result
+    if not bounded_diagnostics:
+        return {
+            "result": result_view,
+            **_diagnostic_views(
+                source,
+                foreground,
+                alpha16,
+                weight16,
+                opacity,
+                spatial_fade,
+                fade_background16,
+                black,
+            ),
+        }
+    from .result_finish import FINISH_BLOCK_PIXELS
+
+    panels = {
+        name: np.empty(source.shape, dtype=np.uint8)
+        for name in ("source", "black", "gray", "white", "alpha")
+    }
+    rows_per_strip = max(1, FINISH_BLOCK_PIXELS // source.shape[1])
+    for start in range(0, source.shape[0], rows_per_strip):
+        rows = slice(start, start + rows_per_strip)
+        spatial = (
+            None
+            if spatial_fade is None
+            else SpatialFadeOperands(
+                spatial_fade.weight16[rows],
+                spatial_fade.protection[rows],
+                spatial_fade.record,
+                None if spatial_fade.reduction16 is None else spatial_fade.reduction16[rows],
+            )
+        )
+        strip = _diagnostic_views(
+            source[rows],
+            foreground[rows],
+            alpha16[rows],
+            None if weight16 is None else weight16[rows],
+            opacity,
+            spatial,
+            None if fade_background16 is None else fade_background16[rows],
+            None,
+        )
+        for name, pixels in strip.items():
+            panels[name][rows] = pixels
+    return {"result": result_view, **panels}
+
+
+def _diagnostic_views(
+    source: np.ndarray,
+    foreground: np.ndarray,
+    alpha16: np.ndarray,
+    weight16: np.ndarray | None,
+    opacity: float,
+    spatial_fade: SpatialFadeOperands | None,
+    fade_background16: np.ndarray | None,
+    black: np.ndarray | None,
+) -> dict[str, np.ndarray]:
+    if black is None:
+        black = render_black(
+            foreground,
+            alpha16,
+            weight16,
+            opacity,
+            spatial_fade=spatial_fade,
+            fade_background16=fade_background16,
+        )
+    factor = alpha16.astype(np.float64)[..., None] / 65535
+    contribution = (
+        _foreground_contribution(
+            foreground,
+            alpha16,
+            weight16,
+            opacity,
+            spatial_fade=spatial_fade,
+            fade_background16=fade_background16,
+        )
+        if spatial_fade is not None
+        and spatial_fade.record["enabled"]
+        and not spatial_fade.record["stale"]
+        else foreground.astype(np.float64)
+        * shading_factor(alpha16.shape, weight16, opacity)[..., None]
+        * factor
+    )
     return {
-        "result": result_view,
         "source": np.rint(source.astype(np.float64) / 257).astype(np.uint8),
         "black": np.rint(black.astype(np.float64) / 257).astype(np.uint8),
         "gray": np.rint((contribution + 32768 * (1 - factor)) / 257).astype(np.uint8),
@@ -172,6 +286,7 @@ def write_review(
     cloud: CloudOperands | None = None,
     stars: StarsOperands | None = None,
     dither_background: bool = False,
+    finish: ResultFinish | None = None,
 ) -> dict[str, Any]:
     height, width = alpha16.shape
     if crops is None:
@@ -183,6 +298,7 @@ def write_review(
         background16 is not None or display_background16 is not None or cloud is not None, mist
     )
     active_stars = stars is not None and stars_active(stars.settings)
+    has_result = has_result or result_finish_enabled(finish)
     show_result = has_result or active_stars
     if stars is not None:
         preflight_native_views(
@@ -227,6 +343,7 @@ def write_review(
             if fade_background16 is None
             else fade_background16[y0:y1, x0:x1],
             mist=mist.crop(x0, y0, x1, y1) if mist is not None else None,
+            finish=finish,
             cloud=cloud.crop(x0, y0, x1, y1) if cloud is not None else None,
             stars=stars.crop(x0, y0, x1, y1) if stars is not None else None,
             dither_background=dither_background,
@@ -308,7 +425,10 @@ def write_revision_overview(
     cloud: CloudOperands | None = None,
     stars: StarsOperands | None = None,
     align_result: bool = False,
+    force_result: bool = False,
     dither_background: bool = False,
+    finish: ResultFinish | None = None,
+    bounded_diagnostics: bool = False,
 ) -> dict[str, Any]:
     """One reduced JPEG per revision; native inspection stays in explicit reviews/."""
     from .ingest import srgb_profile
@@ -325,7 +445,7 @@ def write_revision_overview(
     selected = ["source", "black", "gray", "white", "alpha"]
     has_result = separate_result_panel(
         background16 is not None or display_background16 is not None or cloud is not None, mist
-    )
+    ) or result_finish_enabled(finish)
     if stars is not None:
         preflight_native_views(
             stars.settings,
@@ -340,6 +460,7 @@ def write_revision_overview(
         )
     if (
         has_result
+        or force_result
         or (stars is not None and stars_active(stars.settings))
         or (align_result and old_record is not None and "result" in old_record["panel_order"])
     ):
@@ -352,10 +473,15 @@ def write_revision_overview(
     rows: list[Image.Image] = []
     records = []
 
-    def append_row(panels: dict[str, Image.Image], crop: dict[str, Any]) -> None:
+    def append_row(panels: dict[str, Image.Image | np.ndarray], crop: dict[str, Any]) -> None:
         # Budget for the final combined layout before resizing any panel. Scaling
         # the whole sheet afterwards can erase a valid one-pixel-wide panel.
-        panel_width, panel_height = panels["source"].size
+        source_panel = panels["source"]
+        panel_width, panel_height = (
+            source_panel.size
+            if isinstance(source_panel, Image.Image)
+            else source_panel.shape[:2][::-1]
+        )
         size = _review_panel_size(panel_width, panel_height, len(panels), row_height_limit)
         row = Image.new(
             "RGB", (max(640 if label_rows else 1, size[0] * len(panels)), size[1] + label_height)
@@ -368,12 +494,16 @@ def write_revision_overview(
                 fill="white",
             )
         try:
-            for index, image in enumerate(panels.values()):
-                with image.resize(size, Image.Resampling.LANCZOS) as reduced:
+            for index, panel in enumerate(panels.values()):
+                with (
+                    panel if isinstance(panel, Image.Image) else Image.fromarray(panel) as image,
+                    image.resize(size, Image.Resampling.LANCZOS) as reduced,
+                ):
                     row.paste(reduced, (index * size[0], label_height))
         finally:
-            for image in panels.values():
-                image.close()
+            for panel in panels.values():
+                if isinstance(panel, Image.Image):
+                    panel.close()
         rows.append(row)
         x0, y0, x1, y1 = crop["crop_xyxy"]
         crop.update(
@@ -418,6 +548,8 @@ def write_revision_overview(
             if fade_background16 is None
             else fade_background16[y0:y1, x0:x1],
             mist=mist.crop(x0, y0, x1, y1) if mist is not None else None,
+            finish=finish,
+            bounded_diagnostics=bounded_diagnostics,
             cloud=cloud.crop(x0, y0, x1, y1) if cloud is not None else None,
             stars=stars.crop(x0, y0, x1, y1) if stars is not None else None,
             dither_background=dither_background,
@@ -427,7 +559,8 @@ def write_revision_overview(
             else None,
         )
         crop: dict[str, Any] = {"crop_xyxy": [x0, y0, x1, y1]}
-        append_row({name: Image.fromarray(pixels[name]) for name in selected}, crop)
+        append_row({name: pixels[name] for name in selected}, crop)
+        del pixels
         records.append(crop)
     if old_record is not None:
         old_panels = old_record["panel_order"]
@@ -547,7 +680,15 @@ def _native_review_parent(project: Path, manifest: dict[str, Any]) -> dict[str, 
     if manifest["kind"] != "repair":
         if (
             manifest["kind"] != "effects"
-            or not {"mist", "background_pattern", "stars", "rim_light"} & manifest.keys()
+            or not {
+                "mist",
+                "background_pattern",
+                "stars",
+                "rim_light",
+                "surface_texture",
+                "film_grain",
+            }
+            & manifest.keys()
         ):
             return None
         from .stars_store import retained_effect_request_keys
@@ -668,11 +809,12 @@ def _review_project_locked(
     )
     revision_directory = saved_asset(project, prefix)
     mist = saved_mist(project, revision_directory, revision_manifest, effects_off=bypass)
+    finish = load_result_finish(project, revision_directory, revision_manifest, effects_off=bypass)
     cloud = saved_cloud(project, revision_directory, revision_manifest, effects_off=bypass)
     shown = display_background(background, pattern)
     has_result = separate_result_panel(
         background is not None or shown is not None or cloud is not None, mist
-    )
+    ) or result_finish_enabled(finish)
     record = write_review(
         directory,
         source,
@@ -692,6 +834,7 @@ def _review_project_locked(
         weight16=weight,
         opacity=opacity,
         mist=mist,
+        finish=finish,
         cloud=cloud,
         stars=load_native_stars(
             project,
@@ -1095,7 +1238,7 @@ def render_presentation_preview(
     from .background_light import saved_backgrounds
     from .background_pattern import display_background, saved_pattern
     from .effects import effects_stale, saved_shading, saved_spatial_fade
-    from .framing import framing_preview, preflight_margin_stars, validate_margins
+    from .framing import _margin_viewport, framing_preview, preflight_margin_stars, validate_margins
     from .series_framing import (
         preflight_series_stars,
         render_series,
@@ -1106,12 +1249,39 @@ def render_presentation_preview(
 
     if effects_stale(manifest):
         raise ProjectError("Stale enabled appearance; rebuild or disable before preview")
+    directory = saved_asset(project, f"revisions/{revision}")
+    finish_record = manifest.get("surface_texture") or manifest.get("film_grain")
+    if finish_record is not None:
+        from .result_finish_store import preflight_result_finish
+
+        size = (finish_record["width"], finish_record["height"])
+        if presentation["mode"] == "match-series":
+            output = validate_series_settings(presentation["settings"])
+            width, height = output.output_width_px, output.output_height_px
+            edge = max(width, height)
+            display_size = (
+                max(1, width * min(edge, 1600) // edge),
+                max(1, height * min(edge, 1600) // edge),
+            )
+        else:
+            display_size = _margin_viewport(
+                size, validate_margins(presentation["margins"], size), 1600
+            ).output_size_wh
+        preflight_result_finish(
+            project,
+            directory,
+            manifest,
+            size,
+            display_size,
+            projected=True,
+            retained_bytes=32 * size[0] * size[1] + 6 * display_size[0] * display_size[1],
+        )
     foreground, alpha, loaded_manifest = saved_layers(project, revision, developed_id)
     if _json_bytes(loaded_manifest) != _json_bytes(manifest):
         raise ProjectError("Stale framing preview saved layers")
     weight, opacity = saved_shading(project, revision, alpha, loaded_manifest)
     spatial = saved_spatial_fade(project, revision, alpha, loaded_manifest)
-    directory = saved_asset(project, f"revisions/{revision}")
+    finish = load_result_finish(project, directory, loaded_manifest)
     stars_record = loaded_manifest.get("stars")
     native_wh = (foreground.shape[1], foreground.shape[0])
     retained = foreground.nbytes + alpha.nbytes + (0 if weight is None else weight.nbytes)
@@ -1172,6 +1342,7 @@ def render_presentation_preview(
             cloud=cloud,
             backdrop_only=backdrop_only,
             stars=stars,
+            finish=finish,
         )
         pixels = result_rgb8(rgb16, backdrop_only=backdrop_only)
         geometry: dict[str, Any] = {
@@ -1217,6 +1388,7 @@ def render_presentation_preview(
                 mist=mist,
                 stars=selected_stars,
                 include_particles=False,
+                bounded_composition=finish is not None,
             )
 
         native = compose_base(None)
@@ -1232,6 +1404,8 @@ def render_presentation_preview(
             stars=stars,
             relieved_native_rgb16=relieved,
             cloud=cloud,
+            finish=finish,
+            finish_alpha16=alpha if finish is not None else None,
         )
         settings_record = dict(margins.to_dict())
     else:
@@ -1540,6 +1714,9 @@ def _comparison_project_locked(
     selected_mist = saved_mist(
         project, selected_directory, manifest, effects_off=effects_stale(manifest)
     )
+    selected_finish = load_result_finish(
+        project, selected_directory, manifest, effects_off=effects_stale(manifest)
+    )
     selected_cloud = saved_cloud(
         project, selected_directory, manifest, effects_off=effects_stale(manifest)
     )
@@ -1604,6 +1781,7 @@ def _comparison_project_locked(
                 and "stars" in manifest
                 and stars_active(manifest["stars"]["settings"]),
             )
+            or result_finish_enabled(selected_finish)
             else []
         ),
         "presentation": presentation,
@@ -1760,6 +1938,7 @@ def _comparison_project_locked(
         if effects_stale(manifest)
         else "Comparison",
         mist=selected_mist,
+        finish=selected_finish,
         cloud=selected_cloud,
         stars=load_native_stars(
             project,
@@ -1769,6 +1948,7 @@ def _comparison_project_locked(
             crops=crops,
             extra_result_panel=None
             if separate_result_panel(has_background or selected_cloud is not None, selected_mist)
+            or result_finish_enabled(selected_finish)
             else "overview",
             effects_off=effects_stale(manifest),
             retained_bytes=source.nbytes + foreground.nbytes,

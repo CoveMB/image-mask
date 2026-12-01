@@ -144,6 +144,13 @@ or depth OFF. Hard locks protect both stages. Native editable deliveries retain
 the exact alpha, protection, settings and pre-relief foreground needed for replay.
 [Stars workflow](docs/workflow.md#stars) · [Saved contract](docs/file-contract.md#saved-stars)
 
+**Surface texture** and **Film grain** are reversible RGB16 Result finishes.
+Use Fine paper or a local grayscale PNG for Surface texture. Film grain uses a
+seeded monochrome gain field. Each has its own target, Clear area, tonal blend,
+preview and OFF comparison. Editable deliveries retain the material and other
+operands needed to replay the Result.
+[Finishing workflow](docs/workflow.md#surface-texture-and-film-grain) · [Saved contract](docs/file-contract.md#saved-result-finishing)
+
 Background appearance saves a tone and broad variation behind the matte. New
 projects start warm near-black (`#120708`, variation 55%); schema-2 recipes without background settings stay
 black until explicitly changed. The [background instructions](docs/workflow.md#background-appearance)
@@ -318,6 +325,8 @@ The skill applies no photo edits.
 | Spatial-light Cloud, framed projection and immutable operands | `src/blackmask/cloud.py`, `src/blackmask/cloud_store.py` |
 | Deterministic post-composite Mist, Clear mist and saved operands | `src/blackmask/mist.py` |
 | Continuous particles, footprint integration and Stars resource bounds | `src/blackmask/stars.py` |
+| Surface material, film grain, tonal weighting and Result finishing | `src/blackmask/result_finish.py`, `surface_material.py`, `surface_texture.py`, `film_grain.py`, `tonal_blending.py` |
+| Finishing persistence and detached delivery replay | `src/blackmask/result_finish_store.py`, `result_finish_replay.py` |
 | Native and projected Result-only Lift/Shade relief | `src/blackmask/stars_relief.py` |
 | Canonical Stars settings, recipe adapters and saved ancestry witnesses | `src/blackmask/stars_store.py` |
 | Shared immutable raster references and role validation | `src/blackmask/assets.py` |

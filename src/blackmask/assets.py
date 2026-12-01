@@ -201,6 +201,8 @@ def logical_revision_path(name: str) -> Path:
     relative = Path(name)
     if relative.is_absolute() or ".." in relative.parts or not relative.parts:
         raise ProjectError("Invalid logical revision asset path")
+    if relative.parts[0] in {"surface-texture", "film-grain"} and str(relative) != name:
+        raise ProjectError("Noncanonical Result finishing asset role")
     return relative
 
 
@@ -387,7 +389,12 @@ def _validate_role(
 
 
 def revision_asset(
-    project: Path, directory: Path, manifest: dict[str, Any], logical_name: str
+    project: Path,
+    directory: Path,
+    manifest: dict[str, Any],
+    logical_name: str,
+    *,
+    material_descriptor: dict[str, Any] | None = None,
 ) -> Path:
     from .project import ProjectError, _asset, _file_signature, _read_json
 
@@ -399,8 +406,37 @@ def revision_asset(
         raise ProjectError("Invalid revision asset directory")
     local = _asset(project, str((directory / relative).relative_to(project)))
     staging = directory.name.startswith((".prepare-", ".matte-", ".effects-"))
+    staged_local = staging and local.is_file()
+    if logical_name == "surface-texture/material16.png":
+        from .result_finish_store import read_surface_material_descriptor
+        from .surface_material import validate_surface_material_descriptor
+
+        if staging and material_descriptor is None and "surface_texture" not in manifest:
+            raise ProjectError("Staged Surface texture material requires its validated descriptor")
+        descriptor = (
+            validate_surface_material_descriptor(material_descriptor)
+            if staging and material_descriptor is not None
+            else read_surface_material_descriptor(project, directory, manifest)
+        )
+        if staged_local:
+            path = local
+            if _checksum(path) != descriptor["canonical_png_sha256"]:
+                raise ProjectError("Staged Surface texture material hash differs from descriptor")
+        else:
+            reference: AssetReference | None = manifest.get("assets", {}).get(logical_name)
+            if (
+                logical_name in manifest.get("files", {})
+                or not isinstance(reference, dict)
+                or reference.get("sha256") != descriptor["canonical_png_sha256"]
+            ):
+                raise ProjectError("Surface texture material hash differs from descriptor")
+            path = resolve_asset(project, reference)
+        _validate_role(
+            path, logical_name, (descriptor["height"], descriptor["width"]), _file_signature(path)
+        )
+        return path
     # A freshly generated stage operand supersedes its inherited reference until sealing.
-    if staging and local.is_file():
+    if staged_local:
         return local
     if logical_name in manifest.get("assets", {}):
         if logical_name in manifest.get("files", {}):
@@ -425,6 +461,10 @@ def saved_asset(project: Path, relative_name: str) -> Path:
     parts = Path(relative_name).parts
     if len(parts) < 3 or parts[0] != "revisions" or parts[-1] == "manifest.json":
         return _asset(project, relative_name)
+    if parts[2] in {"surface-texture", "film-grain"} and str(Path(relative_name)) != relative_name:
+        from .project import ProjectError
+
+        raise ProjectError("Noncanonical saved Result finishing asset path")
     directory = Path(*parts[:2])
     manifest = _read_json(project, str(directory / "manifest.json"))
     return revision_asset(project, directory, manifest, str(Path(*parts[2:])))
@@ -446,8 +486,17 @@ def collect_stage_assets(project: Path, stage: Path, assets: dict[str, AssetRefe
         path.unlink()
 
 
-def stage_asset(project: Path, stage: Path, assets: dict[str, AssetReference], name: str) -> Path:
-    return revision_asset(project, stage, {"assets": assets}, name)
+def stage_asset(
+    project: Path,
+    stage: Path,
+    assets: dict[str, AssetReference],
+    name: str,
+    *,
+    material_descriptor: dict[str, Any] | None = None,
+) -> Path:
+    return revision_asset(
+        project, stage, {"assets": assets}, name, material_descriptor=material_descriptor
+    )
 
 
 def inherit_revision_files(

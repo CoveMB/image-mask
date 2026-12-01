@@ -16,7 +16,13 @@ from PIL import Image
 from .assets import saved_asset
 from .cloud_store import saved_cloud
 from .effects import effects_stale, saved_shading, saved_spatial_fade
-from .export import _check_flat_delivery, _pixel_digest, _tiff_pixel_digest, saved_layers
+from .export import (
+    _check_flat_delivery,
+    _pixel_digest,
+    _tiff_pixel_digest,
+    load_result_finish,
+    saved_layers,
+)
 from .framing import validate_presentation_size
 from .library import StorageConfig
 from .members import check_available, member_location, member_name
@@ -229,6 +235,7 @@ def _render_placed(
         mist=saved_mist(project, directory, manifest),
         cloud=saved_cloud(project, directory, manifest),
         stars=saved_stars(project, directory, manifest, alpha16=alpha),
+        finish=load_result_finish(project, directory, manifest),
         backdrop_only=backdrop,
     )
     return pixels, backdrop

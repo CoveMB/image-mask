@@ -19,7 +19,7 @@ import numpy as np
 import tifffile
 from PIL import Image
 
-from .assets import pillow_mask_decode_bytes, revision_hashes, saved_asset
+from .assets import pillow_mask_decode_bytes, revision_asset, revision_hashes, saved_asset
 from .background import uses_backdrop_dither
 from .background_pattern import PATTERN_FILES, pattern_resource_bytes, pattern_visible
 from .cloud import (
@@ -86,6 +86,7 @@ from .tone_curve import TONE_CURVE_PREFIX, TONE_CURVE_RASTERS
 if TYPE_CHECKING:
     from .framing import Margins
     from .library import StorageConfig
+    from .result_finish import ResultFinish
     from .series_framing import SeriesSamplingPlan
 
 
@@ -284,6 +285,19 @@ def validated_layer_inputs(
         or manifest.get("final_acceptable") is not True
     ):
         raise ProjectError("Export/review requires a complete matte, not prepared-only state")
+    finish_record = manifest.get("surface_texture") or manifest.get("film_grain")
+    if finish_record is not None:
+        from .result_finish_store import preflight_result_finish
+
+        size = (finish_record["width"], finish_record["height"])
+        preflight_result_finish(
+            project,
+            saved_asset(project, f"revisions/{revision}"),
+            manifest,
+            size,
+            size,
+            retained_bytes=14 * size[0] * size[1],
+        )
     foreground = read_rgb16(saved_asset(project, f"revisions/{revision}/foreground_rgb16.tif"))
     with Image.open(saved_asset(project, f"revisions/{revision}/base_alpha16.png")) as image:
         if image.format != "PNG" or image.mode not in {"I;16", "I;16B", "I;16L"}:
@@ -577,6 +591,52 @@ def load_native_stars(
     return saved_stars(project, directory, manifest, alpha16=alpha16, protection=protection)
 
 
+def load_result_finish(
+    project: Path, directory: Path, manifest: dict[str, Any], *, effects_off: bool = False
+) -> ResultFinish | None:
+    from .result_finish_store import read_result_finish
+
+    if effects_off or not ({"surface_texture", "film_grain"} & manifest.keys()):
+        return None
+    return read_result_finish(project, directory, manifest)
+
+
+def result_finish_enabled(finish: ResultFinish | None) -> bool:
+    return finish is not None and any(
+        effect is not None and effect.settings["enabled"] and effect.settings["amount"] > 0
+        for effect in (finish[0], finish[1])
+    )
+
+
+def loaded_finish_bytes(
+    finish: ResultFinish | None,
+    native_size_wh: tuple[int, int],
+    output_size_wh: tuple[int, int],
+    *,
+    projected: bool,
+) -> int:
+    from .result_finish import finish_resource_bytes
+    from .surface_material import material_pyramid_bytes
+
+    if finish is None:
+        return 0
+    surface = finish[0]
+    material = surface.material if surface is not None else None
+    return finish_resource_bytes(
+        native_size_wh,
+        output_size_wh,
+        retained_material_bytes=0
+        if material is None
+        else len(material.canonical_png) + material.pixels16.nbytes,
+        pyramid_bytes=0
+        if material is None
+        else material_pyramid_bytes((material.pixels16.shape[1], material.pixels16.shape[0])),
+        rebuild_clear=projected
+        and any(effect is not None and effect.area["regions"] for effect in finish[:2]),
+        projected=projected,
+    )
+
+
 def compose_native_result(
     foreground: np.ndarray,
     alpha16: np.ndarray,
@@ -593,6 +653,11 @@ def compose_native_result(
     stars_compare: str = "none",
     include_particles: bool = True,
     black16: np.ndarray | None = None,
+    finish: ResultFinish | None = None,
+    finish_origin_xy: tuple[int, int] = (0, 0),
+    surface_texture_off: bool = False,
+    film_grain_off: bool = False,
+    bounded_composition: bool = False,
 ) -> np.ndarray:
     """Compose the selected native Result. Black and all other diagnostics remain independent."""
     selected = foreground
@@ -673,7 +738,7 @@ def compose_native_result(
             if stars is not None or cloud is not None or mist is not None
             else black16
         )
-    elif stars is None:
+    elif stars is None and finish is None and not bounded_composition:
         result = backdrop((slice(None), slice(None)))
     else:
         result = np.empty_like(foreground)
@@ -687,6 +752,26 @@ def compose_native_result(
         blend_mist_into_result(result, mist.density16, mist.clear16, mist.settings)
     if stars is not None and particles_active(stars.settings):
         blend_stars_into_result(result, stars, stars.native_viewport())
+    if finish is not None:
+        from .result_finish import apply_result_finish, native_finish_geometry
+
+        surface, grain, protection = finish
+        if protection is not None:
+            x, y = finish_origin_xy
+            height, width = alpha16.shape
+            geometry = native_finish_geometry(
+                (protection.shape[1], protection.shape[0]), (x, y, x + width, y + height)
+            )
+            result = apply_result_finish(
+                result,
+                alpha16,
+                geometry,
+                protection=protection,
+                grain=grain,
+                grain_off=film_grain_off,
+                surface=surface,
+                surface_off=surface_texture_off,
+            )
     return result
 
 
@@ -702,6 +787,8 @@ def render_saved_result_with_alpha(
     *,
     stars_compare: str = "none",
     include_particles: bool = True,
+    surface_texture_off: bool = False,
+    film_grain_off: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return the composed native Result and the exact alpha used for it."""
     from .background_light import saved_backgrounds
@@ -741,6 +828,9 @@ def render_saved_result_with_alpha(
         fade_background16=target,
         cloud=saved_cloud(project, directory, manifest, effects_off=stale),
         mist=saved_mist(project, directory, manifest, effects_off=stale),
+        finish=load_result_finish(project, directory, manifest, effects_off=stale),
+        surface_texture_off=surface_texture_off,
+        film_grain_off=film_grain_off,
         stars_compare=stars_compare,
         include_particles=include_particles,
         stars=load_native_stars(
@@ -974,6 +1064,93 @@ CLOUD_EXPORT_VERSION = "requested-result-v10"
 STARS_EXPORT_VERSION = "requested-result-v11"
 RIM_EXPORT_VERSION = "requested-result-v12"
 SUBJECT_STARS_EXPORT_VERSION = "requested-result-v13"
+RESULT_FINISH_EXPORT_VERSION = "result-finish-v1"
+_FINISH_PROTECTION = "result_finish_protection.png"
+_FINISH_KINDS = ("surface_texture", "film_grain")
+
+
+def _finish_delivery_roles(manifest: dict[str, Any]) -> dict[str, str]:
+    roles = {}
+    for kind in _FINISH_KINDS:
+        if kind not in manifest:
+            continue
+        prefix = kind.replace("_", "-")
+        roles.update(
+            {
+                f"{kind}_{name}": f"{prefix}/{name}"
+                for name in ("settings.json", "area.json", "clear16.png")
+            }
+        )
+        roles[_FINISH_PROTECTION] = "supports/protection.png"
+    if "surface_texture" in manifest:
+        roles["surface_material16.png"] = "surface-texture/material16.png"
+        roles["surface_material.json"] = "surface-texture/material.json"
+    return roles
+
+
+def _finish_delivery_binding(
+    project: Path, manifest: dict[str, Any], *, selected_digest: str | None
+) -> dict[str, Any] | None:
+    roles = _finish_delivery_roles(manifest)
+    if not roles:
+        return None
+    from .mist import MIST_MEMBERS
+
+    if selected_digest is None:
+        raise ProjectError("Missing verified pre-finish foreground selection")
+    saved = revision_hashes(manifest)
+    roles["alpha16.png"] = "base_alpha16.png"
+    upstream = {
+        "shadow_weight16.png": "shadow_weight16.png",
+        "background_rgb16.tif": "background/background_rgb16.tif",
+        "background_light_rgb16.tif": "background_light/light_rgb16.tif",
+        **{name: role for name, (role, _) in _CLOUD_DELIVERY_ROLES.items()},
+        **{name: role for name, (role, _) in _STARS_DELIVERY_ROLES.items()},
+        **{f"mist_{name}": f"mist/{name}" for name in MIST_MEMBERS},
+        **{name.replace("/", "_"): name for name in PATTERN_FILES},
+    }
+    if "spatial_fade" in manifest:
+        upstream.update(
+            {
+                f"spatial_fade_{name}": f"effects/spatial-fade/{name}"
+                for name in spatial_fade_files(manifest["spatial_fade"])
+            }
+        )
+    roles.update(
+        {
+            name: role
+            for name, role in upstream.items()
+            if role in saved
+            and (name != "cloud_hard_protection.png" or "cloud" in manifest)
+            and (name != "stars_hard_protection.png" or "stars" in manifest)
+        }
+    )
+    binding: dict[str, Any] = {
+        "version": RESULT_FINISH_EXPORT_VERSION,
+        "upstream_export_version": _upstream_delivery_version(manifest),
+        "effects": {name: manifest[name] for name in _FINISH_KINDS if name in manifest},
+        "native_operands_sha256": {name: saved[role] for name, role in roles.items()},
+        "foreground_pixel_sha256": selected_digest,
+    }
+    if "surface_texture" in manifest:
+        from .surface_material import validate_surface_material_descriptor
+
+        directory = saved_asset(project, f"revisions/{manifest['revision']}")
+        descriptor = validate_surface_material_descriptor(
+            json.loads(
+                revision_asset(
+                    project, directory, manifest, "surface-texture/material.json"
+                ).read_bytes()
+            )
+        )
+        binding["material_dimensions_wh"] = [descriptor["width"], descriptor["height"]]
+    if "shading" in manifest:
+        binding["native_operands_sha256"]["shading_settings.json"] = digest(
+            _json_bytes(_delivery_effect_record(manifest["shading"]))
+        )
+    return binding
+
+
 _RIM_DELIVERY_ROLES = {
     "rim_settings.json": (RIM_SETTINGS_ROLE, "settings_sha256"),
     "rim_area.json": (RIM_AREA_ROLE, "area_sha256"),
@@ -1400,6 +1577,21 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
                 "        json.loads(Path('rim_settings.json').read_bytes()),\n"
                 "    )\n"
             )
+    if "result_finish" in record:
+        text += (
+            "\nResult finishing\n"
+            "The RGB16 Result includes Surface texture followed by Film grain after existing scene effects. "
+            "Both tonal gates use the same pre-finish Result. Black and transparent variants are delivered "
+            "without Surface texture and Film grain.\n"
+        )
+        if "editable" in record["requested_variants"]:
+            text += (
+                "Retain the native finishing settings, authored Clear areas, clear maps, shared hard protection, "
+                "and Surface material and descriptor if present, including when disabled. "
+                "Use blackmask.export.replay_result_finish_delivery(directory, native_directory=...) "
+                "to reconstruct RGB16 with the saved operands and sampling. For a native delivery, omit "
+                "native_directory. For a framed delivery, supply its native editable companion directory.\n"
+            )
     return text.encode()
 
 
@@ -1566,6 +1758,29 @@ def _delivery_members(
             for name, role in upstream.items():
                 if name in members:
                     members[name]["sha256"] = saved[role]
+        finish_binding = request_record.get("result_finish")
+        if finish_binding is not None:
+            if project is None:
+                raise ProjectError("Result finish editable inventory requires the saved project")
+            lock = saved_asset(project, f"revisions/{manifest['revision']}/supports/protection.png")
+            members[_FINISH_PROTECTION] = {
+                "dimensions_wh": [width, height],
+                "precision_bits": _stored_categorical_precision(lock),
+                "mode": "L",
+                "icc_profile_sha256": None,
+            }
+            for name in _finish_delivery_roles(manifest).keys() - {_FINISH_PROTECTION}:
+                if name.endswith(".png"):
+                    members[name] = {
+                        "dimensions_wh": finish_binding["material_dimensions_wh"]
+                        if name == "surface_material16.png"
+                        else [width, height],
+                        "precision_bits": 16,
+                        "mode": "I;16",
+                        "icc_profile_sha256": None,
+                    }
+                else:
+                    members[name] = {}
     return members
 
 
@@ -1734,6 +1949,15 @@ def _validate_delivery(
             for name, checksum in pattern_hashes.items()
         ):
             raise ValueError("Background pattern binding differs from native editable companion")
+        finish_record = request_record.get("result_finish")
+        finish_hashes = finish_record["native_operands_sha256"] if finish_record is not None else {}
+        if companion_binding is not None and any(
+            companion_binding["files_sha256"].get(name) != checksum
+            for name, checksum in finish_hashes.items()
+        ):
+            raise ValueError(
+                "Result finishing operand binding differs from native editable companion"
+            )
         curve_record = request_record.get("local_tone_curve")
         curve_hashes = (
             {
@@ -1787,6 +2011,8 @@ def _validate_delivery(
                 raise ValueError("Lit backdrop operand binding mismatch")
             if name in pattern_hashes and metadata["sha256"] != pattern_hashes[name]:
                 raise ValueError("Background pattern operand binding mismatch")
+            if name in finish_hashes and metadata["sha256"] != finish_hashes[name]:
+                raise ValueError("Result finishing operand binding mismatch")
             if name == "mist_settings.json" and (
                 mist_record is None or path.read_bytes() != _json_bytes(mist_record["settings"])
             ):
@@ -1827,6 +2053,17 @@ def _validate_delivery(
                         )
                     ):
                         raise ValueError("Stars pre-relief pixels differ from the saved revision")
+                    if (
+                        name == "foreground_rgb16.tif"
+                        and finish_record is not None
+                        and stars_record is None
+                        and rim_record is None
+                        and _tiff_pixel_digest(path, tuple(expected["dimensions_wh"]))
+                        != finish_record["foreground_pixel_sha256"]
+                    ):
+                        raise ValueError(
+                            "Pre-finish foreground pixels differ from the saved revision"
+                        )
                     if name == "pre_rim_foreground_rgb16.tif" and (
                         _tiff_pixel_digest(path, tuple(expected["dimensions_wh"]))
                         != request_record["pre_rim_pixel_sha256"]
@@ -1863,6 +2100,7 @@ def _validate_delivery(
                     raise ValueError("Invalid delivery PNG file precision/channel header")
                 if (
                     name in rim_hashes
+                    or name in finish_hashes
                     or stars_record is not None
                     and name
                     in {
@@ -2025,6 +2263,12 @@ def export_project(
 
 
 def _delivery_version(manifest: dict[str, Any]) -> str:
+    if any(name in manifest for name in _FINISH_KINDS):
+        return RESULT_FINISH_EXPORT_VERSION
+    return _upstream_delivery_version(manifest)
+
+
+def _upstream_delivery_version(manifest: dict[str, Any]) -> str:
     stars = manifest.get("stars")
     if (
         stars is not None
@@ -2068,6 +2312,7 @@ def _delivery_request_record(
     pre_rim_digest: str | None = None,
     presentation_name: str | None = None,
     accept_presentation: bool = False,
+    finish_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build lookup identity entirely from validated request facts, never delivery bytes."""
     from .framing import framed_geometry
@@ -2384,6 +2629,33 @@ def _delivery_request_record(
     if accept_presentation:
         record["presentation_accepted"] = True
         record["label"] = "Human-accepted revision and presentation"
+    if finish_binding is not None:
+        record["result_finish"] = {
+            **finish_binding,
+            "sampling": {
+                "version": "developed-centres-categorical-support-v1",
+                "native_dimensions_wh": list(size),
+                "mode": mode,
+                **(
+                    {"plan": sampling.to_dict()}
+                    if sampling is not None
+                    else {"source_rect_xyxy": list(rectangle)}
+                ),
+            },
+        }
+        for name, effect in finish_binding["effects"].items():
+            record["effects"][name] = {
+                "enabled": effect["settings"]["enabled"],
+                "record_sha256": digest(_json_bytes(effect)),
+            }
+        if mode == "native":
+            record["result_compositing"] += (
+                ". Apply Surface texture then Film grain to the complete RGB16 Result; both tonal weights use the same pre-finish Result."
+            )
+        record["views"] += (
+            "; Black and transparent variants are delivered without Surface texture and Film grain"
+        )
+        record["encoding"]["packages"]["scipy"] = importlib.metadata.version("scipy")
     record["identity_sha256"] = digest(_json_bytes(record))
     return record
 
@@ -2425,7 +2697,9 @@ def _delivery_selection(
     )
     foreground = (
         selected_foreground(project, revision, base, alpha, manifest)
-        if "stars" in manifest or "rim_light" in manifest
+        if "stars" in manifest
+        or "rim_light" in manifest
+        or any(name in manifest for name in _FINISH_KINDS)
         else None
     )
     return foreground, untextured, pre_rim
@@ -2453,6 +2727,7 @@ def _delivery_requests(
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     native = None
     companion = None
+    finish = _finish_delivery_binding(project, manifest, selected_digest=selected_digest)
     if (sampling is not None or margins is not None) and "editable" in variants:
         native = _delivery_request_record(
             state,
@@ -2466,6 +2741,7 @@ def _delivery_requests(
             untextured_digest=untextured_digest,
             selected_digest=selected_digest,
             pre_rim_digest=pre_rim,
+            finish_binding=finish,
         )
         companion = {
             "directory_name": _delivery_destination(project, native).name,
@@ -2489,6 +2765,7 @@ def _delivery_requests(
         untextured_digest=untextured_digest,
         selected_digest=selected_digest,
         pre_rim_digest=pre_rim,
+        finish_binding=finish,
     )
     return primary, native
 
@@ -2577,8 +2854,45 @@ def _export_delivery(
         and digest(captured[manifest_name]) != expected_revision_manifest_sha256
     ):
         raise ProjectError("Stale export revision manifest; reload the selected result")
+    source = json.loads(captured["source.json"])
+    captured_manifest = json.loads(captured[manifest_name])
+    finish_bytes = 0
+    if any(name in captured_manifest for name in _FINISH_KINDS):
+        from .result_finish_store import preflight_result_finish
+
+        native_size = (source["metadata"]["width"], source["metadata"]["height"])
+        output_size = native_size
+        if series is not None:
+            from .series_framing import validate_series_settings
+
+            requested_series = validate_series_settings(series)
+            output_size = (requested_series.output_width_px, requested_series.output_height_px)
+        elif framing is not None:
+            framed_width, framed_height, _ = framed_geometry(
+                native_size, validate_margins(framing, native_size)
+            )
+            output_size = (framed_width, framed_height)
+        elif accept_presentation and source.get("schema_version") == 4:
+            from .presentations import read_member_placement
+
+            saved_placement = read_member_placement(project)
+            if saved_placement is not None:
+                output_size = saved_placement.output_dimensions_wh
+        finish_bytes = (
+            preflight_result_finish(
+                project,
+                saved_asset(project, f"revisions/{revision}"),
+                captured_manifest,
+                native_size,
+                output_size,
+                projected=series is not None,
+                retained_bytes=20 * native_size[0] * native_size[1]
+                + 6 * output_size[0] * output_size[1],
+            )
+            or 0
+        )
     base, alpha, manifest = validated_layer_inputs(project, revision, state["developed_id"])
-    if _json_bytes(json.loads(captured[manifest_name])) != _json_bytes(manifest):
+    if _json_bytes(captured_manifest) != _json_bytes(manifest):
         raise ProjectError("Stale export revision manifest")
     stale = stale_effect_names(manifest)
     if stale:
@@ -2586,7 +2900,6 @@ def _export_delivery(
             f"Stale enabled appearance for {', '.join(stale)}. "
             "Rebuild or explicitly disable these effects before export."
         )
-    source = json.loads(captured["source.json"])
     size = (base.shape[1], base.shape[0])
     sampling = None
     margins_settings = None
@@ -2744,6 +3057,11 @@ def _export_delivery(
         if "editable" in variants and (mode == "native" or binding is None):
             pending += 7 * alpha.size + 2 * 1024**2
     pending += (16 + (10 if "black" in variants else 0)) * width * height + 2 * 1024**2
+    if finish_bytes and "editable" in variants and (mode == "native" or binding is None):
+        pending += sum(
+            saved_asset(project, f"revisions/{revision}/{role}").stat().st_size
+            for role in _finish_delivery_roles(manifest).values()
+        )
     if native_record is not None and binding is None:
         pending += base.nbytes * 22 + 2 * 1024**2
     tone_editable_bytes = (
@@ -2798,6 +3116,7 @@ def _export_delivery(
             cloud_native_shape=(alpha.shape[0], alpha.shape[1]) if "cloud" in manifest else None,
             stars_grouped_relief="stars" in manifest
             and relief_active(manifest["stars"]["settings"]),
+            result_finish_bytes=finish_bytes,
         )
     if foreground is None:
         foreground = selected_foreground(project, revision, base, alpha, manifest)
@@ -2879,7 +3198,9 @@ def _cache_foreground_selection(
 
     revision = manifest["revision"]
     rim = manifest.get("rim_light")
-    record = rim if rim is not None else manifest["stars"]
+    record = (
+        rim or manifest.get("stars") or manifest.get("surface_texture") or manifest["film_grain"]
+    )
     size = (record["width"], record["height"])
     rim_active = rim is not None and rim_enabled(rim) and bool(rim["settings"]["amount"])
     active = any(
@@ -2923,7 +3244,13 @@ def _cache_foreground_selection(
         if rim_active:
             peak += 6 * pixels + rim_selection_bytes(size)
         if peak > _CACHE_STARS_REPLAY_BUDGET:
-            feature = "Rim Light" if rim is not None else "Stars"
+            feature = (
+                "Rim Light"
+                if rim is not None
+                else "Stars"
+                if "stars" in manifest
+                else "Result finishing"
+            )
             raise ProjectError(
                 f"{feature} cache selection replay exceeds its 512 MiB memory budget"
             )
@@ -2973,7 +3300,13 @@ def validate_permanent_delivery(
         or claimed["encoding"].get("version") != version
     ):
         raise ProjectError("Permanent delivery version differs from the saved revision")
-    if "stars" not in manifest and "rim_light" not in manifest:
+    if (
+        "stars" not in manifest
+        and "rim_light" not in manifest
+        and not any(name in manifest for name in _FINISH_KINDS)
+    ):
+        if "result_finish" in claimed or any(name in claimed["effects"] for name in _FINISH_KINDS):
+            raise ProjectError("Unexpected Result finishing in permanent delivery")
         if {
             "stars",
             "stars_compositing_chain",
@@ -3018,7 +3351,12 @@ def validate_permanent_delivery(
         or variants != [name for name in ("black", "transparent", "editable") if name in variants]
     ):
         raise ProjectError("Invalid permanent delivery selection")
-    feature = manifest.get("rim_light") or manifest["stars"]
+    feature = (
+        manifest.get("rim_light")
+        or manifest.get("stars")
+        or manifest.get("surface_texture")
+        or manifest["film_grain"]
+    )
     size = (feature["width"], feature["height"])
     selected_digest, untextured, pre_rim, alpha = _cache_foreground_selection(
         project,
@@ -3197,6 +3535,7 @@ def _write_delivery(
     spatial = saved_spatial_fade(project, revision, alpha, manifest)
     directory = saved_asset(project, f"revisions/{revision}")
     mist = saved_mist(project, directory, manifest)
+    finish = load_result_finish(project, directory, manifest)
     cloud = saved_cloud(project, directory, manifest)
     base, background = (
         (None, None) if sampling is not None else saved_backgrounds(project, directory, manifest)
@@ -3250,6 +3589,7 @@ def _write_delivery(
                 mist=mist if stem == "result" else None,
                 cloud=cloud if stem == "result" else None,
                 stars=stars if stem == "result" else None,
+                finish=finish if stem == "result" else None,
                 backdrop_only=backdrop_only,
             )
         else:
@@ -3268,6 +3608,7 @@ def _write_delivery(
                     cloud=result_cloud,
                     mist=result_mist,
                     stars=stars,
+                    finish=finish,
                 )
                 if stem == "result"
                 else render_black(
@@ -3286,6 +3627,7 @@ def _write_delivery(
                     margins_settings,
                     mist=result_mist,
                     cloud=result_cloud,
+                    finish=finish if stem == "result" else None,
                 )
                 if margins_settings is not None
                 else native
@@ -3427,12 +3769,14 @@ def _write_editable(
     if "stars" in manifest:
         for name, (role, _) in _STARS_DELIVERY_ROLES.items():
             shutil.copyfile(saved_asset(project, f"revisions/{revision}/{role}"), stage / name)
-    elif "rim_light" in manifest:
+    elif "rim_light" in manifest or any(name in manifest for name in _FINISH_KINDS):
         shutil.copyfile(
             saved_asset(project, f"revisions/{revision}/base_alpha16.png"), stage / "alpha16.png"
         )
     else:
         Image.fromarray(alpha).save(stage / "alpha16.png")
+    for name, role in _finish_delivery_roles(manifest).items():
+        shutil.copyfile(saved_asset(project, f"revisions/{revision}/{role}"), stage / name)
     if "background" in manifest:
         for saved, delivered in (
             ("background/background_rgb16.tif", "background_rgb16.tif"),
@@ -3583,3 +3927,12 @@ def _write_editable(
             (stage / (effect + "_settings.json")).write_bytes(
                 _json_bytes(_delivery_effect_record(manifest[effect]))
             )
+
+
+def replay_result_finish_delivery(
+    directory: Path, *, native_directory: Path | None = None
+) -> np.ndarray:
+    """Reconstruct RGB16 from a native editable delivery or its framed pair."""
+    from .result_finish_replay import replay_result_finish
+
+    return replay_result_finish(directory, native_directory)

@@ -440,7 +440,10 @@ def _record_settings(
     return settings
 
 
-_REVIEW_EFFECT_KEYS = frozenset({"stars", "mist", "background_pattern", "rim_light"})
+_FINISH_REQUEST_KEYS = frozenset({"surface_texture", "film_grain"})
+_REVIEW_EFFECT_KEYS = (
+    frozenset({"stars", "mist", "background_pattern", "rim_light"}) | _FINISH_REQUEST_KEYS
+)
 _MAX_EFFECT_KEY_LENGTH = max(map(len, _REVIEW_EFFECT_KEYS))
 
 
@@ -538,12 +541,23 @@ def _large_effect_request_keys(
     snapshot: BinaryIO | None = None,
 ) -> frozenset[str]:
     """Classify bounded reads, optionally hashing or retaining the exact bytes."""
+    from .result_finish_store import MAX_FINISH_REQUEST_BYTES
+
     checksum = hashlib.sha256() if expected_hash is not None else None
     decoder = codecs.getincrementaldecoder(json.detect_encoding(prefix))(errors="surrogatepass")
+    total_bytes = 0
+    keys: set[str] = set()
+
+    def check_finish_limit() -> None:
+        if total_bytes > MAX_FINISH_REQUEST_BYTES and keys & _FINISH_REQUEST_KEYS:
+            raise ProjectError(f"Result finishing JSON exceeds {MAX_FINISH_REQUEST_BYTES} bytes")
 
     def decoded_chunks() -> Iterator[str]:
+        nonlocal total_bytes
         data = prefix
         while data:
+            total_bytes += len(data)
+            check_finish_limit()
             if checksum is not None:
                 checksum.update(data)
             if snapshot is not None:
@@ -558,7 +572,6 @@ def _large_effect_request_keys(
     # Each open container retains only its parser state, bounded like the original
     # recursive generic JSON decoder. No decoded payload is constructed.
     stack = ["object-first"]
-    keys: set[str] = set()
     for token in tokens:
         if not stack:
             raise ProjectError("Trailing saved request JSON")
@@ -575,6 +588,7 @@ def _large_effect_request_keys(
                     if token == "rim_light":
                         raise ProjectError("Rim Light JSON exceeds 65536 bytes")
                     keys.add(token)
+                    check_finish_limit()
                 stack[-1] = "colon"
             else:
                 raise ProjectError("Invalid saved request object key")

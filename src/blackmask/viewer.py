@@ -1,6 +1,9 @@
 """One-project loopback review boundary; no filesystem URL routing or downloads."""
 
+from __future__ import annotations
+
 import base64
+import binascii
 import hashlib
 import io
 import json
@@ -10,10 +13,12 @@ import threading
 import time
 import tomllib
 import webbrowser
+from collections import OrderedDict
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import numpy as np
@@ -35,7 +40,13 @@ from .background_pattern import (
 )
 from .cloud import cloud_resource_bytes, cloud_visible
 from .cloud_store import parse_cloud_json, read_cloud_area, saved_cloud, validate_cloud_request
-from .export import export_project, load_native_stars, native_stars_preview_bytes, saved_layers
+from .export import (
+    export_project,
+    load_native_stars,
+    load_result_finish,
+    native_stars_preview_bytes,
+    saved_layers,
+)
 from .framing import (
     FramingSaveUncertain,
     read_framing_preset,
@@ -78,6 +89,23 @@ from .stars import StarsOperands, StarViewport, default_stars_settings, validate
 from .texture import TEXTURE_DEFAULTS, TEXTURE_PREFIX, parse_texture_json
 
 _PATTERN_PREVIEW_MAX_BYTES = 2 * 1024**3
+_SURFACE_IMPORT_PATH = "/api/surface-material-validate"
+_SURFACE_DISCARD_PATH = "/api/surface-material-discard"
+_FINISH_PREVIEW_PATH = "/api/result-finish-preview"
+_SURFACE_BODY_LIMIT = 12 * 2**20
+_FINISH_FIELDS = ("surface_texture", "film_grain")
+
+if TYPE_CHECKING:
+    from .result_finish import ResultFinish
+    from .surface_material import SurfaceMaterial
+
+
+@dataclass(frozen=True)
+class SurfaceDraftMaterial:
+    owner: str
+    generation: int
+    token: str
+    material: SurfaceMaterial
 
 
 class ReviewServer(ThreadingHTTPServer):
@@ -93,7 +121,7 @@ class ReviewServer(ThreadingHTTPServer):
         sam_cache: Path | None = None,
         *,
         storage_config: StorageConfig | None = None,
-        launch: "ReviewServer | None" = None,
+        launch: ReviewServer | None = None,
     ):
         self.project = _root(project)
         read_project(self.project, validate_drafts=False)
@@ -104,6 +132,12 @@ class ReviewServer(ThreadingHTTPServer):
         self.token = secrets.token_urlsafe(32)
         self.action_lock = threading.Lock()
         self.framing_preview_lock = threading.Lock()
+        self.surface_intake_lock = threading.Lock()
+        self.surface_slot_lock = threading.Lock()
+        self.surface_slot: SurfaceDraftMaterial | None = None
+        self.surface_frozen: SurfaceMaterial | None = None
+        self.surface_preview: SurfaceMaterial | None = None
+        self.surface_generations: OrderedDict[str, int] = OrderedDict()
         self.action: dict[str, Any] = {"running": False, "error": None, "result": None}
         self.edge_preview: tuple[str, operations.EdgePreview] | None = None
         super().__init__(("127.0.0.1", 0), ReviewHandler)
@@ -387,6 +421,15 @@ class ReviewServer(ThreadingHTTPServer):
                         "mist_area": read_mist_area(self.project, path, manifest)
                         if "mist" in manifest
                         else None,
+                        **{kind: manifest.get(kind) for kind in _FINISH_FIELDS},
+                        **{
+                            kind + "_area": _read_json(path, kind.replace("_", "-") + "/area.json")
+                            for kind in _FINISH_FIELDS
+                            if kind in manifest and path.name == state["working_revision"]
+                        },
+                        "surface_material": _read_json(path, "surface-texture/material.json")
+                        if "surface_texture" in manifest and path.name == state["working_revision"]
+                        else None,
                         "hard_protection_sha256": revision_hashes(manifest)[PROTECTION_ROLE],
                         "tile_summary": {
                             k: manifest.get("model", {}).get(k)
@@ -398,6 +441,11 @@ class ReviewServer(ThreadingHTTPServer):
         state["stars_defaults"] = default_stars_settings()
         state["rim_defaults"] = default_rim_settings((width, height))
         state["texture_defaults"] = TEXTURE_DEFAULTS
+        from .film_grain import default_film_grain_settings
+        from .surface_texture import default_surface_texture_settings
+
+        state["film_grain_defaults"] = default_film_grain_settings()
+        state["surface_texture_defaults"] = default_surface_texture_settings()
         if any(
             saved_asset(self.project, name).read_bytes() != raw for name, raw in captured.items()
         ):
@@ -413,6 +461,315 @@ class ReviewServer(ThreadingHTTPServer):
         if _json_bytes(json.loads(raw)) != _json_bytes(manifest) or path.read_bytes() != raw:
             raise ProjectError("Stale revision manifest; reload current project")
         return manifest, raw
+
+    @staticmethod
+    def _surface_owner(data: dict[str, Any]) -> tuple[str, int]:
+        owner, generation = data.get("owner"), data.get("generation")
+        if (
+            not isinstance(owner, str)
+            or re.fullmatch(r"[A-Za-z0-9_-]{22,128}", owner) is None
+            or type(generation) is not int
+            or not 0 <= generation < 2**53
+        ):
+            raise ValueError("Invalid Surface material owner or generation")
+        return owner, generation
+
+    def validate_surface_material(self, data: Any) -> dict[str, Any]:
+        """Decode one bounded import while the HTTP intake gate is held."""
+        from .surface_material import decode_surface_material
+
+        if not isinstance(data, dict) or set(data) != {
+            "owner",
+            "generation",
+            "display_name",
+            "png_base64",
+        }:
+            raise ValueError("Invalid Surface material import fields")
+        owner, generation = self._surface_owner(data)
+        size_limit = 8 * 2**20
+        encoded = data["png_base64"]
+        if not isinstance(encoded, str) or len(encoded) > ((size_limit + 2) // 3) * 4:
+            raise ValueError("Surface material exceeds 8 MiB encoded PNG limit")
+        with self.surface_slot_lock:
+            if self.surface_generations.get(owner, -1) >= generation:
+                raise ProjectError("Surface material import was superseded")
+            retained = {
+                id(item): item
+                for item in (
+                    self.surface_frozen,
+                    self.surface_preview,
+                    self.surface_slot.material if self.surface_slot else None,
+                )
+                if item is not None
+            }
+            estimate = (80 * 2**20) + sum(
+                len(item.canonical_png) + item.pixels16.nbytes for item in retained.values()
+            )
+            if estimate > 128 * 2**20:
+                raise ValueError("Surface material intake exceeds its 128 MiB estimate")
+        del retained
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError) as error:
+            raise ValueError("Invalid Surface material base64") from error
+        material = decode_surface_material(raw, display_name=data["display_name"])
+        width, height = material.pixels16.shape[::-1]
+        with Image.fromarray(material.pixels16) as image:
+            preview = image.resize(
+                (
+                    max(1, width * min(160, max(width, height)) // max(width, height)),
+                    max(1, height * min(160, max(width, height)) // max(width, height)),
+                ),
+                Image.Resampling.NEAREST,
+            )
+            with preview, io.BytesIO() as buffer:
+                Image.fromarray(
+                    np.rint(np.asarray(preview, dtype=np.float64) / 257).astype(np.uint8)
+                ).save(buffer, format="PNG")
+                viewing = base64.b64encode(buffer.getvalue()).decode("ascii")
+        token = secrets.token_urlsafe(32)
+        with self.surface_slot_lock:
+            if self.surface_generations.get(owner, -1) >= generation:
+                raise ProjectError("Surface material import was superseded")
+            self.surface_slot = SurfaceDraftMaterial(owner, generation, token, material)
+            self.surface_generations[owner] = generation
+            self.surface_generations.move_to_end(owner)
+            if len(self.surface_generations) > 64:
+                self.surface_generations.popitem(last=False)
+        return {
+            "owner": owner,
+            "generation": generation,
+            "token": token,
+            "canonical_png_sha256": material.descriptor["canonical_png_sha256"],
+            "width": width,
+            "height": height,
+            "png_base64": viewing,
+        }
+
+    def discard_surface_material(self, data: Any) -> dict[str, bool]:
+        if not isinstance(data, dict) or set(data) != {"owner", "generation", "token"}:
+            raise ValueError("Invalid Surface material discard fields")
+        owner, generation = self._surface_owner(data)
+        with self.surface_slot_lock:
+            slot = self.surface_slot
+            if slot is None or (slot.owner, slot.generation, slot.token) != (
+                owner,
+                generation,
+                data["token"],
+            ):
+                return {"discarded": False}
+            self.surface_slot = None
+            return {"discarded": True}
+
+    def _freeze_finish_change(
+        self, kind: str, change: Any
+    ) -> tuple[dict[str, Any], SurfaceMaterial | None]:
+        if not isinstance(change, dict):
+            raise TypeError("Result finishing draft must be an object")
+        material = change.get("material")
+        if kind != "surface_texture" and "material" in change:
+            raise ProjectError("Viewer material is only available for Surface texture")
+        if not isinstance(material, dict):
+            return change, None
+        selector = material.get("kind")
+        if (
+            selector == "builtin"
+            and set(material) == {"kind", "id"}
+            or selector == "saved"
+            and set(material) == {"kind", "canonical_png_sha256"}
+        ):
+            return change, None
+        if selector != "token" or set(material) != {
+            "kind",
+            "owner",
+            "generation",
+            "token",
+            "canonical_png_sha256",
+        }:
+            raise ProjectError(
+                "Use a validated viewer material; file paths and provided material are CLI/internal only"
+            )
+        owner, generation = self._surface_owner(material)
+        with self.surface_slot_lock:
+            slot = self.surface_slot
+            if (
+                slot is None
+                or (slot.owner, slot.generation, slot.token)
+                != (owner, generation, material["token"])
+                or slot.material.descriptor["canonical_png_sha256"]
+                != material["canonical_png_sha256"]
+            ):
+                raise ProjectError(
+                    "Viewer material changed or expired. Choose the grayscale PNG again."
+                )
+            return dict(
+                change,
+                material={
+                    "kind": "provided",
+                    "canonical_png_sha256": material["canonical_png_sha256"],
+                },
+            ), slot.material
+
+    @_validation_scope()
+    def preview_result_finish(self, data: Any) -> dict[str, Any]:
+        from .effects import effects_stale
+        from .result_finish import finish_resource_bytes
+        from .result_finish_store import (
+            finish_request_operands,
+            preflight_result_finish,
+            validate_finish_request,
+        )
+        from .surface_material import material_pyramid_bytes
+
+        hashes = ("developed_id", "revision_manifest_sha256", "inputs_digest", "authoring_digest")
+        if (
+            not isinstance(data, dict)
+            or set(data)
+            != {*hashes, "effect_kind", "draft", "revision", "draft_version", "crop_xyxy", "view"}
+            or data["effect_kind"] not in _FINISH_FIELDS
+            or data["view"] not in ("result", "area")
+            or type(data["draft_version"]) is not int
+            or not 0 <= data["draft_version"] < 2**53
+            or not isinstance(data["revision"], str)
+            or re.fullmatch(r"rev-[0-9]{3,}", data["revision"]) is None
+            or any(
+                not isinstance(data[key], str) or re.fullmatch(r"[a-f0-9]{64}", data[key]) is None
+                for key in hashes
+            )
+        ):
+            raise ValueError("Invalid Result finishing preview fields")
+        kind = data["effect_kind"]
+        if not self.framing_preview_lock.acquire(blocking=False):
+            raise ProjectError("Result finishing preview busy; retry after the current preview")
+        try:
+            draft, material = self._freeze_finish_change(kind, data["draft"])
+            with self.surface_slot_lock:
+                self.surface_preview = material
+            revision = data["revision"]
+            manifest_name = f"revisions/{revision}/manifest.json"
+            captured = {
+                name: saved_asset(self.project, name).read_bytes()
+                for name in ("state.json", "source.json", manifest_name)
+            }
+            state = json.loads(captured["state.json"])
+            source = json.loads(captured["source.json"])
+            manifest = json.loads(captured[manifest_name])
+
+            def recheck() -> None:
+                if (
+                    state["developed_id"] != data["developed_id"]
+                    or source["developed_id"] != data["developed_id"]
+                    or state["working_revision"] != revision
+                    or digest(captured[manifest_name]) != data["revision_manifest_sha256"]
+                    or operations.draft_digest(self.project) != data["inputs_digest"]
+                    or operations.guidance_draft_digest(self.project) != data["authoring_digest"]
+                    or any(
+                        saved_asset(self.project, name).read_bytes() != raw
+                        for name, raw in captured.items()
+                    )
+                ):
+                    raise ProjectError(
+                        "Stale Result finishing preview inputs; reload current project"
+                    )
+                self._freeze_finish_change(kind, data["draft"])
+
+            recheck()
+            if not manifest.get("final_acceptable") or effects_stale(manifest):
+                raise ProjectError("Result finishing preview requires current complete appearance")
+            native_size = (source["metadata"]["width"], source["metadata"]["height"])
+            draft = validate_finish_request(
+                kind, draft, data["developed_id"], native_size, viewer=True
+            )
+            if draft["action"] != "apply":
+                raise ValueError("Result finishing preview needs a complete Apply draft")
+            x0, y0, x1, y1 = coordinates(data["crop_xyxy"], *native_size, box=True)
+            width, height = x1 - x0, y1 - y0
+            longest = max(width, height)
+            cap = min(1024, longest)
+            display = (max(1, width * cap // longest), max(1, height * cap // longest))
+            directory = saved_asset(self.project, f"revisions/{revision}")
+            retained = 40 * native_size[0] * native_size[1] + 95 * width * height + 16 * 2**20
+            if material is not None or draft.get("material", {}).get("kind") == "builtin":
+                material_size = (512, 512) if material is None else material.pixels16.shape[::-1]
+                retained += material_pyramid_bytes(material_size) + (
+                    2**20
+                    if material is None
+                    else material.pixels16.nbytes + len(material.canonical_png)
+                )
+            preflight_result_finish(
+                self.project,
+                directory,
+                manifest,
+                native_size,
+                (width, height),
+                retained_bytes=retained,
+            )
+            if (
+                retained
+                + finish_resource_bytes(
+                    native_size,
+                    (width, height),
+                    retained_material_bytes=0,
+                    pyramid_bytes=0,
+                    rebuild_clear=bool(draft["clear_area"]["regions"]),
+                    projected=False,
+                )
+                > _PATTERN_PREVIEW_MAX_BYTES
+            ):
+                raise ProjectError(
+                    "Result finishing preview exceeds the 2 GiB estimate. Select a smaller crop."
+                )
+            checked, _ = self._validated_revision(revision, data["developed_id"])
+            if checked != manifest:
+                raise ProjectError("Stale Result finishing saved inputs")
+            operands = finish_request_operands(
+                self.project, directory, manifest, kind, draft, material_input=material
+            )
+            path = f"/image/result/{revision}/{x0},{y0},{x1},{y1}"
+            png = self._image_png(
+                path,
+                result_size_wh=display,
+                draft_finish=operands,
+                finish_area=kind if data["view"] == "area" else None,
+            )
+            label = (
+                "Unapplied Surface texture preview"
+                if kind == "surface_texture"
+                else "Unapplied Film grain preview"
+            )
+            if data["view"] == "area":
+                label = (
+                    "Affected area overlay · target, tonal weight and clearance · Amount excluded"
+                )
+            elif (
+                not draft["settings"]["enabled"]
+                or not draft["settings"]["amount"]
+                or self._image_png(
+                    path + "/" + kind.replace("_", "-") + "-off",
+                    result_size_wh=display,
+                    draft_finish=operands,
+                )
+                == png
+            ):
+                label += " · No visible effect"
+            if display != (width, height):
+                label += " · Reduced RGB8 view"
+            self._validated_revision(revision, data["developed_id"])
+            recheck()
+            return {
+                key: data[key]
+                for key in (*hashes, "effect_kind", "revision", "draft_version", "view")
+            } | {
+                "crop_xyxy": [x0, y0, x1, y1],
+                "display_dimensions_wh": list(display),
+                "scale_xy": [display[0] / width, display[1] / height],
+                "label": label,
+                "png_base64": base64.b64encode(png).decode("ascii"),
+            }
+        finally:
+            with self.surface_slot_lock:
+                self.surface_preview = None
+            self.framing_preview_lock.release()
 
     @_validation_scope()
     def create_appearance_recipe(self, data: Any) -> dict[str, Any]:
@@ -977,6 +1334,9 @@ class ReviewServer(ThreadingHTTPServer):
                     stars=stars,
                     cloud=cloud.crop(x0, y0, x1, y1) if cloud is not None else None,
                     mist=mist.crop(x0, y0, x1, y1) if mist is not None else None,
+                    finish=load_result_finish(self.project, directory, manifest, effects_off=stale)
+                    if data.get("panel", "result") == "result"
+                    else None,
                     dither_background=data.get("panel", "result") == "result"
                     and (
                         uses_backdrop_dither(manifest.get("background", {}).get("settings"))
@@ -1183,9 +1543,21 @@ class ReviewServer(ThreadingHTTPServer):
                 "background_pattern",
             }
             exclusive = next(
-                (field for field in ("mist", "cloud", "stars", "rim_light") if field in data), None
+                (
+                    field
+                    for field in ("mist", "cloud", "stars", "rim_light", *_FINISH_FIELDS)
+                    if field in data
+                ),
+                None,
             )
             fields["effects"] |= {exclusive} if exclusive else set(data) & optional
+            if exclusive in _FINISH_FIELDS:
+                if (
+                    type(data.get("draft_version")) is not int
+                    or not 0 <= data["draft_version"] < 2**53
+                ):
+                    raise ValueError("Invalid Result finishing draft version")
+                fields["effects"].add("draft_version")
             if any(
                 field in data
                 for field in (
@@ -1199,6 +1571,7 @@ class ReviewServer(ThreadingHTTPServer):
                     "cloud",
                     "stars",
                     "rim_light",
+                    *_FINISH_FIELDS,
                 )
             ):
                 fields["effects"].add("revision_manifest_sha256")
@@ -1212,24 +1585,74 @@ class ReviewServer(ThreadingHTTPServer):
             raise ProjectError("Invalid action or structured fields")
         if not self.action_lock.acquire(blocking=False):
             raise ProjectError("Viewer busy: wait for the current action")
+        material = None
+        try:
+            if action == "effects":
+                for kind in _FINISH_FIELDS:
+                    if kind in data:
+                        change, material = self._freeze_finish_change(kind, data[kind])
+                        data = dict(data, **{kind: change})
+                with self.surface_slot_lock:
+                    self.surface_frozen = material
+        except Exception:
+            self.action_lock.release()
+            raise
         self.action = {"running": True, "name": action, "error": None, "result": None}
 
         def run() -> None:
             try:
-                self.action["result"] = self.execute(data)
+                self.action["result"] = (
+                    self.execute(data, surface_material_input=material)
+                    if material is not None
+                    else self.execute(data)
+                )
             except Exception as error:  # noqa: BLE001 - report all ordinary failures to the page.
                 self.action["error"] = str(error).strip() or type(error).__name__
                 if isinstance(error, (FramingSaveUncertain, SeriesSaveUncertain)):
                     self.action["result"] = error.visible
             finally:
+                with self.surface_slot_lock:
+                    self.surface_frozen = None
                 self.action["running"] = False
                 self.action_lock.release()
 
-        threading.Thread(target=run, daemon=True).start()
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError:
+            with self.surface_slot_lock:
+                self.surface_frozen = None
+            self.action["running"] = False
+            self.action_lock.release()
+            raise
 
-    def execute(self, data: dict[str, Any]) -> dict[str, Any]:
+    def execute(
+        self, data: dict[str, Any], *, surface_material_input: SurfaceMaterial | None = None
+    ) -> dict[str, Any]:
         action = data["action"]
         if action == "effects":
+            for kind in _FINISH_FIELDS:
+                if kind not in data:
+                    continue
+                from .result_finish_store import validate_finish_request
+
+                locator = data[kind].get("material") if isinstance(data[kind], dict) else None
+                if (
+                    isinstance(locator, dict)
+                    and locator.get("kind") not in ("builtin", "saved")
+                    and (locator.get("kind") != "provided" or surface_material_input is None)
+                ):
+                    raise ProjectError(
+                        "Viewer imports require a validated material. File paths are available through the CLI."
+                    )
+                source = _read_json(self.project, "source.json")
+                metadata = source["metadata"]
+                validate_finish_request(
+                    kind,
+                    data[kind],
+                    source["developed_id"],
+                    (metadata["width"], metadata["height"]),
+                    viewer=True,
+                )
             if "stars" in data or "rim_light" in data:
                 from .effects import preflight_rim_operation, preflight_stars_operation
 
@@ -1547,6 +1970,7 @@ class ReviewServer(ThreadingHTTPServer):
                         "cloud",
                         "stars",
                         "rim_light",
+                        *_FINISH_FIELDS,
                     )
                     if k in data
                 }
@@ -1571,6 +1995,7 @@ class ReviewServer(ThreadingHTTPServer):
                 "cloud",
                 "stars",
                 "rim_light",
+                *_FINISH_FIELDS,
             )
         )
         expected_manifest = data.get("revision_manifest_sha256") if bound_action else None
@@ -1594,10 +2019,12 @@ class ReviewServer(ThreadingHTTPServer):
                     "stars",
                     "rim_light",
                     "background_pattern",
+                    *_FINISH_FIELDS,
                 }
                 & request.keys()
                 else None,
                 storage_config=self.storage_config,
+                surface_material_input=surface_material_input,
             )
         return operations.apply_operation(
             self.project, request, model_cache=self.model_cache, storage_config=self.storage_config
@@ -1673,12 +2100,14 @@ class ReviewServer(ThreadingHTTPServer):
         *,
         draft_pattern: PatternSettings | None = None,
         result_size_wh: tuple[int, int] | None = None,
+        draft_finish: ResultFinish | None = None,
+        finish_area: str | None = None,
     ) -> bytes:
         state = read_project(self.project, validate_drafts=False)
         match = re.fullmatch(
             r"/image/(source|result|black|gray|white|alpha)/([a-f0-9]{64}|rev-[0-9]{3,})/"
             r"([0-9]+,[0-9]+,[0-9]+,[0-9]+)"
-            r"(/base|/background-light-off|/background-pattern-off|/mist-off|/cloud-off|/stars-off|/stars-relief-off|/stars-depth-off|/exposure-off|/tone-curve-off|/texture-off|/rim-off|/shadow-fade-off|/sharpening-off|/p(?:0|0.12|0.24))?",
+            r"(/base|/background-light-off|/background-pattern-off|/mist-off|/cloud-off|/stars-off|/stars-relief-off|/stars-depth-off|/exposure-off|/tone-curve-off|/texture-off|/surface-texture-off|/film-grain-off|/rim-off|/shadow-fade-off|/sharpening-off|/p(?:0|0.12|0.24))?",
             path,
         )
         if not match:
@@ -1792,6 +2221,13 @@ class ReviewServer(ThreadingHTTPServer):
                 effects_off=effects_off or panel != "result",
                 retained_bytes=source.nbytes + foreground.nbytes,
             )
+            finish = None
+            if panel == "result" and not effects_off:
+                finish = (
+                    draft_finish
+                    if draft_finish is not None
+                    else load_result_finish(self.project, directory, manifest)
+                )
             pixels = review_panels(
                 source[y0:y1, x0:x1],
                 foreground[y0:y1, x0:x1],
@@ -1818,6 +2254,11 @@ class ReviewServer(ThreadingHTTPServer):
                 mist=mist.crop(x0, y0, x1, y1) if mist is not None else None,
                 stars=stars,
                 stars_compare=comparison,
+                finish=finish,
+                surface_texture_off=base == "/surface-texture-off",
+                film_grain_off=base == "/film-grain-off",
+                finish_area=finish_area,
+                result_only=panel == "result",
                 dither_background=panel == "result"
                 and (
                     uses_backdrop_dither(manifest.get("background", {}).get("settings"))
@@ -1997,20 +2438,28 @@ class ReviewHandler(BaseHTTPRequestHandler):
             "/api/appearance-layout-preview",
             "/api/background-pattern-generate",
             "/api/background-pattern-preview",
+            _SURFACE_IMPORT_PATH,
+            _SURFACE_DISCARD_PATH,
+            _FINISH_PREVIEW_PATH,
         }:
             self.error(404, "Unknown route")
             return
-        if self.headers.get_all("Content-Type") != ["application/json"] or self.headers.get(
+        if self.headers.get_all("Content-Type") != ["application/json"] or self.headers.get_all(
             "Transfer-Encoding"
         ):
             self.error(400, "Expected bounded application/json body")
+            return
+        importing = self.path == _SURFACE_IMPORT_PATH
+        if importing and not self.server.surface_intake_lock.acquire(blocking=False):
+            self.close_connection = True
+            self.error(409, "Surface material intake busy")
             return
         try:
             lengths = self.headers.get_all("Content-Length")
             if not lengths or len(lengths) != 1 or not lengths[0].isdigit():
                 raise ValueError("Missing/invalid body length")
             size = int(lengths[0])
-            if not 0 < size <= MAX_REQUEST_BYTES:
+            if not 0 < size <= (_SURFACE_BODY_LIMIT if importing else MAX_REQUEST_BYTES):
                 self.error(413, "Body too large or empty")
                 return
             body = self.rfile.read(size)
@@ -2024,7 +2473,14 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 if self.path.startswith("/api/appearance-recipe-")
                 or self.path == "/api/appearance-layout-preview"
                 else _unique_object
-                if self.path.startswith(
+                if self.path
+                in {
+                    "/api/action",
+                    _SURFACE_IMPORT_PATH,
+                    _SURFACE_DISCARD_PATH,
+                    _FINISH_PREVIEW_PATH,
+                }
+                or self.path.startswith(
                     (
                         "/api/series-",
                         "/api/spatial-",
@@ -2037,6 +2493,12 @@ class ReviewHandler(BaseHTTPRequestHandler):
             )
             if self.path == "/api/open-member":
                 self.reply(200, json.dumps({"url": self.server.open_member(data)}).encode())
+            elif self.path == _SURFACE_IMPORT_PATH:
+                self.reply(200, _json_bytes(self.server.validate_surface_material(data)))
+            elif self.path == _SURFACE_DISCARD_PATH:
+                self.reply(200, _json_bytes(self.server.discard_surface_material(data)))
+            elif self.path == _FINISH_PREVIEW_PATH:
+                self.reply(200, _json_bytes(self.server.preview_result_finish(data)))
             elif self.path == "/api/background-pattern-generate":
                 result = self.server.generate_background_pattern(data)
                 self.reply(200, json.dumps(result, allow_nan=False).encode())
@@ -2123,7 +2585,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
                     )
                 self.server.start_action(data)
                 self.reply(202, b'{"started":true}')
-        except (OSError, ValueError, TypeError, RecursionError) as error:
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
             conflict = "busy" in str(error).lower() or (
                 self.path
                 in {
@@ -2136,10 +2598,15 @@ class ReviewHandler(BaseHTTPRequestHandler):
                     "/api/appearance-layout-preview",
                     "/api/background-pattern-generate",
                     "/api/background-pattern-preview",
+                    _FINISH_PREVIEW_PATH,
+                    _SURFACE_IMPORT_PATH,
                 }
                 and isinstance(error, ProjectError)
             )
             self.error(409 if conflict else 400, str(error))
+        finally:
+            if importing:
+                self.server.surface_intake_lock.release()
 
 
 def open_viewer(

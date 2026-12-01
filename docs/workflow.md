@@ -1377,6 +1377,53 @@ can still require rendering the saved foreground selection.
 See [preservation and recovery](troubleshooting.md#series-framing-recovery).
 
 
+## Surface texture and Film grain
+
+Both switches start OFF. Choose **Entire image**, **Subject** or **Background**
+for each effect. Subject and Background weight the change by the saved matte
+and its inverse, including the partial values at edges. Use a feathered brush
+or rectangle in **Clear texture** or **Clear grain** to reduce that effect in
+a region. Saved RGB locks always take precedence.
+
+**Surface texture** starts with **Fine paper**, **Amount** 15%, **Soft light**,
+**Scale** 100%, **Rotation** 0°, and **Position X/Y** 0 native pixels. Amount
+is 0–100%, Scale is 25–400%, Rotation is clockwise from 0° to below 360°, and
+each position is within ± twice the longer native dimension. At 100%, one tile
+sample spans one native pixel before rotation. Soft light preserves exact black
+and white. **Screen** can intentionally lift black toward charcoal. To supply a
+material, choose one opaque grayscale PNG8 or PNG16. The limit is 8 MiB
+encoded, 2–4096 pixels on each axis and 4,194,304 pixels total. A successful
+Apply stores a canonical copy in the project.
+
+**Film grain** starts at **Amount** 15%, **Size** 1.5 native pixels,
+**Roughness** 40%, and **Seed** 1. Amount and Roughness range from 0–100%,
+Size from 1–8 native pixels, and Seed from 0–4,294,967,295. **Next variation**
+increments the draft seed and wraps at the end. Grain changes the RGB16 Result.
+The existing RGB8 background dither still controls only conversion to RGB8.
+Local texture remains the separate control for captured detail.
+
+**Tonal blending** offers **Shadow cutoff**, **Shadow fade end**, **Highlight
+fade start**, and **Highlight cutoff** in ascending order from 0–100%, with
+0.1 percentage-point steps. **All tones** is 0, 0, 100, 100 and is the Surface
+default. **Protect extremes** is 0, 8, 90, 100 and is the Film grain default.
+Both read the brightness of the same scene before either finish. Use **Show
+affected area** to inspect target, tone and clearance weighting without Amount.
+
+**Preview** is optional. Inspect fine grain at 100% and at sharing size. Reduced
+previews approximate the native view. **Apply** saves the selected effect.
+Applying to an unaccepted revision requires the explicit candidate checkbox.
+**Compare saved effect OFF** shows the saved Result without that one effect.
+**Turn OFF** makes a saved change and retains its settings and material.
+An unchanged effect can rebind a pending draft to a new working revision with
+**Use draft with current revision**. Preview and candidate opt-in need to be set
+again after rebinding.
+
+Source, Alpha, Black, Gray, White and BASE diagnostic panels, plus Black and
+transparent export alternatives, are delivered without Surface texture and Film
+grain. The primary Result includes both saved finishes. Appearance recipes omit
+these controls and use the complete Result for an optional thumbnail.
+[Saved finishing and replay](file-contract.md#saved-result-finishing)
+
 ## Reuse appearance settings
 
 Open **Appearance recipes** in the local viewer. Choose a complete saved source

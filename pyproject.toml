@@ -13,7 +13,7 @@ dependencies = ["numpy==2.3.5", "Pillow==13.0.0", "tifffile==2026.10.15", "rawpy
 blackmask = "blackmask.cli:main"
 
 [tool.setuptools.package-data]
-blackmask = ["ui/*.html", "ui/*.js"]
+blackmask = ["ui/*.html", "ui/*.js", "materials/*.png", "materials/*.md"]
 
 [tool.setuptools.data-files]
 "share/blackmask/config" = ["config/storage.example.toml"]

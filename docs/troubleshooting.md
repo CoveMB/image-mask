@@ -505,6 +505,23 @@ accepted dependencies, failed stages or recovery material automatically.
   editable framed pair, restore the matching native companion before retrying
   the export. [Cloud file bindings](file-contract.md#saved-cloud)
 
+## Surface texture and Film grain recovery
+
+- Soft light and Film grain preserve exact black. To see material on a pure black
+  backdrop, explicitly choose Screen. Inspect grain at 100% if it seems absent in
+  a reduced view. Check the affected-area overlay for tonal, target or Clear exclusions.
+- Import one opaque grayscale PNG8 or PNG16 within the
+  [material limits](workflow.md#surface-texture-and-film-grain). Choose it again if
+  a tab or server restart replaced its unsaved material token. A saved material
+  stays available through the project even after the external PNG moves.
+- If another operation advanced the working revision, rebind only if the saved
+  record, material, Clear and protection still match the draft base. Otherwise
+  reload the conflicting saved component after inspecting the draft values.
+- A missing or damaged saved material, settings, range map or RGB protection
+  dependency blocks reuse even with the effect OFF. Restore the exact saved
+  asset from a verified backup before replaying or exporting. The original
+  material file can have different bytes from the stored canonical copy.
+
 ## Mist recovery
 
 - **The Vapor bank covers the wrong part of the frame.** Reposition **Clear

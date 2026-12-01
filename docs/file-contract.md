@@ -2490,6 +2490,54 @@ Analytic series samples taper each octave toward 0.5 with smoothstep of
 Full-size unit-scale sampling and margins use the native field. The Black and
 transparent variants bypass Mist.
 
+## Saved Result finishing
+
+`surface_texture` and `film_grain` are optional saved Result records. Projects
+retain storage schema 2. Revisions carrying either record use revision schema 6.
+Older revisions keep their original revision and export identities. An absent
+section starts OFF. A saved OFF record retains settings, authored Clear,
+clearance, RGB protection and any material. All bound operands remain required.
+
+Native records bind the development, dimensions, algorithm, normalized settings
+and hashes under `surface-texture/` and `film-grain/`. Each namespace holds
+`settings.json`, `area.json`, and `clear16.png`. Surface texture also holds a
+metadata-free grayscale16 `material16.png` and `material.json`. A material may
+have different dimensions from the photo. Its descriptor binds canonical bytes,
+source encoding provenance, precision, dimensions, normalized full-tile mean and
+population standard deviation. CLI `png-file` requests bind the input path and
+verified encoded hash as transaction evidence. Only the canonical material is
+required after Apply. The viewer freezes an imported material before starting
+Apply and consumes a hash-bound selector in the saved request.
+
+Prepared revisions preserve the consumed draft recipe and inherit the applied
+records separately. Matte, repair and other effects carry the saved finishing
+values and rebind clearance when RGB protection changes. Matte and source
+remain separately recoverable. Use the existing Restore workflow for working
+state and its draft recovery backup.
+
+The shared renderer finishes the complete opaque Result after scene composition,
+Cloud, Mist and Stars, in Surface-then-Grain order. Both tonal gates use the same
+pre-finish RGB16 reference. Surface filters the original mirrored material period
+at the developed-space footprint. Film grain is keyed to the developed-space
+coordinates and attenuated at reduced display sizes. In Add margins, full-size
+delivery copies the finished native rectangle exactly. Match series uses the
+compositor's alpha and projected authored Clear, with a separate conservative
+projection for RGB locks over the full capture. Source, native alpha,
+diagnostics and Black or transparent export variants bypass finishing.
+
+The `result-finish-v1` delivery identity retains the upstream export version and
+binds the effect records, sampling rules and required native operands. Native
+editable delivery contains `surface_texture_{settings,area}.json`,
+`surface_texture_clear16.png`, `surface_material16.png`, `surface_material.json`,
+`film_grain_{settings,area}.json`, and `film_grain_clear16.png` for the corresponding
+saved records. It includes `result_finish_protection.png` whenever either record
+is present. The protection member copies the original categorical PNG, including
+the original storage precision for legacy packed masks. Framed editable exports
+bind the same operands through the native companion. For offline RGB16 replay,
+call `blackmask.export.replay_result_finish_delivery(directory)` for native or
+pass `native_directory` for the framed pair. Keep the pinned application runtime
+and both original delivery manifests.
+
 ## Requested Result deliveries
 
 Each named project's `finals/<revision>[--<presentation>].json` binds its delivery
