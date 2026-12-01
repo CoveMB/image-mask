@@ -743,6 +743,8 @@ def _point_extent(p: _Point, foreground_possible: bool) -> float:
 def _component_bounds(
     p: _Point, sx: float, sy: float, size: Size
 ) -> tuple[float, float, float, float]:
+    if p.authored:
+        return p.x - 3 * sx, p.y - 3 * sy, p.x + 3 * sx, p.y + 3 * sy
     return (
         max(0.0, p.x - 3 * sx),
         max(0.0, p.y - 3 * sy),
@@ -891,9 +893,14 @@ def _estimate(
             if kind != "relief":
                 profile += (x1 - x0) * (y1 - y0) * profile_passes
             if kind in ("far", "rear") or (kind == "relief" and relief_sampling == "area"):
-                cells = axes.x.cells(x0, x1, rect[0], rect[2]) * axes.y.cells(
-                    y0, y1, rect[1], rect[3]
+                left, top, right, bottom = (
+                    max(0.0, rect[0]),
+                    max(0.0, rect[1]),
+                    min(size[0], rect[2]),
+                    min(size[1], rect[3]),
                 )
+                ax0, ay0, ax1, ay1 = _output_bounds(axes, (left, top, right, bottom))
+                cells = axes.x.cells(ax0, ax1, left, right) * axes.y.cells(ay0, ay1, top, bottom)
                 if kind == "relief":
                     relief += cells
                 else:
@@ -1004,12 +1011,21 @@ def _visibility_mean(
     x1 = np.minimum(xedge[1:], point.x + 3 * sigma_x)
     y0 = np.maximum(yedge[:-1], point.y - 3 * sigma_y)
     y1 = np.minimum(yedge[1:], point.y + 3 * sigma_y)
+    height, width = alpha.shape
+    exterior = point.authored and (x0[0] < 0 or y0[0] < 0 or x1[-1] > width or y1[-1] > height)
+    if exterior:
+        # Integrate the unobstructed profile over the entire footprint. Subtract
+        # only the native matte's occlusion so black padding stays transmissive.
+        x0, x1 = np.clip(x0, 0, width), np.clip(x1, 0, width)
+        y0, y1 = np.clip(y0, 0, height), np.clip(y1, 0, height)
+        if not (np.any(x1 > x0) and np.any(y1 > y0)):
+            return profile
     xl, xr = np.floor(x0).astype(int), np.ceil(x1).astype(int)
     yl, yr = np.floor(y0).astype(int), np.ceil(y1).astype(int)
-    if np.all(xr - xl == 1) and np.all(yr - yl == 1):
+    if not exterior and np.all(xr - xl == 1) and np.all(yr - yl == 1):
         # The visibility is constant on each of these complete integration regions.
         return profile * (1.0 - alpha[np.ix_(yl, xl)] / 65535.0)
-    result = np.zeros_like(profile)
+    result = profile.copy() if exterior else np.zeros_like(profile)
     for j, (ya, yb) in enumerate(zip(yl, yr, strict=True)):
         for i, (xa, xb) in enumerate(zip(xl, xr, strict=True)):
             clear = preserve_clear
@@ -1034,7 +1050,10 @@ def _visibility_mean(
                     )
                     cells = alpha[top : top + len(rows), left : left + len(cols)]
                     clear = clear and not cells.any()
-                    result[j, i] += np.einsum("i,ij,j->", wy, 1.0 - cells / 65535.0, wx)
+                    if exterior:
+                        result[j, i] -= np.einsum("i,ij,j->", wy, cells / 65535.0, wx)
+                    else:
+                        result[j, i] += np.einsum("i,ij,j->", wy, 1.0 - cells / 65535.0, wx)
             if clear:
                 result[j, i] = profile[j, i]
     return result
@@ -1092,8 +1111,11 @@ def _point_mean(
     x0, y0, x1, y1 = bounds
     ox, oy = viewport.native_origin_xy
     dx, dy = viewport.native_step_xy
-    x = np.clip(ox + np.arange(x0, x1 + 1) * dx, 0, native_size_wh[0])
-    y = np.clip(oy + np.arange(y0, y1 + 1) * dy, 0, native_size_wh[1])
+    x = ox + np.arange(x0, x1 + 1) * dx
+    y = oy + np.arange(y0, y1 + 1) * dy
+    if not p.authored:
+        x = np.clip(x, 0, native_size_wh[0])
+        y = np.clip(y, 0, native_size_wh[1])
     result = np.zeros((y1 - y0, x1 - x0), np.float64)
     for weight, sx, sy, subject_rear in _point_profiles(p, subject_aware):
         left, top, right, bottom = _component_bounds(p, sx, sy, native_size_wh)

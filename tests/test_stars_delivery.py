@@ -25,7 +25,7 @@ from test_mist_project import mist_request
 from test_operations import request
 from test_spatial_fade import spatial_request, spatial_settings
 from test_stars import integral
-from test_stars_lifecycle import stars_request
+from test_stars_lifecycle import stars_edit, stars_request
 from test_stars_project import settings
 from test_stars_relief import _expected_rgb16, _linear, _srgb
 
@@ -145,6 +145,49 @@ def test_historical_v2_stars_effects_and_translated_delivery(tmp_path, monkeypat
     runner.write_text(replay)
     monkeypatch.chdir(detached)
     np.testing.assert_array_equal(runpy.run_path(str(runner))["result"], native)
+
+
+def test_authored_padding_survives_native_companion_replay_and_framed_export(tmp_path, monkeypatch):
+    from test_framing import margins
+    from test_member_presentations import write_placement
+
+    project, _, parent = fixture_project(tmp_path)
+    developed, revision = parent["developed_id"], parent["revision"]
+    revision_hash = digest((project / "revisions" / revision / "manifest.json").read_bytes())
+    write_placement(project, revision, developed, revision_hash)
+    view = digest(_json_bytes(json.loads((project / "member-placement.json").read_bytes())))
+    point = {"id": "near-edge", "center_xy": [-0.003, 1.5], "role": "background"}
+    applied = operations.apply_operation(
+        project, stars_edit(project, dict(settings(), star_count=0, amount=1), [point], view=view)
+    )
+    options = {"variants": ("editable",), "framing": margins(2, 1, 1, 2)}
+    oversized = margins(0, 11994, 0, 7996)
+    with pytest.raises(ProjectError, match="512 MiB"):
+        deliver(project, applied["revision"], variants=("editable",), framing=oversized)
+    exports = project / "exports"
+    assert not exports.exists() or not list(exports.iterdir())
+    result = deliver(project, applied["revision"], **options)
+    assert result["mode"] == "add-margins"
+    directory = Path(result["directory"])
+    record = load_record(directory)
+    assert record["export_version"] == "requested-result-v14"
+    assert record["stars"] == applied["stars"]
+    framed = export.read_rgb16(directory / "result_rgb16.tif")
+    assert (framed[2, 1] > 0).all() and (framed[2, 2] > 0).all()
+    companion = Path(result["editable_companion"]["directory"])
+    expected = export.read_rgb16(companion / "result_rgb16.tif")
+    assert (expected[1, 0] > 0).all()
+    assert deliver(project, applied["revision"], **options)["reused"]
+    notes = (companion / "README.txt").read_text()
+    replay = notes.split("BEGIN PYTHON REPLAY\n", 1)[1].split("\nEND PYTHON REPLAY", 1)[0]
+    detached = tmp_path / "outside-project"
+    shutil.copytree(companion, detached)
+    runner = tmp_path / "replay-authored.py"
+    runner.write_text(replay)
+    project.rename(tmp_path / "offline")
+    (tmp_path / "source.tif").unlink()
+    monkeypatch.chdir(detached)
+    np.testing.assert_array_equal(runpy.run_path(str(runner))["result"], expected)
 
 
 def test_off_stars_is_versioned_and_editable(tmp_path, monkeypatch):

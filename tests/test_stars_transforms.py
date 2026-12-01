@@ -15,13 +15,93 @@ from blackmask.background import make_background
 from blackmask.export import compose_native_result
 from blackmask.project import ProjectError
 from blackmask.spatial_fade import SpatialFadeOperands
-from blackmask.stars import estimate_stars_resources
+from blackmask.stars import (
+    StarsOperands,
+    StarViewport,
+    blend_stars_into_result,
+    default_stars_settings,
+    estimate_stars_resources,
+    make_star_catalog,
+)
 
 
 def plan(alpha, width, height):
     return series.series_sampling_plan(
         series.compute_series_layout(alpha, series.SeriesSettings("test", width, height, 0, 0))
     )
+
+
+def authored_background(identifier, x, y, *, placed=False):
+    point = {"id": identifier, "center_xy": [x, y], "role": "background", "profile_version": 1}
+    if placed:
+        point["placement"] = {
+            "sha256": "f" * 64,
+            "output_dimensions_wh": [1032, 1024],
+            "translation_xy": [4, 0],
+        }
+    return point
+
+
+def authored_background_operands(alpha, point):
+    size = alpha.shape[::-1]
+    settings = dict(
+        default_stars_settings(), enabled=True, amount=1, star_count=0, authored=[point]
+    )
+    return StarsOperands(
+        settings, make_star_catalog(settings["seed"], size), size, alpha, np.zeros_like(alpha, bool)
+    )
+
+
+@pytest.mark.parametrize("centre_x", [-0.25, 0.25])
+def test_background_pin_crosses_the_capture_boundary_once(centre_x):
+    size = (1024, 1024)
+    y = 496
+    alpha = np.zeros(size[::-1], np.uint16)
+    alpha[y, 0] = 32768
+    fg = np.zeros((*alpha.shape, 3), np.uint16)
+    stars = authored_background_operands(
+        alpha, authored_background("edge", centre_x, y + 0.5, placed=centre_x < 0)
+    )
+    native = compose_native_result(fg, alpha, stars=stars)
+    margins = framing.Margins(4, 4, 0, 0)
+    framed = framing.frame_result(native, None, margins, stars=stars)
+    np.testing.assert_array_equal(framed[:, 4:1028], native)
+    assert framed[y, 3, 0] > 0 and framed[y, 4, 0] > 0
+
+    from blackmask.presentations import Placement
+
+    layout = Placement((1032, 1024), (4, 0), "ordinary").layout(alpha)
+    projected = series.render_series(fg, alpha, series.series_sampling_plan(layout), stars=stars)
+    np.testing.assert_array_equal(projected, framed)
+
+
+@pytest.mark.parametrize(("left", "step"), [(-0.55, 2.0), (-0.40, 0.75)])
+def test_crossing_projection_integrates_partial_alpha_and_exterior_with_filter_lock(left, step):
+    from test_stars import integral
+
+    size, y = (1024, 1024), 496
+    alpha = np.zeros(size[::-1], np.uint16)
+    alpha[y, 0] = 32768
+    point = authored_background("edge", -0.25, y + 0.5, placed=True)
+    stars = authored_background_operands(alpha, point)
+    view = StarViewport((1, 1), (left, y), (step, 1))
+    support = tuple(np.array([n]) for n in (2, y, 3, y + 1))
+    right = left + step
+    # Translate the reference integration to a positive interval without a native clip.
+    x_mass = integral(left + 10, right + 10, 9.75, 0.95, 20)
+    occluded = integral(0, min(1, right), -0.25, 0.95, 3) * 32768 / 65535
+    y_mass = integral(0, 1, 0.5, 0.95, 3)
+    expected = round(_srgb(0.84 * (x_mass - occluded) * y_mass / step) * 65535)
+    assert expected > 1000
+    output = blend_stars_into_result(
+        np.zeros((1, 1, 3), np.uint16), stars, view, subject_filter_bounds=support
+    )
+    np.testing.assert_array_equal(output[0, 0], [expected] * 3)
+    stars.protection[y, 2] = True
+    locked = blend_stars_into_result(
+        np.full((1, 1, 3), 1234, np.uint16), stars, view, subject_filter_bounds=support
+    )
+    np.testing.assert_array_equal(locked[0, 0], [1234] * 3)
 
 
 def test_series_identity_translation_and_output_gradient():

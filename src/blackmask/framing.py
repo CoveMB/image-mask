@@ -31,6 +31,7 @@ from .stars import (
     STARS_ALGORITHM,
     STARS_MAX_VISITS,
     STARS_TILE_SIZE,
+    Bounds,
     StarsOperands,
     StarsSettings,
     StarViewport,
@@ -115,6 +116,7 @@ def frame_result(
     *,
     mist: MistOperands | None = None,
     cloud: CloudOperands | None = None,
+    stars: StarsOperands | None = None,
 ) -> np.ndarray:
     """Copy the completed native render; extend only the saved backdrop outwards."""
     if (
@@ -124,15 +126,21 @@ def frame_result(
         or native_rgb16.shape[2] != 3
     ):
         raise ValueError("Framing requires a native RGB16 raster")
-    width, height, (x0, y0, x1, y1) = framed_geometry(
-        (native_rgb16.shape[1], native_rgb16.shape[0]), margins
-    )
+    size = native_rgb16.shape[1], native_rgb16.shape[0]
+    width, height, rectangle = framed_geometry(size, margins)
+    x0, y0, x1, y1 = rectangle
     if background_rgb16 is not None and (
         not isinstance(background_rgb16, np.ndarray)
         or background_rgb16.dtype != np.uint16
         or background_rgb16.shape != native_rgb16.shape
     ):
         raise ValueError("Framing requires an aligned saved RGB16 backdrop")
+    margin_stars = None
+    if stars is not None and (settings := _margin_star_settings(stars.settings)) is not None:
+        if stars.size_wh != size or stars.native_size_wh != size:
+            raise ProjectError("Framed Stars needs the full native Result")
+        preflight_framed_stars(size, margins, stars.settings, algorithm=stars.algorithm)
+        margin_stars = replace(stars, settings=settings)
     result = np.empty((height, width, 3), dtype=np.uint16)
     if background_rgb16 is None:
         result.fill(0)
@@ -157,28 +165,69 @@ def frame_result(
     projector = (
         CloudProjector(cloud) if cloud is not None and cloud_visible(cloud.settings) else None
     )
-    if projector is not None or mist is not None:
-        for left, top, right, bottom in (
-            (0, 0, width, y0),
-            (0, y1, width, height),
-            (0, y0, x0, y1),
-            (x1, y0, width, y1),
-        ):
-            if left == right or top == bottom:
-                continue
-            native_x = np.arange(left - x0, right - x0)
+    if projector is not None or mist is not None or margin_stars is not None:
+        for left, top, right, bottom in _margin_regions(width, height, rectangle):
+            native_x = (
+                np.arange(left - x0, right - x0)
+                if projector is not None or mist is not None
+                else None
+            )
             if projector is not None:
+                assert native_x is not None
                 projector.blend(
                     result[top:bottom, left:right],
                     native_x + 0.5,
                     np.arange(top - y0, bottom - y0) + 0.5,
                 )
             if mist is not None:
+                assert native_x is not None
                 for start in range(top, bottom, ROWS_PER_CHUNK):
                     stop = min(start + ROWS_PER_CHUNK, bottom)
                     native_y = np.arange(start - y0, stop - y0)
                     _blend_margin_mist(result[start:stop, left:right], mist, native_x, native_y)
+            if margin_stars is not None:
+                viewport = StarViewport((right - left, bottom - top), (left - x0, top - y0), (1, 1))
+                blend_stars_into_result(result[top:bottom, left:right], margin_stars, viewport)
     return result
+
+
+def _margin_regions(width: int, height: int, rectangle: Bounds) -> tuple[Bounds, ...]:
+    x0, y0, x1, y1 = rectangle
+    return tuple(
+        box
+        for box in ((0, 0, width, y0), (0, y1, width, height), (0, y0, x0, y1), (x1, y0, width, y1))
+        if box[0] < box[2] and box[1] < box[3]
+    )
+
+
+def _margin_star_settings(settings: StarsSettings) -> StarsSettings | None:
+    if not settings.get("authored") or not particles_active(settings):
+        return None
+    return dict(settings, star_count=0, relief=dict(settings["relief"], enabled=False))
+
+
+def preflight_framed_stars(
+    size: tuple[int, int], margins: Margins, settings: StarsSettings, *, algorithm: str
+) -> int:
+    """Admit Stars on the four exterior strips while the framed RGB allocation is live."""
+    particles = _margin_star_settings(settings)
+    if particles is None:
+        return 0
+    width, height, rectangle = framed_geometry(size, margins)
+    x0, y0 = rectangle[:2]
+    work = 0
+    for left, top, right, bottom in _margin_regions(width, height, rectangle):
+        viewport = StarViewport((right - left, bottom - top), (left - x0, top - y0), (1, 1))
+        work += estimate_stars_resources(
+            particles,
+            size,
+            viewport,
+            algorithm=algorithm,
+            additional_native_bytes=6 * width * height + math.prod(size),
+        ).total_visits
+    if work > STARS_MAX_VISITS:
+        raise ProjectError("Framed Stars margins exceed 100 million work visits")
+    return work
 
 
 def _blend_margin_mist(
@@ -261,7 +310,7 @@ def preflight_margin_stars(
     if relief_active(settings):
         # Includes both the new relieved base and temporary relieved foreground.
         native_work = preflight_native_stars(
-            dict(settings, star_count=0),
+            dict(settings, star_count=0, **({"authored": []} if "authored" in settings else {})),
             native_wh,
             StarViewport(native_wh, (0, 0), (1, 1)),
             algorithm=algorithm,

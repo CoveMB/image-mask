@@ -64,10 +64,12 @@ from .spatial_fade import (
     uses_lit_fade_target,
 )
 from .stars import (
+    AUTHORED_STARS_PROFILE,
     STARS_ALGORITHM,
     STARS_MAX_VISITS,
     STARS_TILE_SIZE,
     SUBJECT_STARS_ALGORITHM,
+    VARIED_STARS_ALGORITHM,
     StarsOperands,
     StarsResourceEstimate,
     StarsSettings,
@@ -976,6 +978,7 @@ CLOUD_EXPORT_VERSION = "requested-result-v10"
 STARS_EXPORT_VERSION = "requested-result-v11"
 RIM_EXPORT_VERSION = "requested-result-v12"
 SUBJECT_STARS_EXPORT_VERSION = "requested-result-v13"
+AUTHORED_STARS_EXPORT_VERSION = "requested-result-v14"
 _RIM_DELIVERY_ROLES = {
     "rim_settings.json": (RIM_SETTINGS_ROLE, "settings_sha256"),
     "rim_area.json": (RIM_AREA_ROLE, "area_sha256"),
@@ -1365,12 +1368,48 @@ def _delivery_notes(record: dict[str, Any]) -> bytes:
     if "stars" in record:
         algorithm = validate_stars_algorithm(record["stars"]["algorithm"])
         subject_aware = algorithm == SUBJECT_STARS_ALGORITHM
-        text += f"Stars uses {algorithm}. " + _STARS_RENDER_NOTES
-        text += _STARS_SUBJECT_VISIBILITY_NOTES if subject_aware else _STARS_LEGACY_VISIBILITY_NOTES
-        text += _STARS_COMPOSITION_NOTES
+        authored = record["stars"]["schema_version"] == 2
+        render_notes = _STARS_RENDER_NOTES
+        visibility = (
+            _STARS_SUBJECT_VISIBILITY_NOTES if subject_aware else _STARS_LEGACY_VISIBILITY_NOTES
+        )
+        composition = _STARS_COMPOSITION_NOTES
+        if algorithm == VARIED_STARS_ALGORITHM:
+            render_notes = render_notes.split("\n\nThe particle field", 1)[0] + "\n\n"
+            visibility = (
+                "Rebuild the varied catalogue with its saved algorithm and seed. Count selects "
+                "the base prefix, including the first eligible subject glows. The native matte "
+                "attenuates base background, Near background and Far particles.\n"
+            )
+        if authored:
+            render_notes = render_notes.replace(
+                "Count or\nAmount zero bypasses particles only. Depth zero bypasses only accents.",
+                "Count zero keeps authored points. Amount zero mutes particles. "
+                "Depth zero keeps base and authored particles.",
+            )
+            composition = composition.replace(
+                "In ascending base, near, far order", "In base, Near, Far, then authored list order"
+            ).replace(
+                "its exterior has no\nStars.", "its exterior integrates authored emission once."
+            )
+        text += f"Stars uses {algorithm}. " + render_notes + visibility
+        if authored:
+            text += (
+                f" Authored points use {AUTHORED_STARS_PROFILE}. Their centres and role profiles "
+                "stay fixed when the seed changes. In front requires unprotected native alpha "
+                "at the centre. Integrate Background through the native matte and across padding "
+                "with zero exterior alpha. Saved point placement preserves off-capture registration.\n"
+            )
+        text += composition
         if mode == "native" and "editable" in record["requested_variants"]:
-            text += _STARS_NATIVE_REPLAY_START
-            if subject_aware:
+            replay = _STARS_NATIVE_REPLAY_START
+            if authored:
+                replay = replay.replace(
+                    'make_star_catalog(value["seed"], size)',
+                    'make_star_catalog(value["seed"], size, algorithm=record["stars"]["algorithm"])',
+                )
+            text += replay
+            if subject_aware or authored:
                 text += ', algorithm=record["stars"]["algorithm"]'
             text += _STARS_NATIVE_REPLAY_END
     if has_rim:
@@ -2028,6 +2067,8 @@ def export_project(
 
 def _delivery_version(manifest: dict[str, Any]) -> str:
     stars = manifest.get("stars")
+    if stars is not None and stars["schema_version"] == 2:
+        return AUTHORED_STARS_EXPORT_VERSION
     if (
         stars is not None
         and validate_stars_algorithm(stars["algorithm"]) == SUBJECT_STARS_ALGORITHM
@@ -2358,6 +2399,12 @@ def _delivery_request_record(
         subject_aware = stars["algorithm"] == SUBJECT_STARS_ALGORITHM
         particle_stage = "stars-subject-aware-base-near-far" if subject_aware else _STARS_CHAIN[-1]
         record["stars_compositing_chain"] = [*_STARS_CHAIN[:-1], particle_stage]
+        authored = stars["schema_version"] == 2
+        if stars["algorithm"] == VARIED_STARS_ALGORITHM:
+            record["stars_compositing_chain"][-1] = "stars-varied-base-near-far"
+        if authored:
+            record["stars_compositing_chain"].append(AUTHORED_STARS_PROFILE)
+            record["encoding"]["authored_stars"] = AUTHORED_STARS_PROFILE
         record["encoding"]["packages"]["scipy"] = importlib.metadata.version("scipy")
         if mode == "native":
             record["result_compositing"] += (
@@ -2365,7 +2412,9 @@ def _delivery_request_record(
                 "subject RGB for F in composition."
             )
             record["result_compositing"] += (
-                " Apply subject-aware Stars after Cloud and Mist."
+                " Apply automatic and authored Stars after Cloud and Mist."
+                if authored
+                else " Apply subject-aware Stars after Cloud and Mist."
                 if subject_aware
                 else " Apply base/near/far Stars after Cloud and Mist."
             )
@@ -2514,18 +2563,14 @@ def _preflight_delivery_stars(
     algorithm: str = STARS_ALGORITHM,
     retained_bytes: int,
     needs_native_companion: bool,
+    margins: Margins | None = None,
 ) -> None:
     """Admit missing renders together, with a separate peak-memory bound per phase."""
     if not stars_active(settings):
         return
-    projected_visits = None
-    if sampling is not None:
-        from .series_framing import preflight_series_stars
-
-        projected_visits = preflight_series_stars(
-            sampling, size, settings, algorithm=algorithm, retained_bytes=retained_bytes
-        ).estimate.total_visits
-    if needs_native_companion:
+    projected_visits = 0
+    native_visits = 0
+    if needs_native_companion or margins is not None:
         native_visits = preflight_native_stars(
             settings,
             size,
@@ -2534,10 +2579,22 @@ def _preflight_delivery_stars(
             retained_bytes=retained_bytes,
             additional_native_bytes=size[0] * size[1],
         )
-        # Add margins decorates a native rectangle in each of its two writers.
-        primary_visits = native_visits if projected_visits is None else projected_visits
-        if native_visits + primary_visits > STARS_MAX_VISITS:
-            raise ProjectError("Combined Stars delivery exceeds 100 million work visits")
+    if sampling is not None:
+        from .series_framing import preflight_series_stars
+
+        projected_visits = preflight_series_stars(
+            sampling, size, settings, algorithm=algorithm, retained_bytes=retained_bytes
+        ).estimate.total_visits
+    elif margins is not None:
+        from .framing import preflight_framed_stars
+
+        projected_visits = native_visits + preflight_framed_stars(
+            size, margins, settings, algorithm=algorithm
+        )
+    elif needs_native_companion:
+        projected_visits = native_visits
+    if projected_visits + (native_visits if needs_native_companion else 0) > STARS_MAX_VISITS:
+        raise ProjectError("Combined Stars delivery exceeds 100 million work visits")
 
 
 def _export_delivery(
@@ -2718,6 +2775,7 @@ def _export_delivery(
             algorithm=manifest["stars"]["algorithm"],
             retained_bytes=base.nbytes + alpha.nbytes,
             needs_native_companion=native_record is not None and binding is None,
+            margins=margins_settings,
         )
     # Conservative bound covers retained native operands, both pending deliveries and scratch.
     pending = base.nbytes * (22 if "background" in manifest else 18)
@@ -3288,6 +3346,7 @@ def _write_delivery(
                     margins_settings,
                     mist=result_mist,
                     cloud=result_cloud,
+                    stars=stars if stem == "result" else None,
                 )
                 if margins_settings is not None
                 else native
