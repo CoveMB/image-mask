@@ -92,3 +92,7 @@ For named looks or framing references, follow the [named local reference workflo
 For collection photos, use the configured Library by default. Open the existing managed project or import the capture into the Library. Use a standalone project only when the user explicitly asks for an experiment. Follow the [managed mask workflow](docs/library.md#delivering-a-managed-mask) for the saved base and previews. Routine edits need no collection audit or separate per-photo verification. Test the mechanisms with synthetic fixtures so changes to the collection do not break tests.
 
 Use the photo's registered named base or project for collection work. Start a new look with the Library branch control and keep the base, editable look, accepted export and Results preview in their documented locations. See [Library ownership and controls](docs/library.md).
+
+Use the configured Library as the only persistent destination for managed photo previews, review comparisons and exports. Save them with the Library-aware controls. Before showing a preview or linking a download, verify that its resolved path belongs to the selected photo in that Library. Keep disposable scratch in the system temporary directory and remove it after use.
+
+On workstations with a Library-only Codex permission profile, open assisted photo-editing chats with the configured Library as their workspace. Check that the profile is active before writing and run media operations inside that sandbox.
