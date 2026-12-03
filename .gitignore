@@ -38,6 +38,7 @@ htmlcov/
 /library/Results Preview/
 /library/Photos/
 /library/Inbox/
+/library/.codex/
 /library/.import.lock
 /config/storage.local.toml
 /.cache/
